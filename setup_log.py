@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import uuid
 from datetime import datetime
@@ -24,6 +25,8 @@ class RunLog:
         self.secrets = ()
         self.disk_error = False
         self.stage = "Запуск"
+        self.apt_wait_started = None
+        self.apt_wait_frame = 0
 
     def __enter__(self):
         self.note(f"Журнал {self.path}")
@@ -31,7 +34,9 @@ class RunLog:
 
     def __exit__(self, *_):
         try:
-            self.file.close()
+            with self.lock:
+                self._finish_apt_wait()
+                self.file.close()
         except OSError as exc:
             print(f"Ошибка записи журнала {self.path}: {exc}", file=sys.stderr)
 
@@ -60,22 +65,59 @@ class RunLog:
         text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
         return "".join(c for c in text if c.isprintable() or c in "\n\t")
 
+    def _log_text(self, kind, safe):
+        if self.disk_error:
+            return
+        try:
+            for line in safe.splitlines():
+                stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                self.file.write(f"{stamp} [{kind}] {line}\n")
+            self.file.flush()
+        except OSError as exc:
+            self.disk_error = True
+            print(
+                f"Не удалось записать журнал {self.path}: {exc}. Диагностика продолжится в терминале.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _wait_duration(self):
+        minutes, seconds = divmod(int(time.monotonic() - self.apt_wait_started), 60)
+        return f"{minutes:02}:{seconds:02}"
+
+    def _show_apt_wait(self, kind, reason):
+        if self.apt_wait_started is None:
+            self.apt_wait_started = time.monotonic()
+            self.apt_wait_frame = 0
+            self._log_text(kind, reason)
+            if not sys.stderr.isatty():
+                print("Ожидание блокировки APT…", file=sys.stderr, flush=True)
+        if sys.stderr.isatty():
+            frame = "|/-\\"[self.apt_wait_frame % 4]
+            self.apt_wait_frame += 1
+            print(
+                f"\r{frame} Ожидание блокировки APT {self._wait_duration()}",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _finish_apt_wait(self):
+        if self.apt_wait_started is None:
+            return
+        summary = f"Ожидание блокировки APT заняло {self._wait_duration()}."
+        self._log_text("ИНФО", summary)
+        print(("\r" if sys.stderr.isatty() else "") + summary, file=sys.stderr, flush=True)
+        self.apt_wait_started = None
+
     def write(self, kind, text, show=False):
         safe = self.clean(text)
         with self.lock:
-            if not self.disk_error:
-                try:
-                    for line in safe.splitlines():
-                        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-                        self.file.write(f"{stamp} [{kind}] {line}\n")
-                    self.file.flush()
-                except OSError as exc:
-                    self.disk_error = True
-                    print(
-                        f"Не удалось записать журнал {self.path}: {exc}. Диагностика продолжится в терминале.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+            if kind in ("SSH", "VPS") and safe.startswith("Waiting for cache lock: "):
+                self._show_apt_wait(kind, safe)
+                return
+            self._finish_apt_wait()
+            self._log_text(kind, safe)
             if show:
                 print(safe, file=sys.stderr, flush=True)
 
@@ -126,7 +168,9 @@ class RunLog:
                 message = line.decode("utf-8", errors="replace").strip()
                 if message:
                     if prompt:
-                        print(self.clean(message), end=" ", file=sys.stderr, flush=True)
+                        with self.lock:
+                            self._finish_apt_wait()
+                            print(self.clean(message), end=" ", file=sys.stderr, flush=True)
                     else:
                         self.write("SSH", message, show=True)
 
@@ -163,3 +207,5 @@ class RunLog:
         finally:
             os.close(writer)
             thread.join()
+            with self.lock:
+                self._finish_apt_wait()

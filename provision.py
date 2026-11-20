@@ -4,6 +4,7 @@ import base64
 import contextlib
 import hashlib
 import http.cookiejar
+import ipaddress
 import json
 import os
 import re
@@ -40,6 +41,8 @@ DATA = Path("/var/lib/setup-vps")
 BOOTSTRAP_SOURCE = globals().get("BOOTSTRAP_SOURCE", b"")
 COMPOSE_CLI = ()
 SYSTEM_UPDATE_RECORD = Path("/etc/setup-vps-os-update-v1")
+SSH_READY = Path("/etc/setup-vps-ssh-id")
+INGRESS = "/usr/local/libexec/setup-vps/ingress.py"
 SPEEDTEST_HASH = {
     "amd64": "35e084567a6388631fb10cf01e5e0d6b57a67d34ede2b72ba111b3d9164c8b94",
     "arm64": "98e7de9db3bf181d08bc67e647bcfc71349c8014e387289c08e54e5c55d82f37",
@@ -47,6 +50,8 @@ SPEEDTEST_HASH = {
 
 # Relative destinations are inside the root-owned Compose project.
 SERVER_ASSETS = {
+    "ingress.py": INGRESS,
+    "vpn_security/setup-vps-ingress.service": "/etc/systemd/system/setup-vps-ingress.service",
     "vps_ports.py": "/usr/local/sbin/vps-port",
     "vpn_security/filter.conf": "vpn_security/filter.conf",
     "vpn_security/fail2ban.local": "vpn_security/fail2ban.local",
@@ -535,6 +540,32 @@ def install_speedtest(arch):
         )
 
 
+def update_apt_indexes(*options):
+    # DPkg::Lock::Timeout does not cover APT's separate package-list lock.
+    deadline = time.monotonic() + 300
+    while True:
+        try:
+            output = command("apt-get", *options, "update", quiet=True, capture=True)
+            if output:
+                print(output, file=sys.stderr, flush=True)
+            return
+        except RuntimeError as exc:
+            message = str(exc)
+            remaining = deadline - time.monotonic()
+            lock = re.search(r"Could not get lock /var/lib/apt/lists/lock[^\r\n]*", message)
+            if (
+                remaining <= 0
+                or not lock
+                or not any(
+                    text in message
+                    for text in ("held by process", "Resource temporarily unavailable")
+                )
+            ):
+                raise
+            print(f"Waiting for cache lock: {lock.group()}", file=sys.stderr, flush=True)
+            time.sleep(min(5, remaining))
+
+
 def prepare_system(installation, arch):
     """Return the boot that must end, or None after a verified reboot."""
     current = boot_id()
@@ -555,9 +586,7 @@ def prepare_system(installation, arch):
         APT_LISTCHANGES_FRONTEND="none",
     )
     event(progress="Обновление индексов APT")
-    command(
-        "apt-get", "-o", "APT::Update::Error-Mode=any", "-o", "DPkg::Lock::Timeout=300", "update"
-    )
+    update_apt_indexes("-o", "APT::Update::Error-Mode=any", "-o", "DPkg::Lock::Timeout=300")
     event(progress="Обновление установленных пакетов ОС (apt upgrade)")
     command(
         "apt-get",
@@ -641,8 +670,7 @@ def add_docker_repository(distro, suite, arch):
         atomic(keyfile, key, 0o644)
         atomic(source, entry, 0o644)
         apt_candidate("docker-ce")  # Validate the combined source configuration before updating.
-        command(
-            "apt-get",
+        update_apt_indexes(
             "-q",
             "-o",
             f"Dir::Etc::sourcelist={source}",
@@ -652,7 +680,6 @@ def add_docker_repository(distro, suite, arch):
             "APT::Get::List-Cleanup=0",
             "-o",
             "APT::Update::Error-Mode=any",
-            "update",
         )
     except (OSError, RuntimeError):
         if not existing_source:
@@ -753,7 +780,7 @@ def packages(distro, suite, arch, template):
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     os.environ.pop("DOCKER_CONTEXT", None)
     os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
-    command("apt-get", "-q", "update")
+    update_apt_indexes("-q")
     command(
         "apt-get",
         "-yq",
@@ -1095,13 +1122,54 @@ def check_publications(ports):
     published = (
         manifest.read_text().splitlines() if manifest.is_file() else [f"{ports['inbound']}/tcp"]
     )
+    actual = {key for key, rows in bindings["3xui"].items() if rows}
+    if actual != set(published) | {panel + "/tcp"}:
+        raise RuntimeError("В 3x-ui обнаружены лишние или отсутствующие публикации Docker")
     for key in published:
         port = key.partition("/")[0]
         listeners = bindings["3xui"].get(key) or []
-        if not any(
+        if not listeners or not all(
             row["HostIp"] in ("0.0.0.0", "::") and row["HostPort"] == port for row in listeners
         ):
             raise RuntimeError(f"Docker не подтвердил публикацию VPN-порта {key}")
+
+
+def report_ingress(ports):
+    allowed = set((PROJECT / "security/ports/published").read_text().splitlines())
+    allowed.add(f"{ports['ssh']}/tcp")
+    observed = set()
+
+    def remember(address, port, protocol):
+        address = address.partition("%")[0].strip("[]")
+        if address != "*" and ipaddress.ip_address(address).is_loopback:
+            return
+        observed.add(f"{int(port)}/{protocol}")
+
+    for line in command("ss", "-H", "-lntu", capture=True).splitlines():
+        fields = line.split()
+        address, port = fields[4].rsplit(":", 1)
+        remember(address, port, fields[0])
+    containers = command("docker", "ps", "-q", capture=True).splitlines()
+    for start in range(0, len(containers), 100):
+        rows = command(
+            "docker",
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Ports}}",
+            *containers[start : start + 100],
+            capture=True,
+        )
+        for row in rows.splitlines():
+            for dest, mappings in (json.loads(row) or {}).items():
+                for mapping in mappings or ():
+                    remember(mapping["HostIp"] or "*", mapping["HostPort"], dest.split("/")[1])
+    event(info="Разрешены входящие SSH/VPN: " + ", ".join(sorted(allowed)))
+    blocked = sorted(observed - allowed - {"68/udp", "546/udp"})
+    if blocked:
+        event(
+            info="Дополнительные слушающие или опубликованные порты, закрытые firewall извне: "
+            + ", ".join(blocked)
+        )
 
 
 def wait_key(port, hostkey, final):
@@ -1113,10 +1181,7 @@ def wait_key(port, hostkey, final):
         raise RuntimeError("Workstation did not confirm a new key-only connection")
 
 
-def firewall(ports):
-    if "Status: active" in command("ufw", "status", capture=True):
-        # Docker manages its bridge publications. A separate host INPUT rule would outlive a removal.
-        command("ufw", "allow", f"{ports['ssh']}/tcp", quiet=True)
+def configure_fail2ban(ports):
     body = (
         "[sshd]\nenabled = true\nbackend = systemd\n"
         + f"port = {ports['ssh']}\nmaxretry = 3\nfindtime = 600\nbantime = 36000\n"
@@ -1235,6 +1300,14 @@ def cloud_shells(manifest):
     return {"ubuntu": manifest["ubuntu_shell"]} if manifest.get("ubuntu_shell") else {}
 
 
+def ssh_secured(installation):
+    if not SSH_READY.exists():
+        return False
+    if SSH_READY.read_text().strip() != installation:
+        raise ValueError("Подтверждение SSH принадлежит другой установке")
+    return True
+
+
 def restore_ssh(folder, token):
     with transaction_lock(folder):
         manifest = json.loads((folder / "manifest.json").read_text())
@@ -1242,6 +1315,7 @@ def restore_ssh(folder, token):
             manifest["id"] != token
             or (folder / "committed").exists()
             or (folder / "restored").exists()
+            or (manifest.get("installation") and ssh_secured(manifest["installation"]))
         ):
             return
         for name, original in manifest["files"].items():
@@ -1252,8 +1326,12 @@ def restore_ssh(folder, token):
                 atomic(path, base64.b64decode(original[0]), original[1])
         for user, shell in cloud_shells(manifest).items():
             command("usermod", "--shell", shell, user)
+        if "root_hash" in manifest:
+            command("chpasswd", "-e", data=("root:" + manifest["root_hash"] + "\n").encode(), quiet=True)
         reload_ssh(manifest["socket"])
         atomic(folder / "restored", token)
+        if manifest.pop("root_hash", None) is not None:
+            atomic(folder / "manifest.json", json.dumps(manifest))
 
 
 def ssh_switch(request, ports, hostkey, provider_accounts):
@@ -1297,7 +1375,15 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
         (backup / "restored").unlink(missing_ok=True)
         atomic(
             manifest,
-            json.dumps({"id": token, "socket": active, "files": originals, "cloud_shells": shells}),
+            json.dumps(
+                {
+                    "id": token,
+                    "socket": active,
+                    "files": originals,
+                    "cloud_shells": shells,
+                    "installation": request["state"]["installation"],
+                }
+            ),
         )
     command(
         "systemd-run",
@@ -1332,16 +1418,20 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
         with transaction_lock(backup):
             if (backup / "restored").exists():
                 raise RuntimeError("SSH rollback already ran")
+            record = json.loads(manifest.read_bytes())
+            shadow = command("getent", "shadow", "root", capture=True, quiet=True).split(":")
+            if len(shadow) != 9 or shadow[0] != "root":
+                raise RuntimeError("Не удалось подготовить откат учётной записи root")
+            atomic(manifest, json.dumps(dict(record, root_hash=shadow[1])))
             for user in shells:
                 command("usermod", "--shell", "/usr/sbin/nologin", user)
             command(
                 "chpasswd", data=("root:" + request["state"]["root"] + "\n").encode(), quiet=True
             )
-            atomic(
-                Path("/etc/setup-vps-install-id"), request["state"]["installation"] + "\n", 0o644
-            )
+            atomic(SSH_READY, request["state"]["installation"] + "\n", 0o644)
             atomic(backup / "committed", token)
-        event(applied=True)
+            atomic(manifest, json.dumps(record))
+        event(secured=True)
     finally:
         # If restoration raises, leave the independent timer armed for another attempt.
         cause = sys.exc_info()[1]
@@ -1355,6 +1445,27 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
         command("systemctl", "stop", unit + ".timer", quiet=True, check=False)
         if (backup / "restored").exists():
             event(info="VPS подтвердил восстановление исходной конфигурации SSH.")
+
+
+def prepare_ssh(req, ports, provider_accounts):
+    sealed = ssh_secured(req["state"]["installation"])
+    if req.get("resume"):
+        if not sealed:
+            raise RuntimeError("На VPS отсутствует подтверждение переключения SSH")
+        return True
+    if sealed:
+        raise RuntimeError("Продолжение установки требует входа выбранного пользователя по ключу")
+    username = req["state"]["username"]
+    event(progress=f"Настройка учётной записи и публичного ключа {username}")
+    account(req)
+    if shutil.which("ufw") and "Status: active" in command("ufw", "status", capture=True):
+        command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
+    hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
+    event(progress="Проверка нового SSH-ключа и переключение с таймером отката")
+    probe_new_ssh(ports, hostkey, username)
+    ssh_switch(req, ports, hostkey, provider_accounts)
+    # Close the provider session. All package installation uses a fresh key-only connection.
+    return False
 
 
 def deploy(req):
@@ -1432,6 +1543,32 @@ def deploy(req):
             atomic(owner, st["installation"])
         if not login_file.exists():
             atomic(login_file, username)
+        initial = req["initial_port"]
+        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"))
+        event(ports=ports)
+        if sys.stdin.buffer.readline().strip() != b"PORTS OK":
+            raise RuntimeError("Workstation did not save and confirm the ports")
+        if not prepare_ssh(req, ports, provider_accounts):
+            return
+        event(progress="Включение UFW и фильтра IPv4/IPv6 до публикаций Docker")
+        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+        if not all(shutil.which(tool) for tool in ("ufw", "nft")):
+            update_apt_indexes("-o", "DPkg::Lock::Timeout=300")
+            command(
+                "apt-get",
+                "-y",
+                "--no-remove",
+                "-o",
+                "DPkg::Lock::Timeout=300",
+                "install",
+                "ufw",
+                "nftables",
+            )
+        install_server_assets(req["server_assets"], ports)
+        command("systemctl", "daemon-reload")
+        command("/usr/bin/python3", "-IB", INGRESS, "--install")
+        event(progress="Проверка нового входа по SSH с включённым firewall")
+        wait_key(ports["ssh"], Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip(), final=True)
         before = prepare_system(st["installation"], arch)
         if before:
             if req.get("expect_new_boot") == before:
@@ -1440,32 +1577,21 @@ def deploy(req):
                 )
             reboot_system(before, confirm=True)
             return
-        initial = req["initial_port"]
-        event(progress="Назначение и сохранение портов")
-        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"))
-        event(ports=ports)
-        if sys.stdin.buffer.readline().strip() != b"PORTS OK":
-            raise RuntimeError("Workstation did not save and confirm the ports")
         event(progress="Установка пакетов, Docker и Docker Compose")
         packages(distro, suite, arch, req["compose_yaml"])
-        event(progress=f"Настройка учётной записи и публичного ключа {username}")
-        account(req)
-        hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
-        event(progress="Настройка firewall и Fail2ban")
-        firewall(ports)
-        event(progress="Запуск временного SSH для проверки нового ключа")
-        probe_new_ssh(ports, hostkey, username)
-        event(progress="Установка команды vps-port, правил Fail2ban и ротации журналов")
-        install_server_assets(req["server_assets"], ports)
-        command("systemctl", "daemon-reload")
+        event(progress="Настройка Fail2ban и ротации журналов")
+        configure_fail2ban(ports)
         command("systemctl", "start", "setup-vps-xray-logrotate.service")
         command("systemctl", "enable", "--now", "setup-vps-xray-logrotate.timer")
         command("systemctl", "is-active", "--quiet", "setup-vps-xray-logrotate.timer")
         build_stack(req["compose_yaml"], st, ports)
-        event(progress="Проверка фактически опубликованных портов Docker")
+        event(progress="Сверка и восстановление правил firewall, проверка публикаций Docker")
+        command("/usr/bin/python3", "-IB", INGRESS, "--install")
         check_publications(ports)
-        event(progress="Подготовка резервной копии и таймера возврата SSH")
-        ssh_switch(req, ports, hostkey, provider_accounts)
+        report_ingress(ports)
+        validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
+        atomic(Path("/etc/setup-vps-install-id"), st["installation"] + "\n", 0o644)
+        event(applied=True)
 
 
 if __name__ == "__main__":

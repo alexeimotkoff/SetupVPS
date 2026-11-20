@@ -52,3 +52,9 @@ services:
       # BEGIN SetupVPS VPN ports
       - "${XRAY_PORT}:${XRAY_PORT}/tcp"
       # END SetupVPS VPN ports
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: svps3xui0

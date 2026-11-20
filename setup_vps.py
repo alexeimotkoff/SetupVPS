@@ -25,7 +25,12 @@ import zlib
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
-from provision import SERVER_ASSETS, normalize_panel_path, saved_panel_path, valid_server_ports
+from provision import (
+    SERVER_ASSETS,
+    normalize_panel_path,
+    saved_panel_path,
+    valid_server_ports,
+)
 from setup_log import RunLog
 
 HERE = Path(__file__).resolve().parent
@@ -798,11 +803,11 @@ def remember_host(ssh_dir, host, port, public):
     atomic(file, old + (b"\n" if old and not old.endswith(b"\n") else b"") + line)
 
 
-def check_key(host, port, identity, installation=None, trust=None, stderr=None, log=None, *, state):
+def check_key(host, port, identity, installation=None, trust=None, stderr=None, log=None, *, state, secured=False):
     username = state["username"]
     options = (
         ALIAS_SSH_OPTIONS
-        if uses_reference_options(state)
+        if uses_reference_options(state) and not secured
         else ("StrictHostKeyChecking=yes", "ForwardAgent=no", "IdentitiesOnly=yes")
     )
     args = [
@@ -829,7 +834,8 @@ def check_key(host, port, identity, installation=None, trust=None, stderr=None, 
     ]
     if trust:
         args[1:1] = ["-o", "UserKnownHostsFile=" + trust, "-o", "UpdateHostKeys=no"]
-    args.append("id -un && cat /etc/setup-vps-install-id" if installation else "id -un")
+    marker = "/etc/setup-vps-ssh-id" if secured else "/etc/setup-vps-install-id"
+    args.append("id -un && cat " + marker if installation else "id -un")
     p = subprocess.run(
         args,
         stdout=subprocess.PIPE,
@@ -1089,8 +1095,9 @@ def update_configured_system(host, identity, trust, state, statepath, log):
         ):
             wait_for_su(process.stdout)
             requested = False
-            for raw in process.stdout:
-                line = raw.decode("utf-8", errors="replace").strip()
+            # A remote PTY uses carriage returns for APT redraws and CRLF for protocol events.
+            for raw in io.TextIOWrapper(process.stdout, encoding="utf-8", errors="replace"):
+                line = raw.strip()
                 if not line.startswith("SETUPVPS "):
                     log.write("VPS", line)
                     continue
@@ -1253,19 +1260,46 @@ def install(args, log):
                     "The completed VPS is unavailable or its installation identity differs"
                 )
         if not finished:
-            log.step(
-                f"SSH · Первичное подключение {args.bootstrap_user}@{host}, порт {args.initial_port}"
-            )
             with log.ssh_stderr() as errors:
+                secured = state.get("cutover") and check_key(
+                    host,
+                    state["ports"]["ssh"],
+                    identity,
+                    state["installation"],
+                    trust,
+                    errors,
+                    state=state,
+                    secured=True,
+                )
+                if not secured:
+                    if state.get("ssh_secured"):
+                        raise ValueError(
+                            "Не удалось подтвердить сохранённый SSH-доступ по ключу на новом порту"
+                        )
+                    log.step(
+                        f"SSH · Первичный вход {args.bootstrap_user}@{host} и проверка нового ключа"
+                    )
+                    provision(
+                        args, host, identity, pub, state, statepath, config, key, trust, log, errors
+                    )
+                log.step(f"SSH · Продолжение по ключу пользователя {username}")
                 reboot = provision(
-                    args, host, identity, pub, state, statepath, config, key, trust, log, errors
+                    args,
+                    host,
+                    identity,
+                    pub,
+                    state,
+                    statepath,
+                    config,
+                    key,
+                    trust,
+                    log,
+                    errors,
+                    resume=True,
                 )
                 if reboot:
-                    log.step("ПК · Ожидание перезагрузки и повторного входа провайдера")
-                    wait_ssh_banner(host, args.initial_port, just_rebooted=True)
-                    log.note(
-                        "SSH снова доступен. При входе по паролю OpenSSH может запросить пароль провайдера повторно."
-                    )
+                    log.step(f"ПК · Ожидание перезагрузки и повторного входа по ключу {username}")
+                    wait_ssh_banner(host, state["ports"]["ssh"], just_rebooted=True)
                     provision(
                         args,
                         host,
@@ -1278,7 +1312,7 @@ def install(args, log):
                         trust,
                         log,
                         errors,
-                        expect_new_boot=reboot,
+                        expect_new_boot=reboot, resume=True,
                     )
         elif not state.get("os_update_boot"):
             update_configured_system(host, identity, trust, state, statepath, log)
@@ -1357,6 +1391,32 @@ exec /usr/bin/python3 -u -B -c "$1"
 """
 
 
+def resume_connection(host, identity, trust, state):
+    options = [
+        "StrictHostKeyChecking=yes",
+        "ForwardAgent=no",
+        "BatchMode=yes",
+        "IdentitiesOnly=yes",
+        "ClearAllForwardings=yes",
+        "PreferredAuthentications=publickey",
+        "ServerAliveInterval=20",
+        "ServerAliveCountMax=6",
+        "ConnectTimeout=15",
+    ]
+    if trust:
+        options.extend(["UserKnownHostsFile=" + trust, "UpdateHostKeys=no"])
+    return [
+        "ssh",
+        "-T",
+        *ssh_options(options),
+        "-i",
+        str(identity),
+        "-p",
+        str(state["ports"]["ssh"]),
+        state["username"] + "@" + host,
+    ]
+
+
 def provision(
     args,
     host,
@@ -1370,6 +1430,7 @@ def provision(
     log,
     errors,
     expect_new_boot=None,
+    resume=False,
 ):
     source = (HERE / "provision.py").read_bytes()
     template = (HERE / "compose.yaml").read_text(encoding="utf8")
@@ -1401,8 +1462,15 @@ def provision(
     elevate = (
         "" if args.bootstrap_user == "root" else 'sudo -n -- env SSH_CONNECTION="$SSH_CONNECTION" '
     )
-    bootstrap = elevate + "sh -c " + shlex.quote(BOOTSTRAP_SH) + " setup-vps " + shlex.quote(loader)
-    remote.extend([args.bootstrap_user + "@" + host, bootstrap])
+    bootstrap = "sh -c " + shlex.quote(BOOTSTRAP_SH) + " setup-vps " + shlex.quote(loader)
+    if resume:
+        remote = resume_connection(host, identity, trust, state)
+        remote.append(
+            "printf 'SETUPVPS-SU\\n' && exec su --whitelist-environment=SSH_CONNECTION --login -c "
+            + shlex.quote(bootstrap)
+        )
+    else:
+        remote.extend([args.bootstrap_user + "@" + host, elevate + bootstrap])
     request = {
         "state": {
             k: state[k]
@@ -1415,10 +1483,16 @@ def provision(
         "vpn_port": state.get("ports", {}).get("inbound", state.get("vpn_port")),
         "bootstrap_user": args.bootstrap_user,
         "expect_new_boot": expect_new_boot,
+        "resume": resume,
     }
     process = subprocess.Popen(remote, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
     try:
+        sent_password = False
         for line in process.stdout:
+            if line.rstrip() == b"SETUPVPS-SU" and resume and not sent_password:
+                process.stdin.write(state["root"].encode("ascii") + b"\n")
+                process.stdin.flush()
+                sent_password = True
             if line.rstrip() == b"SETUPVPS-READY":
                 break
             if line.startswith(b"SETUPVPS-ERROR "):
@@ -1494,7 +1568,7 @@ def provision(
                 )
                 try:
                     ok = check_key(
-                        host, port, identity, trust=trust, stderr=errors, log=log, state=state
+                        host, port, identity, trust=trust, stderr=errors, log=log, state=state, secured=True
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
                     ok = False
@@ -1507,7 +1581,11 @@ def provision(
                 if not ok:
                     key_failure = f"VPS не подтвердил выполнение команды от {state['username']} на порту {port}. Сообщения SSH приведены в журнале."
                     log.note(key_failure)
-            elif event.get("applied") is True:
+            elif event.get("secured") is True and not resume:
+                state["ssh_secured"] = True
+                save_state(statepath, state)
+                completed = True
+            elif resume and event.get("applied") is True:
                 completed = True
             elif "error" in event:
                 if event.get("location"):

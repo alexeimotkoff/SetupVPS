@@ -1,0 +1,15 @@
+[Unit]
+Description=Load public IPv4 and IPv6 port policy before networking
+DefaultDependencies=no
+After=local-fs.target nftables.service ufw.service
+Before=network-pre.target docker.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/setup-vps/ingress.nft
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
+RequiredBy=network-pre.target docker.service

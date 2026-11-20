@@ -164,6 +164,13 @@ def command(args, timeout=20):
                 if arg in {"3xui", "postgres"}
             )
     stage = " ".join(label)
+    firewall_command = args[:3] == [
+        "/usr/bin/python3",
+        "-IB",
+        "/usr/local/libexec/setup-vps/ingress.py",
+    ]
+    if firewall_command:
+        stage = "firewall " + args[-1]
     env = {
         k: v
         for k, v in os.environ.items()
@@ -187,7 +194,7 @@ def command(args, timeout=20):
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if firewall_command else subprocess.DEVNULL,
             timeout=timeout,
             env=env,
             check=False,
@@ -195,7 +202,12 @@ def command(args, timeout=20):
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{stage} не завершился за {timeout} с") from None
     if run.returncode:
-        raise RuntimeError(f"{stage} завершился с кодом {run.returncode}")
+        detail = (
+            run.stderr.decode(errors="replace").strip()[-1200:]
+            if firewall_command
+            else ""
+        )
+        raise RuntimeError(f"{stage} завершился с кодом {run.returncode}" + (f"\n{detail}" if detail else ""))
     return run.stdout.decode().strip()
 
 
@@ -482,6 +494,17 @@ class Stack:
     def up(self):
         self.compose("up", "-d", "--no-deps", "--no-build", "3xui", timeout=120)
 
+    def ingress(self, action):
+        self.run(
+            [
+                "/usr/bin/python3",
+                "-IB",
+                "/usr/local/libexec/setup-vps/ingress.py",
+                action,
+            ],
+            timeout=120,
+        )
+
 
 def install_block(path, inbound, accepted, body):
     block = Block(path.read_bytes(), inbound)
@@ -513,6 +536,11 @@ def recover(project, journal, roles, stack):
     desired = Block(block.head + orig + block.tail, roles["inbound"])
     install_block(path, roles["inbound"], (orig, new), orig)
     write_list(project, desired.entries)
+    was_add = len(desired.entries) < len(
+        Block(block.head + new + block.tail, roles["inbound"]).entries
+    )
+    if was_add:
+        stack.ingress("--sync")
     # Restore the old safe publication even if PostgreSQL restarted or the panel moved meanwhile.
     # Recheck the original DB identity and private panel before clearing the recovery record.
     stack.settings(roles, require_private=False)
@@ -524,6 +552,7 @@ def recover(project, journal, roles, stack):
         stack.app_bindings(configured)
     stack.database(record["postgres"])
     stack.health(roles["panel"], stack.settings(roles), desired.entries)
+    stack.ingress("--verify" if was_add else "--sync")
     finish(journal)
 
 
@@ -553,6 +582,7 @@ def manage(project, data, stack, action, item=None):
     if (project / PUBLISHED).read_bytes() != port_text(managed).encode():
         raise ValueError("Список опубликованных портов на VPS отличается от Compose")
     stack.health(roles["panel"], base_path, managed)
+    stack.ingress("--verify")
     add = action == "add"
     if action == "list" or (item in managed) == add:
         return sorted(managed)
@@ -587,6 +617,8 @@ def manage(project, data, stack, action, item=None):
     try:
         install_block(path, roles["inbound"], (block.body,), body)
         write_list(project, after)
+        if not add:
+            stack.ingress("--sync")
         stack.settings(roles)
         if stack.config(path, roles, after) != parsed:
             raise ValueError("Публикации compose.yaml изменились во время операции")
@@ -597,6 +629,10 @@ def manage(project, data, stack, action, item=None):
         stack.app_bindings(parsed)
         stack.health(roles["panel"], base_path, after)
         stack.database(db)
+        if add:
+            stack.ingress("--sync")
+        else:
+            stack.ingress("--verify")
         finish(journal)
     except (Exception, KeyboardInterrupt) as failure:
         if journal.exists():
