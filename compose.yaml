@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: 3xui_postgres
+    profiles: [postgres]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: xui
+      POSTGRES_DB: xui
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?missing database password}"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "xui", "-d", "xui"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  3xui:
+    build:
+      context: ./src
+      dockerfile: ../Dockerfile.setup
+    image: setup-vps/3x-ui:3.11.0
+    container_name: 3xui_app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      XUI_DB_TYPE: postgres
+      XUI_DB_DSN: "postgres://xui:${POSTGRES_PASSWORD:?missing database password}@postgres:5432/xui?sslmode=disable"
+      XUI_ENABLE_FAIL2BAN: "true"
+    volumes:
+      - ./db:/etc/x-ui
+      - ./cert:/root/cert
+      - ./logs:/var/log/x-ui
+      - ./fail2ban-db:/var/lib/fail2ban
+      - ./vpn_security/fail2ban.local:/etc/fail2ban/fail2ban.local:ro
+      - ./vpn_security/filter.conf:/etc/fail2ban/filter.d/setup-vps-auth.conf:ro
+      - ./vpn_security/jail.local:/etc/fail2ban/jail.d/setup-vps-auth.local:ro
+      - ./vpn_security/action.conf:/etc/fail2ban/action.d/setup-vps-auth.conf:ro
+      - ./vpn_security/firewall.py:/usr/local/libexec/setup-vps-auth-firewall.py:ro
+      - ./security/ports:/etc/fail2ban/setup-vps-ports:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "127.0.0.1:${PANEL_PORT}:${PANEL_PORT}/tcp"
+      # BEGIN SetupVPS VPN ports
+      - "${XRAY_PORT}:${XRAY_PORT}/tcp"
+      # END SetupVPS VPN ports

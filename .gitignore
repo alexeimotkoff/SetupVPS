@@ -1,0 +1,28 @@
+# Локальный отчёт о настройках VPS
+/AUDIT.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Ключи и локальные данные мастера
+.ssh/
+vps-setup/
+*.pem
+*.key
+*.ppk
+*.log
+
+# Переменные окружения и данные контейнеров
+.env
+.env.*
+!.env.example
+/pgdata/
+/db/
+/cert/
+/logs/
+/fail2ban-db/
+/security/ports/

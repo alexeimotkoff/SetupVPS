@@ -1,0 +1,15 @@
+[setup-vps-auth]
+enabled = true
+backend = polling
+filter = setup-vps-auth
+logpath = /var/log/x-ui/access.log
+usedns = no
+ignoreself = true
+ignoreip = 127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
+# Only an explicit success allows the entry to count; unavailable configuration
+# or a helper error leaves the source alone.
+ignorecommand = ! /usr/bin/python3 /usr/local/libexec/setup-vps-auth-firewall.py eligible <F-PROTO> <time> <ip>
+maxretry = 5
+findtime = 10m
+bantime = 30m
+action = setup-vps-auth

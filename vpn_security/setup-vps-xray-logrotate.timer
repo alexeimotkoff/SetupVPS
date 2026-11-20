@@ -1,0 +1,10 @@
+[Unit]
+Description=Check 3x-ui VPN log sizes every ten minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/10:00
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

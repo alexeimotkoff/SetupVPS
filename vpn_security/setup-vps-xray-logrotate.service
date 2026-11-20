@@ -1,0 +1,7 @@
+[Unit]
+Description=Rotate 3x-ui VPN logs
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/sbin/logrotate --state /var/lib/logrotate/setup-vps-xray.status /etc/setup-vps/xray-logrotate.conf
