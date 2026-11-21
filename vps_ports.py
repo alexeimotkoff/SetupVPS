@@ -142,7 +142,7 @@ def atomic(path, content, mode=0o600):
         Path(name).unlink(missing_ok=True)
 
 
-def command(args, timeout=20):
+def command(args, timeout=20, *, data=None):
     # Compose's normalized model may contain the database password. Never relay CLI output on errors.
     label = [args[0]]
     if tuple(args[:2]) in (("docker", "compose"), ("docker", "network")):
@@ -192,7 +192,8 @@ def command(args, timeout=20):
     try:
         run = subprocess.run(
             args,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if data is None else None,
+            input=data,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if firewall_command else subprocess.DEVNULL,
             timeout=timeout,
@@ -297,7 +298,7 @@ class Stack:
                 "Ни один Docker Compose версии 2+ не прочитал проект и локальный Docker Engine"
             )
 
-    def compose(self, *args, path=None, timeout=20):
+    def compose(self, *args, path=None, timeout=20, data=None):
         return self.run(
             [
                 *self.cli,
@@ -314,6 +315,7 @@ class Stack:
                 *args,
             ],
             timeout=timeout,
+            **({"data": data} if data is not None else {}),
         )
 
     def config(self, path, roles, managed):

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,21 +12,47 @@ import setup_vps
 
 
 class SecureInstallTests(unittest.TestCase):
-    def test_apt_reports_other_errors_and_stops_waiting_at_deadline(self):
-        for message, now in (
-            ("E: signatures could not be verified", 4),
-            ("Could not get lock /var/lib/apt/lists/lock. It is held by process 3", 301),
+    @unittest.skipUnless(sys.platform.startswith("linux"), "APT uses Linux file locks")
+    def test_daily_updater_and_installer_share_lock_and_release_it_on_failure(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "daily_lock"
+            exclusive = fcntl.LOCK_EX | fcntl.LOCK_NB
+            with (
+                path.open("ab") as updater,
+                patch.object(provision, "command", return_value=f"StateDir='{directory}/'"),
+                patch.object(
+                    provision, "event", side_effect=lambda **_: fcntl.flock(updater, fcntl.LOCK_UN)
+                ) as busy,
+            ):
+                fcntl.flock(updater, exclusive)
+                with (
+                    self.assertRaisesRegex(RuntimeError, "package failure"),
+                    provision.apt_daily_session(),
+                ):
+                    busy.assert_called_once()
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(updater, exclusive)
+                    raise RuntimeError("package failure")
+                with provision.apt_daily_session():
+                    busy.assert_called_once()
+                fcntl.flock(updater, exclusive)
+
+    def test_apt_reports_real_errors_without_retrying(self):
+        for message in (
+            "E: signatures could not be verified",
+            "E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)",
+            "E: Could not get lock /var/lib/apt/lists/lock - open (13: Permission denied)",
         ):
             with (
                 self.subTest(message=message),
-                patch.object(provision, "command", side_effect=RuntimeError(message)),
-                patch.object(provision.time, "monotonic", side_effect=[0, now]),
-                patch.object(provision.time, "sleep") as sleep,
+                patch.object(provision, "command", side_effect=RuntimeError(message)) as run,
                 self.assertRaises(RuntimeError) as caught,
             ):
                 provision.update_apt_indexes()
             self.assertEqual(str(caught.exception), message)
-            sleep.assert_not_called()
+            run.assert_called_once()
 
     def test_system_upgrade_waits_for_another_apt_index_update(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -38,20 +65,45 @@ class SecureInstallTests(unittest.TestCase):
                 patch.object(provision, "SYSTEM_UPDATE_RECORD", record),
                 patch.object(provision, "boot_id", return_value="fixture-boot"),
                 patch.object(provision, "command", side_effect=[locked, 0, 0]) as command,
+                patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext),
+                patch.object(provision, "wait_for_apt_lists") as wait,
                 patch.object(provision, "install_speedtest"),
                 patch.object(provision, "speedtest_version", return_value="fixture"),
                 patch.object(provision, "event"),
-                patch.object(provision.time, "sleep") as sleep,
+                patch.object(provision.time, "monotonic", side_effect=[0, 601]),
             ):
                 self.assertEqual(provision.prepare_system("fixture", "amd64"), "fixture-boot")
             self.assertEqual(
                 [call.args[-1] for call in command.call_args_list], ["update", "update", "upgrade"]
             )
-            sleep.assert_called_once()
+            wait.assert_called_once_with("/var/lib/apt/lists/lock")
+            self.assertIn("DPkg::Lock::Timeout=-1", command.call_args.args)
             self.assertIn(
                 "Waiting for cache lock: Could not get lock /var/lib/apt/lists/lock",
                 stderr.getvalue(),
             )
+
+    def test_failed_upgrade_can_resume_from_the_same_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "updated"
+            with (
+                patch.object(provision, "SYSTEM_UPDATE_RECORD", record),
+                patch.object(provision, "boot_id", return_value="fixture-boot"),
+                patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext),
+                patch.object(provision, "update_apt_indexes"),
+                patch.object(
+                    provision, "change_packages", side_effect=[RuntimeError("disk full"), None]
+                ),
+                patch.object(provision, "install_speedtest") as speedtest,
+                patch.object(provision, "speedtest_version", return_value="fixture"),
+                patch.object(provision, "event"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "disk full"):
+                    provision.prepare_system("fixture", "amd64")
+                self.assertFalse(record.exists())
+                speedtest.assert_not_called()
+                self.assertEqual(provision.prepare_system("fixture", "amd64"), "fixture-boot")
+                self.assertEqual(record.read_text(), "fixture\nfixture-boot\n")
 
     def test_reports_blocked_services_on_scoped_ipv6_interfaces(self):
         with tempfile.TemporaryDirectory() as directory:

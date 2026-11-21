@@ -1402,8 +1402,30 @@ esac
 if [ ! -x /usr/bin/python3 ]; then
     [ -d /run/systemd/system ] && command -v apt-get >/dev/null || fail "Missing systemd or APT on $ID ${VERSION_ID:-}"
     printf 'Preparing Python 3 on %s %s\\n' "$ID" "${VERSION_ID:-}" >&2
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get -q update </dev/null >&2 && apt-get -yq --no-remove install python3 </dev/null >&2 || fail 'APT could not install python3; see SSH log'
+    export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+    eval "$(apt-config shell StateDir Dir::State/d)"
+    (
+        if ! flock -xn 9; then
+            echo 'Automatic APT update in progress. Waiting for it to finish.'
+            flock -x 9 || exit 1
+        fi
+        (
+            waiting=
+            until result=$(apt-get -q update 2>&1); do
+                case "$result" in
+                    *'Could not get lock '*'held by process'*|*'Could not get lock '*'Resource temporarily unavailable'*)
+                        if [ -z "$waiting" ]; then
+                            echo 'Waiting for cache lock: another APT process is updating package lists'
+                            waiting=yes
+                        fi
+                        sleep 2 ;;
+                    *) printf '%s\\n' "$result"; exit 1 ;;
+                esac
+            done
+            printf '%s\\n' "$result"
+            apt-get -o DPkg::Lock::Timeout=-1 -yq --no-remove install python3
+        ) 9>&-
+    ) 9>>"${StateDir}/daily_lock" </dev/null >&2 || fail 'APT could not install python3; see SSH log'
 fi
 /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || fail "Python 3.8+ required on $ID ${VERSION_ID:-}"
 printf 'SETUPVPS-READY\\n'
@@ -1498,6 +1520,7 @@ def provision(
         },
         "pub": pub,
         "compose_yaml": template,
+        "public_ip": host,
         "server_assets": {name: (HERE / name).read_text(encoding="utf8") for name in SERVER_ASSETS},
         "initial_port": args.initial_port,
         "vpn_port": state.get("ports", {}).get("inbound", state.get("vpn_port")),

@@ -3,7 +3,6 @@
 import base64
 import contextlib
 import hashlib
-import http.cookiejar
 import ipaddress
 import json
 import os
@@ -21,9 +20,8 @@ import traceback
 import uuid
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import unquote, urlencode
+from urllib.parse import unquote
 from urllib.request import (
-    HTTPCookieProcessor,
     ProxyHandler,
     Request,
     build_opener,
@@ -52,7 +50,9 @@ SPEEDTEST_HASH = {
 SERVER_ASSETS = {
     "ingress.py": INGRESS,
     "vpn_security/setup-vps-ingress.service": "/etc/systemd/system/setup-vps-ingress.service",
-    "vps_ports.py": "/usr/local/sbin/vps-port",
+    "vps_ports.py": "/usr/local/libexec/setup-vps/vps_ports.py",
+    "vps_trojan.py": "/usr/local/libexec/setup-vps/vps_trojan.py",
+    "panel_api.py": "/usr/local/libexec/setup-vps/panel_api.py",
     "vpn_security/filter.conf": "vpn_security/filter.conf",
     "vpn_security/fail2ban.local": "vpn_security/fail2ban.local",
     "vpn_security/action.conf": "vpn_security/action.conf",
@@ -145,8 +145,13 @@ def install_server_assets(assets, ports, *, system_root=Path("/")):
             if destination.startswith("/")
             else PROJECT / destination
         )
-        mode = 0o755 if name == "vps_ports.py" else 0o644
-        atomic(path, assets[name], mode)
+        atomic(path, assets[name], 0o644)
+    for name, module in (("vps-port", "vps_ports.py"), ("vps-trojan", "vps_trojan.py")):
+        atomic(
+            system_root / "usr/local/sbin" / name,
+            f'#!/bin/sh\nexec /usr/bin/python3 -EsB {SERVER_ASSETS[module]} "$@"\n',
+            0o755,
+        )
     for name in ("logs", "fail2ban-db", "security/ports"):
         (PROJECT / name).mkdir(parents=True, exist_ok=True, mode=0o700)
     for name in ("access.log", "error.log"):
@@ -246,31 +251,6 @@ def assigned_ports(path, initial, vpn_port=None):
             raise RuntimeError("Cannot allocate a free TCP port for " + role)
     atomic(path, json.dumps(ports))
     return ports
-
-
-class Panel:
-    def __init__(self, endpoint, username, passwd):
-        self.url = endpoint.rstrip("/") + "/"
-        self.http = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
-        self.csrf = ""
-        self.csrf = self.request("csrf-token")
-        self.request("login", {"username": username, "password": passwd})
-        self.csrf = self.request("csrf-token")
-
-    def request(self, path, body=None, *, form=False):
-        headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": self.csrf}
-        data = None
-        if body is not None:
-            headers["Content-Type"] = (
-                "application/x-www-form-urlencoded" if form else "application/json"
-            )
-            data = urlencode(body).encode() if form else json.dumps(body).encode()
-        req = Request(self.url + path, data=data, headers=headers)
-        with self.http.open(req, timeout=15) as resp:
-            result = json.load(resp)
-        if not result.get("success"):
-            raise RuntimeError("3x-ui rejected " + path)
-        return result.get("obj")
 
 
 def normalize_panel_path(path):
@@ -507,19 +487,33 @@ def speedtest_version():
     return version[0]
 
 
+@contextlib.contextmanager
+def apt_daily_session():
+    """Share apt.systemd.daily's own lock while running a batch of package operations."""
+    import fcntl
+
+    setting = command("apt-config", "shell", "StateDir", "Dir::State/d", capture=True)
+    (assignment,) = shlex.split(setting)
+    state_dir = Path(assignment.split("=", 1)[1])
+    with (state_dir / "daily_lock").open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            event(info="Система автоматически обновляет пакеты. Мастер продолжит после завершения.")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def change_packages(*args):
+    # Other package managers may also use dpkg independently of the daily service.
+    command("apt-get", "-o", "DPkg::Lock::Timeout=-1", *args)
+
+
 def install_speedtest(arch):
     if installed("speedtest"):
         return
     if not installed("ca-certificates"):
-        command(
-            "apt-get",
-            "-o",
-            "DPkg::Lock::Timeout=300",
-            "-y",
-            "--no-remove",
-            "install",
-            "ca-certificates",
-        )
+        change_packages("-y", "--no-remove", "install", "ca-certificates")
     # Ookla publishes these .deb files with ca-certificates as their only dependency.
     filename = f"speedtest_1.2.0.84-1.ea6b6773cf_{arch}.deb"
     url = (
@@ -535,14 +529,19 @@ def install_speedtest(arch):
         deb = folder / filename
         deb.write_bytes(package)
         deb.chmod(0o644)
-        command(
-            "apt-get", "-o", "DPkg::Lock::Timeout=300", "-y", "--no-remove", "install", str(deb)
-        )
+        change_packages("-y", "--no-remove", "install", str(deb))
+
+
+def wait_for_apt_lists(path):
+    import fcntl
+
+    # APT uses a POSIX write lock. Wait on that inode, then close it before apt-get retries.
+    with contextlib.suppress(FileNotFoundError), Path(path).open("rb") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_SH)
 
 
 def update_apt_indexes(*options):
     # DPkg::Lock::Timeout does not cover APT's separate package-list lock.
-    deadline = time.monotonic() + 300
     while True:
         try:
             output = command("apt-get", *options, "update", quiet=True, capture=True)
@@ -551,19 +550,13 @@ def update_apt_indexes(*options):
             return
         except RuntimeError as exc:
             message = str(exc)
-            remaining = deadline - time.monotonic()
-            lock = re.search(r"Could not get lock /var/lib/apt/lists/lock[^\r\n]*", message)
-            if (
-                remaining <= 0
-                or not lock
-                or not any(
-                    text in message
-                    for text in ("held by process", "Resource temporarily unavailable")
-                )
+            lock = re.search(r"Could not get lock (/[^\r\n]+?/lock)(?:\. | - )[^\r\n]*", message)
+            if not lock or not any(
+                text in lock[0] for text in ("held by process", "Resource temporarily unavailable")
             ):
                 raise
             print(f"Waiting for cache lock: {lock.group()}", file=sys.stderr, flush=True)
-            time.sleep(min(5, remaining))
+            wait_for_apt_lists(lock[1])
 
 
 def prepare_system(installation, arch):
@@ -586,21 +579,19 @@ def prepare_system(installation, arch):
         APT_LISTCHANGES_FRONTEND="none",
     )
     event(progress="Обновление индексов APT")
-    update_apt_indexes("-o", "APT::Update::Error-Mode=any", "-o", "DPkg::Lock::Timeout=300")
-    event(progress="Обновление установленных пакетов ОС (apt upgrade)")
-    command(
-        "apt-get",
-        "-o",
-        "DPkg::Lock::Timeout=300",
-        "-o",
-        "Dpkg::Options::=--force-confold",
-        "-y",
-        "--with-new-pkgs",
-        "--no-remove",
-        "upgrade",
-    )
-    event(progress="Установка и проверка Ookla Speedtest CLI")
-    install_speedtest(arch)
+    with apt_daily_session():
+        update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+        event(progress="Обновление установленных пакетов ОС (apt upgrade)")
+        change_packages(
+            "-o",
+            "Dpkg::Options::=--force-confold",
+            "-y",
+            "--with-new-pkgs",
+            "--no-remove",
+            "upgrade",
+        )
+        event(progress="Установка и проверка Ookla Speedtest CLI")
+        install_speedtest(arch)
     event(info=speedtest_version())
     atomic(SYSTEM_UPDATE_RECORD, f"{installation}\n{current}\n", 0o644)
     return current
@@ -772,7 +763,7 @@ def install_docker_packages(selected, engine):
         raise RuntimeError(
             f"На VPS с Docker {engine} есть контейнеры. Для замены движка требуется чистый VPS."
         )
-    command("apt-get", "-yq", *([] if removed else ["--no-remove"]), "install", *selected)
+    change_packages("-yq", *([] if removed else ["--no-remove"]), "install", *selected)
 
 
 def packages(distro, suite, arch, template):
@@ -781,8 +772,7 @@ def packages(distro, suite, arch, template):
     os.environ.pop("DOCKER_CONTEXT", None)
     os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
     update_apt_indexes("-q")
-    command(
-        "apt-get",
+    change_packages(
         "-yq",
         "--no-remove",
         "-o",
@@ -797,6 +787,7 @@ def packages(distro, suite, arch, template):
         "fail2ban",
         "logrotate",
         "python3-systemd",
+        "qrencode",
     )
     engine = ""
     if command("systemctl", "cat", "docker.service", quiet=True, check=False) == 0:
@@ -1065,6 +1056,8 @@ def account(request):
 
 
 def wait_panel(username, password, port, base_path):
+    from panel_api import Panel
+
     url = f"http://127.0.0.1:{port}{base_path}"
     for attempt in range(60):
         try:
@@ -1553,18 +1546,12 @@ def deploy(req):
         event(progress="Включение UFW и фильтра IPv4/IPv6 до публикаций Docker")
         os.environ["DEBIAN_FRONTEND"] = "noninteractive"
         if not all(shutil.which(tool) for tool in ("ufw", "nft")):
-            update_apt_indexes("-o", "DPkg::Lock::Timeout=300")
-            command(
-                "apt-get",
-                "-y",
-                "--no-remove",
-                "-o",
-                "DPkg::Lock::Timeout=300",
-                "install",
-                "ufw",
-                "nftables",
-            )
+            with apt_daily_session():
+                update_apt_indexes()
+                change_packages("-y", "--no-remove", "install", "ufw", "nftables")
         install_server_assets(req["server_assets"], ports)
+        sys.path.insert(0, "/usr/local/libexec/setup-vps")
+        atomic(DATA / "public-ip", str(ipaddress.ip_address(req["public_ip"])) + "\n")
         command("systemctl", "daemon-reload")
         command("/usr/bin/python3", "-IB", INGRESS, "--install")
         event(progress="Проверка нового входа по SSH с включённым firewall")
@@ -1578,7 +1565,8 @@ def deploy(req):
             reboot_system(before, confirm=True)
             return
         event(progress="Установка пакетов, Docker и Docker Compose")
-        packages(distro, suite, arch, req["compose_yaml"])
+        with apt_daily_session():
+            packages(distro, suite, arch, req["compose_yaml"])
         event(progress="Настройка Fail2ban и ротации журналов")
         configure_fail2ban(ports)
         command("systemctl", "start", "setup-vps-xray-logrotate.service")
