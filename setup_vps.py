@@ -530,49 +530,69 @@ def rollback_local(alias, host, log, archive_legacy_key=False):
         log.note(f"Локальный откат завершён. Архив {archive}")
 
 
-def receipt(alias, host, key, state):
-    # Key is already installed. The displayed copy command also works on a repeat.
+def direct_ssh_command(host, key, state):
     ports = state["ports"]
-    username = state["username"]
-    panel_url = (
-        f"http://127.0.0.1:{ports['local']}{saved_panel_path(state)} -- 3x-ui"
-        if "panel_path" in state
-        else "URL 3x-ui не сохранён."
-    )
-    dest = f"{username}@{host}"
     trust = trust_option(key, state)
+    options = ()
     if uses_reference_options(state):
-        options = " ".join(
-            ssh_options(
-                (
-                    *ALIAS_SSH_OPTIONS,
-                    "BatchMode=yes",
-                    f"UserKnownHostsFile={trust}",
-                    "UpdateHostKeys=no",
-                )
-            )
+        options = (
+            *ALIAS_SSH_OPTIONS,
+            "BatchMode=yes",
+            f"UserKnownHostsFile={trust}",
+            "UpdateHostKeys=no",
         )
-        direct = f"ssh -i ~/.ssh/{key} {options} -p {ports['ssh']}"
+    elif trust:
+        options = (f"UserKnownHostsFile={trust}", "StrictHostKeyChecking=yes")
+    command = ["ssh", "-p", str(ports["ssh"]), "-i", f"~/.ssh/{key}", *ssh_options(options)]
+    tunnel = f"127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']}"
+    return " ".join([*command, "-L", tunnel, f"{state['username']}@{host}"])
+
+
+def receipt(alias, host, key, state):
+    ports = state.get("ports")
+    verified = state.get("verified", False)
+    status = (
+        "Установка завершена" if verified else "Установка прервана · данные для восстановления"
+    )
+    sections = [f"SetupVPS · {status}\nСервер    {alias} · {host}"]
+
+    if verified:
+        sections.append(f"1. Подключитесь к VPS из PowerShell\n   ssh {alias}")
     else:
-        pin = f" -o UserKnownHostsFile={trust} -o StrictHostKeyChecking=yes" if trust else ""
-        direct = f"ssh -i ~/.ssh/{key}{pin} -p {ports['ssh']}"
-    duplicate_safe = (
-        '"umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; '
-        "tr -d '\\r' | cut -d' ' -f1,2 | "
-        '(grep -vxFf ~/.ssh/authorized_keys || true) >> ~/.ssh/authorized_keys"'
+        sections.append(
+            "Чтобы продолжить, запустите мастер с теми же IP и алиасом.\n"
+            "Мастер мог ещё не применить сохранённые данные на VPS."
+        )
+    if ports and "panel_path" in state:
+        heading = (
+            "2. Оставьте окно SSH открытым и откройте панель в браузере"
+            if verified
+            else "Сохранённый адрес панели (доступ ещё не подтверждён)"
+        )
+        sections.append(f"{heading}\n   http://127.0.0.1:{ports['local']}{saved_panel_path(state)}")
+    elif ports:
+        sections.append("URL 3x-ui не сохранён.")
+
+    sections.append(
+        "Данные для входа\n"
+        f"   Логин SSH и 3x-ui            {state['username']}\n"
+        f"   Пароль пользователя и 3x-ui  {state['user_password']}\n"
+        f"   Пароль root для su -         {state['root']}"
     )
-    return (
-        f"root\t{state['root']}\n{username}\t{state['user_password']}\tон же для 3x-ui\n"
-        f"{ports['ssh']} - порт ssh\n{ports['inbound']} - первоначально выделенный порт Xray (TCP)\n"
-        f"{ports['panel']} - порт панели на VPS (127.0.0.1)\n"
-        f"{ports['local']} - порт SSH-туннеля на ПК (127.0.0.1)\n\n{host}\n\n{panel_url}\n\n"
-        f"cat ~/.ssh/{key}.pub | {direct} {dest} {duplicate_safe}\n\n"
-        f"ssh {alias}\n{direct} -L 127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']} {dest}\n\n"
-        "su -                       # перейти в root после входа на VPS по SSH\n"
-        "vps-port add 24443/tcp     # добавить порт, подставьте свой номер и протокол (tcp или udp)\n"
-        "vps-port list              # показать опубликованные порты\n"
-        "vps-port remove 24443/tcp  # удалить порт"
+    if ports:
+        sections.append(
+            "Порты сервера\n"
+            f"   SSH                          {ports['ssh']}/tcp\n"
+            f"   Первое VPN-подключение       {ports['inbound']}/tcp"
+        )
+        direct = direct_ssh_command(host, key, state)
+        sections.append(f"Подключение по IP с туннелем к панели\n   {direct}")
+    else:
+        sections.append("Порты ещё не сохранены.")
+    sections.append(
+        f"Показать отчёт ещё раз из папки SetupVPS\n   .\\setup.cmd --credentials-by-alias {alias}"
     )
+    return "\n\n".join(sections)
 
 
 def wire_script(source):
@@ -1714,17 +1734,8 @@ def main():
             state = read_state(statepath)
             if args.host is not None and str(ipaddress.ip_address(args.host)) != state["host"]:
                 raise ValueError("Указанный IP отличается от сохранённого для этого алиаса.")
-            if not state.get("verified"):
-                print(
-                    "Установка не подтверждена. Ниже сохранённые данные для восстановления.",
-                    file=sys.stderr,
-                )
-            if "ports" in state:
-                print(
-                    receipt(args.alias, state["host"], identity_relative(args.alias, state), state)
-                )
-            else:
-                print(f"root\t{state['root']}\n{state['username']}\t{state['user_password']}")
+            key = identity_relative(args.alias, state) if state.get("ports") else None
+            print(receipt(args.alias, state["host"], key, state))
         else:
             sshdir = Path.home() / ".ssh"
             sshdir.mkdir(mode=0o700, parents=True, exist_ok=True)
