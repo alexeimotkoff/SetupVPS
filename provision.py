@@ -52,6 +52,7 @@ SERVER_ASSETS = {
     "vpn_security/setup-vps-ingress.service": "/etc/systemd/system/setup-vps-ingress.service",
     "vps_ports.py": "/usr/local/libexec/setup-vps/vps_ports.py",
     "vps_trojan.py": "/usr/local/libexec/setup-vps/vps_trojan.py",
+    "vps_client.py": "/usr/local/libexec/setup-vps/vps_client.py",
     "panel_api.py": "/usr/local/libexec/setup-vps/panel_api.py",
     "vpn_security/filter.conf": "vpn_security/filter.conf",
     "vpn_security/fail2ban.local": "vpn_security/fail2ban.local",
@@ -146,7 +147,11 @@ def install_server_assets(assets, ports, *, system_root=Path("/")):
             else PROJECT / destination
         )
         atomic(path, assets[name], 0o644)
-    for name, module in (("vps-port", "vps_ports.py"), ("vps-trojan", "vps_trojan.py")):
+    for name, module in (
+        ("vps-port", "vps_ports.py"),
+        ("vps-trojan", "vps_trojan.py"),
+        ("vps-client", "vps_client.py"),
+    ):
         atomic(
             system_root / "usr/local/sbin" / name,
             f'#!/bin/sh\nexec /usr/bin/python3 -EsB {SERVER_ASSETS[module]} "$@"\n',

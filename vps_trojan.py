@@ -466,7 +466,7 @@ def display(link):
     print(link, flush=True)
     # Never expose the bearer credential through qrencode's process arguments.
     subprocess.run(
-        ["qrencode", "-t", "ANSIUTF8", "-m", "4", "-o", "-"], input=link.encode("ascii"), check=True
+        ["qrencode", "-t", "ANSIUTF8", "-m", "4", "-o", "-"], input=link.encode("utf-8"), check=True
     )
 
 

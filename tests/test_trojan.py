@@ -260,7 +260,7 @@ class ConnectionTests(unittest.TestCase):
             target = Path(temp)
             with patch.object(provision, "PROJECT", target / "stack"):
                 provision.install_server_assets(assets, {"inbound": 3240}, system_root=target)
-            for name in ("vps-trojan", "vps-port"):
+            for name in ("vps-trojan", "vps-port", "vps-client"):
                 body = (target / "usr/local/sbin" / name).read_text()
                 module = body.split(" -EsB ")[1].split()[0].lstrip("/")
                 self.assertTrue((target / module).is_file())
@@ -282,14 +282,14 @@ class ConnectionTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "trojan-20008.json").read_bytes()), first)
 
     def test_qr_encodes_exactly_the_displayed_uri_without_secret_in_arguments(self):
-        link = "trojan://test-only@1.1.1.1:24443?type=tcp&security=none#trojan-connection"
+        link = "trojan://test-only@1.1.1.1:24443?type=tcp&security=none#Подключение"
         with (
             patch("sys.stdout", new_callable=io.StringIO) as output,
             patch("subprocess.run") as run,
         ):
             trojan.display(link)
         self.assertEqual(output.getvalue(), link + "\n")
-        self.assertEqual(run.call_args.kwargs["input"], link.encode("ascii"))
+        self.assertEqual(run.call_args.kwargs["input"], link.encode("utf-8"))
         self.assertNotIn(link, " ".join(run.call_args.args[0]))
 
     def test_client_taken_during_add_gets_the_next_suffix_on_the_original_name(self):

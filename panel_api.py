@@ -22,7 +22,7 @@ def check_xray_config(compose, config, **options):
 
 
 class DuplicateClientEmail(RuntimeError):
-    """The panel rejected the add before creating an inbound."""
+    """The panel rejected the name before creating the client or inbound."""
 
 
 class Panel:
@@ -46,9 +46,9 @@ class Panel:
         with self.http.open(req, timeout=15) as resp:
             result = json.load(resp)
         if not result.get("success"):
-            if (
-                path == "panel/api/inbounds/add"
-                and "duplicate email:" in (result.get("msg") or "").lower()
+            message = (result.get("msg") or "").lower()
+            if (path == "panel/api/inbounds/add" and "duplicate email:" in message) or (
+                path == "panel/api/clients/add" and "email already in use:" in message
             ):
                 raise DuplicateClientEmail("3x-ui: имя клиента уже занято.")
             raise RuntimeError("3x-ui rejected " + path)
