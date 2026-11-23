@@ -396,11 +396,22 @@ class Stack:
 
     def database(self, expected=None):
         info = self.inspect("postgres")
-        identity = [info["id"], info["started"]]
-        if bindings(info["ports"]) or (expected is not None and expected != identity):
-            raise ValueError(
-                "Изменился контейнер PostgreSQL, его время запуска или публикации"
-            )
+        if bindings(info["ports"]):
+            raise ValueError("У контейнера PostgreSQL обнаружена публикация портов")
+        # Query the inspected container by ID even if Compose replaces it concurrently.
+        database_id = self.run(
+            [
+                "docker", "exec", info["id"], "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                "-U", "xui", "-d", "xui", "-c",
+                "SELECT system_identifier, oid FROM pg_catalog.pg_control_system() "
+                "CROSS JOIN pg_catalog.pg_database WHERE datname = current_database()",
+            ]
+        )
+        if not re.fullmatch(r"-?[0-9]+\|[0-9]+", database_id):
+            raise ValueError("Не удалось определить идентификаторы кластера PostgreSQL и базы xui")
+        identity = {"container": info["id"], "started": info["started"], "database": database_id}
+        if expected is not None and expected != identity:
+            raise ValueError("Во время операции изменился контейнер PostgreSQL, его время запуска или база xui")
         return identity
 
     def app_bindings(self, configured):
@@ -536,15 +547,29 @@ def recover(project, journal, roles, stack):
     orig, new = (record[key].encode("ascii") for key in ("before", "after"))
     block = Block(path.read_bytes(), roles["inbound"])
     desired = Block(block.head + orig + block.tail, roles["inbound"])
-    install_block(path, roles["inbound"], (orig, new), orig)
-    write_list(project, desired.entries)
     was_add = len(desired.entries) < len(
         Block(block.head + new + block.tail, roles["inbound"]).entries
     )
+
+    def restore_files():
+        install_block(path, roles["inbound"], (orig, new), orig)
+        write_list(project, desired.entries)
+
     if was_add:
+        # Always close the interrupted addition, including when PostgreSQL is unavailable.
+        restore_files()
         stack.ingress("--sync")
-    # Restore the old safe publication even if PostgreSQL restarted or the panel moved meanwhile.
-    # Recheck the original DB identity and private panel before clearing the recovery record.
+    db = stack.database()
+    previous = record["postgres"]
+    if isinstance(previous, list):
+        # Old journals only recorded [container ID, StartedAt].
+        same_database = len(previous) == 2 and previous[0] == db["container"]
+    else:
+        same_database = previous["database"] == db["database"]
+    if not same_database:
+        raise ValueError("Не удалось подтвердить исходную базу PostgreSQL из журнала операции")
+    if not was_add:
+        restore_files()
     stack.settings(roles, require_private=False)
     configured = stack.config(path, roles, desired.entries)
     try:
@@ -552,8 +577,8 @@ def recover(project, journal, roles, stack):
     except (ValueError, RuntimeError):
         stack.up()
         stack.app_bindings(configured)
-    stack.database(record["postgres"])
     stack.health(roles["panel"], stack.settings(roles), desired.entries)
+    stack.database(db)
     stack.ingress("--verify" if was_add else "--sync")
     finish(journal)
 

@@ -42,6 +42,13 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         return out.getvalue()
 
+    def assert_framed_report(self, report, status):
+        lines = report.strip().splitlines()
+        self.assertRegex(lines[0], r"^=+ ДАННЫЕ ДЛЯ ВХОДА =+$")
+        self.assertEqual(lines[2], f"SetupVPS · {status}")
+        self.assertEqual(lines[-1], "=" * len(lines[0]))
+        self.assertNotIn("отчёт", report.casefold())
+
     def test_completed_install_and_lookup_print_the_same_copyable_report(self):
         self.state.update(ports=self.ports, cutover=True, os_update_boot="updated-boot")
         setup_vps.save_state(self.state_path, self.state)
@@ -62,8 +69,8 @@ class ReceiptTests(unittest.TestCase):
 
         report = self.run_wizard("--credentials-by-alias", "MY-VPS")
         self.assertEqual(installed, report)
+        self.assert_framed_report(report, "Установка завершена")
         lines = [line.strip() for line in report.splitlines()]
-        self.assertEqual(lines[0], "SetupVPS · Установка завершена")
         self.assertIn("ssh my-vps", lines)
         self.assertIn("http://127.0.0.1:18240/team/desk/", lines)
         self.assertIn(r".\setup.cmd --credentials-by-alias my-vps", lines)
@@ -82,14 +89,16 @@ class ReceiptTests(unittest.TestCase):
             self.assertIn(part, direct)
         for omitted in ("authorized_keys", "vps-port ", self.state["db"]):
             self.assertNotIn(omitted, report)
+        (log_path,) = (self.state_path.parent / "logs").glob("*.log")
+        log = log_path.read_text(encoding="utf8")
+        for value in ("ДАННЫЕ ДЛЯ ВХОДА", self.state["user_password"], self.state["root"]):
+            self.assertNotIn(value, log)
 
     def test_interrupted_report_with_ports_keeps_saved_connection_details(self):
         self.state.update(ports=self.ports, cutover=True)
         setup_vps.save_state(self.state_path, self.state)
         report = self.run_wizard("--credentials-by-alias", "my-vps")
-        self.assertEqual(
-            report.splitlines()[0], "SetupVPS · Установка прервана · данные для восстановления"
-        )
+        self.assert_framed_report(report, "Установка прервана · данные для восстановления")
         self.assertIn("http://127.0.0.1:18240/team/desk/", report)
         self.assertIn("vpsuser@203.0.113.10", report)
         self.assertNotIn("1. Подключитесь", report)
@@ -98,9 +107,7 @@ class ReceiptTests(unittest.TestCase):
         self.state["layout"] = 3
         setup_vps.save_state(self.state_path, self.state)
         report = self.run_wizard("--credentials", "--alias", "my-vps")
-        self.assertEqual(
-            report.splitlines()[0], "SetupVPS · Установка прервана · данные для восстановления"
-        )
+        self.assert_framed_report(report, "Установка прервана · данные для восстановления")
         for value in ("203.0.113.10", "vpsuser", self.state["root"], self.state["user_password"]):
             self.assertIn(value, report)
         self.assertNotIn("http://", report)

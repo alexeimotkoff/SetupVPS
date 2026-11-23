@@ -40,6 +40,8 @@ BOOTSTRAP_SOURCE = globals().get("BOOTSTRAP_SOURCE", b"")
 COMPOSE_CLI = ()
 SYSTEM_UPDATE_RECORD = Path("/etc/setup-vps-os-update-v1")
 SSH_READY = Path("/etc/setup-vps-ssh-id")
+ACCESS_BOOT_UNIT = Path("/etc/systemd/system/setup-vps-access-rollback.service")
+SSH_SOCKET_DROPIN = Path("/etc/systemd/system/ssh.socket.d/zz-setup-vps.conf")
 INGRESS = "/usr/local/libexec/setup-vps/ingress.py"
 SPEEDTEST_HASH = {
     "amd64": "35e084567a6388631fb10cf01e5e0d6b57a67d34ede2b72ba111b3d9164c8b94",
@@ -119,6 +121,15 @@ def command(*args, data=None, capture=False, quiet=False, check=True, label=None
     return p.stdout.decode(errors="replace").strip() if capture else p.returncode
 
 
+def sync_directory(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def atomic(path, data, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".setup-vps-")
@@ -130,6 +141,7 @@ def atomic(path, data, mode=0o600):
             f.flush()
             os.fsync(f.fileno())
         os.replace(name, path)
+        sync_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -329,6 +341,7 @@ def swap_active():
 
 
 SWAP_LINE = "/swapfile none swap sw 0 0"
+SWAP_SIZE = 2 * 1024**3
 
 
 def create_swap():
@@ -337,15 +350,22 @@ def create_swap():
     fstab = Path("/etc/fstab")
     if marker.exists():
         own = json.loads(marker.read_text())
-        if not path.exists() or [path.stat().st_dev, path.stat().st_ino] != own["id"]:
+        if path.is_symlink() or not path.is_file():
             raise RuntimeError("Temporary swap file changed; inspect /swapfile")
-    elif path.exists() or path.is_symlink():
-        if not swap_active():
-            raise RuntimeError(
-                "/swapfile already exists and is not active; inspect it before building"
-            )
-        return
+        st = path.stat()
+        if [st.st_dev, st.st_ino] != own["id"]:
+            raise RuntimeError("Temporary swap file changed; inspect /swapfile")
     else:
+        # swapon reports usable bytes, excluding the header page (up to 64 KiB on arm64).
+        sizes = command("swapon", "--show=SIZE", "--bytes", "--noheadings", "--raw", capture=True)
+        if sum(int(size) for size in sizes.split()) >= SWAP_SIZE - 65536:
+            return
+        if path.exists() or path.is_symlink():
+            if not swap_active():
+                raise RuntimeError(
+                    "/swapfile already exists and is not active; inspect it before building"
+                )
+            return
         if any(x.split() and x.split()[0] == "/swapfile" for x in fstab.read_text().splitlines()):
             raise RuntimeError("Existing /swapfile entry in fstab")
         if shutil.disk_usage("/").free < 3 * 1024**3:
@@ -356,13 +376,17 @@ def create_swap():
             atomic(marker, json.dumps({"id": [st.st_dev, st.st_ino]}))
     if not swap_active():
         with path.open("r+b") as f:
-            f.seek(0)
+            if command("findmnt", "-n", "-o", "FSTYPE", "-T", path, capture=True) == "btrfs":
+                # Btrfs only accepts the NOCOW attribute before data is allocated.
+                # This file may still contain data from an interrupted earlier build.
+                f.truncate(0)
+                command("chattr", "+C", path)
             subprocess.run(
                 ["dd", "if=/dev/zero", "bs=1M", "count=2048", "status=none"],
                 stdout=f,
                 check=True,
             )
-            f.truncate(2 * 1024**3)
+            f.truncate(SWAP_SIZE)
         command("mkswap", path, quiet=True)
         command("swapon", path)
     content = fstab.read_text()
@@ -771,6 +795,41 @@ def install_docker_packages(selected, engine):
     change_packages("-yq", *([] if removed else ["--no-remove"]), "install", *selected)
 
 
+HOST_PACKAGES = (
+    "ca-certificates", "git", "openssh-server", "iproute2", "iptables", "ufw",
+    "nftables", "fail2ban", "logrotate", "python3-systemd", "qrencode",
+)
+
+
+def preflight_os_packages(distro, suite):
+    """Check the clean-host installation plan while the provider's SSH login still works."""
+    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+    update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+    if distro == "ubuntu" and not all(apt_candidate(p) for p in ("fail2ban", "qrencode")):
+        event(progress="Подключение компонента universe в настроенных источниках Ubuntu")
+        if not shutil.which("add-apt-repository"):
+            change_packages(
+                "-yq", "--no-remove", "--no-install-recommends", "install", "software-properties-common"
+            )
+        command("add-apt-repository", "-y", "-n", "universe")
+        update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+        missing = [p for p in ("fail2ban", "qrencode") if not apt_candidate(p)]
+        if missing:
+            raise RuntimeError(f"В источниках Ubuntu {suite} нет пакетов universe: {', '.join(missing)}")
+
+    selected = []
+    if not shutil.which("docker"):
+        # The signed Docker repository may be needed before the bulk package installation.
+        if not installed("ca-certificates"):
+            change_packages("-yq", "--no-remove", "install", "ca-certificates")
+        arch = command("dpkg", "--print-architecture", capture=True)
+        selected = docker_packages(distro, suite, arch, "", None, False)
+        if distro == "ubuntu" and suite == "focal" and "docker-ce" in selected:
+            event(info=f"Ubuntu 20.04 использует архивный Docker CE {apt_candidate('docker-ce')} для focal.")
+    plan = command("apt-get", "-s", "install", *HOST_PACKAGES, *selected, capture=True)
+    check_docker_replacements(plan)
+
+
 def packages(distro, suite, arch, template):
     global COMPOSE_CLI
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
@@ -783,16 +842,7 @@ def packages(distro, suite, arch, template):
         "-o",
         "Dpkg::Options::=--force-confold",
         "install",
-        "ca-certificates",
-        "git",
-        "openssh-server",
-        "iproute2",
-        "iptables",
-        "ufw",
-        "fail2ban",
-        "logrotate",
-        "python3-systemd",
-        "qrencode",
+        *HOST_PACKAGES,
     )
     engine = ""
     if command("systemctl", "cat", "docker.service", quiet=True, check=False) == 0:
@@ -1286,10 +1336,37 @@ def transaction_lock(folder):
         yield
 
 
-def reload_ssh(socket_active):
+def reload_ssh(socket_active, *, boot=False):
     command("systemctl", "daemon-reload")
-    units = ["ssh.socket", "ssh.service"] if socket_active else ["ssh.service"]
-    command("systemctl", "restart", *units)
+    ctl = ("systemctl",)
+    if boot:
+        units = ("ssh.socket", "ssh.service") if socket_active else ("ssh.service",)
+        if all(
+            command("systemctl", "show", "-p", "ActiveState", "--value", unit, capture=True) == "inactive"
+            for unit in units
+        ):
+            return  # The normal boot jobs will use the restored configuration.
+        # On a retry SSH may have already started. Its units are ordered after this recovery job.
+        ctl = ("systemctl", "--job-mode=ignore-dependencies")
+    if not socket_active:
+        command(*ctl, "restart", "ssh.service")
+        return
+    # Read the loaded unit even when a failed cutover left the socket inactive.
+    accept = command("systemctl", "show", "-p", "Accept", "--value", "ssh.socket", capture=True)
+    if accept == "yes":
+        # Per-connection ssh@.service units coexist with the socket; ssh.service conflicts.
+        command(*ctl, "restart", "ssh.socket")
+        return
+    if accept != "no":
+        raise RuntimeError("Не удалось определить параметр Accept для ssh.socket")
+    service_active = (
+        command("systemctl", "is-active", "--quiet", "ssh.service", quiet=True, check=False) == 0
+    )
+    # Release both copies of the listener even if a connection just activated ssh.service.
+    command(*ctl, "stop", "ssh.socket", "ssh.service")
+    command(*ctl, "start", "ssh.socket")
+    if service_active:
+        command(*ctl, "start", "ssh.service")
 
 
 def cloud_shells(manifest):
@@ -1306,7 +1383,21 @@ def ssh_secured(installation):
     return True
 
 
+def restore_ssh_settings(record):
+    for name, original in record["files"].items():
+        path = Path(name)
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic(path, base64.b64decode(original[0]), original[1])
+    for user, shell in cloud_shells(record).items():
+        command("usermod", "--shell", shell, user)
+    if "root_hash" in record:
+        command("chpasswd", "-e", data=("root:" + record["root_hash"] + "\n").encode(), quiet=True)
+
+
 def restore_ssh(folder, token):
+    """Read the SSH-only journal left by an earlier installer."""
     with transaction_lock(folder):
         manifest = json.loads((folder / "manifest.json").read_text())
         if (
@@ -1316,20 +1407,143 @@ def restore_ssh(folder, token):
             or (manifest.get("installation") and ssh_secured(manifest["installation"]))
         ):
             return
-        for name, original in manifest["files"].items():
-            path = Path(name)
-            if original is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic(path, base64.b64decode(original[0]), original[1])
-        for user, shell in cloud_shells(manifest).items():
-            command("usermod", "--shell", shell, user)
-        if "root_hash" in manifest:
-            command("chpasswd", "-e", data=("root:" + manifest["root_hash"] + "\n").encode(), quiet=True)
+        restore_ssh_settings(manifest)
         reload_ssh(manifest["socket"])
         atomic(folder / "restored", token)
         if manifest.pop("root_hash", None) is not None:
             atomic(folder / "manifest.json", json.dumps(manifest))
+
+
+def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
+    folder = DATA / "access-rollback"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    journal = folder / "pending.json"
+    token = secrets.token_hex(8)
+    recovery = folder / "recover.py"
+    with transaction_lock(folder):
+        if journal.exists():
+            raise RuntimeError("Предыдущее переключение доступа ещё не завершено")
+        if socket_active is None and not ssh_secured(request["state"]["installation"]):
+            raise RuntimeError("SSH уже был возвращён к исходной конфигурации")
+        originals = {}
+        for path in paths:
+            if path.is_symlink():
+                raise RuntimeError("Unexpected symlink at " + str(path))
+            originals[str(path)] = (
+                [base64.b64encode(path.read_bytes()).decode(), path.stat().st_mode & 0o777]
+                if path.exists() else None
+            )
+        atomic(recovery, BOOTSTRAP_SOURCE)
+        atomic(folder / "ingress.py", request["server_assets"]["ingress.py"])
+        (folder / "firewall.json").unlink(missing_ok=True)
+        command("/usr/bin/python3", "-IB", folder / "ingress.py", "--snapshot", folder)
+        unit = (
+            "[Unit]\nDescription=Restore unconfirmed SetupVPS SSH and firewall settings\n"
+            "DefaultDependencies=no\nAfter=local-fs.target nftables.service\n"
+            "Before=sysinit.target network-pre.target ufw.service "
+            "setup-vps-ingress.service ssh.socket ssh.service\n"
+            f"ConditionPathExists={journal}\n\n"
+            "[Service]\nType=oneshot\n"
+            f"ExecStart=/usr/bin/python3 -IB {recovery} --restore-access-boot\n"
+            "Restart=on-failure\nRestartSec=10s\n\n[Install]\nWantedBy=sysinit.target\n"
+        )
+        if not ACCESS_BOOT_UNIT.is_file() or ACCESS_BOOT_UNIT.read_text() != unit:
+            atomic(ACCESS_BOOT_UNIT, unit, 0o644)
+            command("systemctl", "daemon-reload")
+        command("systemctl", "enable", ACCESS_BOOT_UNIT.name)
+        command("sync")  # Persist the boot unit, its wants link, the helper and the snapshot.
+        record = {
+            "id": token,
+            "installation": request["state"]["installation"],
+            "files": originals,
+            "socket": socket_active,
+            "cloud_shells": shells or {},
+        }
+        atomic(journal, json.dumps(record))
+        try:
+            command(
+                "systemd-run", "--quiet", "--collect", "--unit", "setup-vps-rollback-" + token,
+                "--on-active=4min", "--property=Restart=on-failure", "--property=RestartSec=10s",
+                "/usr/bin/python3", "-IB", recovery, "--restore-access", token,
+            )
+        except BaseException:
+            # No SSH or firewall settings have been changed yet.
+            finish_access_journal(journal)
+            raise
+    return token
+
+
+@contextlib.contextmanager
+def access_step(token):
+    folder = DATA / "access-rollback"
+    with transaction_lock(folder):
+        journal = folder / "pending.json"
+        record = json.loads(journal.read_bytes()) if journal.exists() else {}
+        if record.get("id") != token:
+            raise RuntimeError("Проверка доступа истекла. Повторите установку со входа провайдера.")
+        yield journal, record
+
+
+def finish_access_journal(journal):
+    # A reboot must see either a replayable journal or all of the confirmed/restored settings.
+    command("sync")
+    journal.unlink()
+    sync_directory(journal.parent)
+
+
+def restore_access(token=None, *, boot=False):
+    folder = DATA / "access-rollback"
+    journal = folder / "pending.json"
+    if not journal.exists():
+        return
+    with transaction_lock(folder):
+        if not journal.exists():
+            return
+        record = json.loads(journal.read_bytes())
+        if token is not None and record["id"] != token:
+            return  # A delayed timer from another attempt.
+        restore_ssh_settings(record)
+        try:
+            command(
+                "/usr/bin/python3", "-IB", folder / "ingress.py",
+                "--restore-boot" if boot else "--restore", folder,
+            )
+        finally:
+            if record["socket"] is not None:
+                reload_ssh(record["socket"], boot=boot)
+        finish_access_journal(journal)
+
+
+def secure_ingress(request, ports, hostkey, *, install_assets):
+    journal = DATA / "access-rollback" / "pending.json"
+    if journal.exists():
+        record = json.loads(journal.read_bytes())
+        if record["installation"] != request["state"]["installation"]:
+            raise RuntimeError("Журнал доступа принадлежит другой установке")
+        token = record["id"]
+    else:
+        # Covers existing installations, the first run after reboot, and repairs after Docker starts.
+        token = arm_access_rollback(request)
+    timer = "setup-vps-rollback-" + token + ".timer"
+    try:
+        with access_step(token):
+            command("systemctl", "restart", timer)
+            if install_assets:
+                install_server_assets(request["server_assets"], ports)
+                command("systemctl", "daemon-reload")
+            command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
+            command("/usr/bin/python3", "-IB", INGRESS, "--install")
+        event(progress="Проверка нового входа по SSH с включённым firewall")
+        wait_key(ports["ssh"], hostkey, final=True)
+        with access_step(token) as (journal, _):
+            finish_access_journal(journal)
+    except BaseException:
+        restore_access(token)
+        raise
+    finally:
+        if not journal.exists():
+            command("systemctl", "stop", timer, quiet=True, check=False)
+    event(secured=True)
 
 
 def ssh_switch(request, ports, hostkey, provider_accounts):
@@ -1339,25 +1553,13 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
     username = request["state"]["username"]
     main = Path("/etc/ssh/sshd_config")
     auth = Path("/etc/ssh/sshd_config.d/40-cloud-init.conf")
-    socketconf = Path("/etc/systemd/system/ssh.socket.d/99-setup-vps.conf")
-    backup = DATA / "ssh-rollback"
-    backup.mkdir(exist_ok=True, mode=0o700)
-    manifest = backup / "manifest.json"
-    if manifest.exists() and not (backup / "committed").exists():
-        restore_ssh(backup, json.loads(manifest.read_text())["id"])
-    active = (
-        command("systemctl", "is-active", "--quiet", "ssh.socket", quiet=True, check=False) == 0
-    )
-    originals = {}
-    for path in [main, auth] + ([socketconf] if active else []):
-        if path.is_symlink():
-            raise RuntimeError("Unexpected symlink at " + str(path))
-        originals[str(path)] = (
-            [base64.b64encode(path.read_bytes()).decode(), path.stat().st_mode & 0o777]
-            if path.exists()
-            else None
-        )
-    token = secrets.token_hex(8)
+    # Finish a previous attempt before taking a new baseline via the provider's login.
+    restore_access()
+    legacy = DATA / "ssh-rollback"
+    manifest = legacy / "manifest.json"
+    if manifest.exists() and not (legacy / "committed").exists():
+        restore_ssh(legacy, json.loads(manifest.read_bytes())["id"])
+    active = command("systemctl", "is-active", "--quiet", "ssh.socket", quiet=True, check=False) == 0
     shells = {
         row.pw_name: row.pw_shell
         for row in pwd.getpwall()
@@ -1365,84 +1567,44 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
         and 1000 <= row.pw_uid < 60000
         and row.pw_shell.rsplit("/", 1)[-1] not in ("false", "nologin", "")
     }
-    unit = "setup-vps-rollback-" + token
-    recovery = DATA / "recover.py"
-    atomic(recovery, BOOTSTRAP_SOURCE)
-    with transaction_lock(backup):
-        (backup / "committed").unlink(missing_ok=True)
-        (backup / "restored").unlink(missing_ok=True)
-        atomic(
-            manifest,
-            json.dumps(
-                {
-                    "id": token,
-                    "socket": active,
-                    "files": originals,
-                    "cloud_shells": shells,
-                    "installation": request["state"]["installation"],
-                }
-            ),
-        )
-    command(
-        "systemd-run",
-        "--quiet",
-        "--collect",
-        "--unit",
-        unit,
-        "--on-active=4min",
-        "/usr/bin/python3",
-        "-IB",
-        recovery,
-        "--restore-ssh",
-        token,
-    )
+    paths = [main, auth, SSH_READY] + ([SSH_SOCKET_DROPIN] if active else [])
+    token = arm_access_rollback(request, paths, active, shells)
+    timer = "setup-vps-rollback-" + token + ".timer"
     try:
-        event(info="На VPS запущен четырёхминутный таймер возврата исходной конфигурации SSH.")
+        event(info="Откат SSH и firewall включён до проверки нового входа с ПК и при перезагрузке.")
+        with access_step(token):
+            # A disabled UFW can already have user rules denying the new SSH port.
+            command("ufw", "prepend", "allow", f"{ssh_port}/tcp")
+        probe_new_ssh(ports, hostkey, username)
         event(progress="Применение и проверка нового sshd_config")
-        atomic(auth, auth_rules(), 0o644)
-        atomic(main, ssh_config_text(auth, ssh_port, username), 0o644)
-        if active:
-            binds = f"[Socket]\nListenStream=\nListenStream=0.0.0.0:{ssh_port}\n"
-            if (
-                Path("/proc/net/if_inet6").exists()
-                and Path("/proc/net/if_inet6").read_text().strip()
-            ):
-                binds += f"ListenStream=[::]:{ssh_port}\nBindIPv6Only=ipv6-only\n"
-            atomic(socketconf, binds, 0o644)
-        validate_sshd(main, ssh_port, username)
-        reload_ssh(active)
+        with access_step(token):
+            command("systemctl", "restart", timer)
+            atomic(auth, auth_rules(), 0o644)
+            atomic(main, ssh_config_text(auth, ssh_port, username), 0o644)
+            if active:
+                binds = f"[Socket]\nListenStream=\nListenStream=0.0.0.0:{ssh_port}\n"
+                inet6 = Path("/proc/net/if_inet6")
+                if inet6.exists() and inet6.read_text().strip():
+                    binds += f"ListenStream=[::]:{ssh_port}\nBindIPv6Only=ipv6-only\n"
+                atomic(SSH_SOCKET_DROPIN, binds, 0o644)
+            validate_sshd(main, ssh_port, username)
+            reload_ssh(active)
         wait_key(ssh_port, hostkey, final=True)
-        event(progress="Сохранение пароля root и подтверждение переключения SSH")
-        with transaction_lock(backup):
-            if (backup / "restored").exists():
-                raise RuntimeError("SSH rollback already ran")
-            record = json.loads(manifest.read_bytes())
+        with access_step(token) as (journal, record):
             shadow = command("getent", "shadow", "root", capture=True, quiet=True).split(":")
             if len(shadow) != 9 or shadow[0] != "root":
                 raise RuntimeError("Не удалось подготовить откат учётной записи root")
-            atomic(manifest, json.dumps(dict(record, root_hash=shadow[1])))
+            atomic(journal, json.dumps(dict(record, root_hash=shadow[1])))
             for user in shells:
                 command("usermod", "--shell", "/usr/sbin/nologin", user)
-            command(
-                "chpasswd", data=("root:" + request["state"]["root"] + "\n").encode(), quiet=True
-            )
+            command("chpasswd", data=("root:" + request["state"]["root"] + "\n").encode(), quiet=True)
+            # The next, key-only session can use su. Only its post-firewall ACK commits the journal.
             atomic(SSH_READY, request["state"]["installation"] + "\n", 0o644)
-            atomic(backup / "committed", token)
-            atomic(manifest, json.dumps(record))
-        event(secured=True)
-    finally:
-        # If restoration raises, leave the independent timer armed for another attempt.
-        cause = sys.exc_info()[1]
-        try:
-            restore_ssh(backup, token)
-        except (OSError, RuntimeError, ValueError) as recovery_error:
-            detail = f" Исходный сбой: {cause}." if cause else ""
-            raise RuntimeError(
-                f"VPS не подтвердил возврат конфигурации SSH: {recovery_error}. Таймер отката остаётся включён.{detail}"
-            ) from recovery_error
-        command("systemctl", "stop", unit + ".timer", quiet=True, check=False)
-        if (backup / "restored").exists():
-            event(info="VPS подтвердил восстановление исходной конфигурации SSH.")
+            command("systemctl", "restart", timer)
+        event(handoff=True)
+    except BaseException:
+        restore_access(token)
+        raise
 
 
 def prepare_ssh(req, ports, provider_accounts):
@@ -1456,11 +1618,8 @@ def prepare_ssh(req, ports, provider_accounts):
     username = req["state"]["username"]
     event(progress=f"Настройка учётной записи и публичного ключа {username}")
     account(req)
-    if shutil.which("ufw") and "Status: active" in command("ufw", "status", capture=True):
-        command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
     hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
-    event(progress="Проверка нового SSH-ключа и переключение с таймером отката")
-    probe_new_ssh(ports, hostkey, username)
+    event(progress="Проверка нового SSH-ключа и подготовка отката доступа")
     ssh_switch(req, ports, hostkey, provider_accounts)
     # Close the provider session. All package installation uses a fresh key-only connection.
     return False
@@ -1546,21 +1705,24 @@ def deploy(req):
         event(ports=ports)
         if sys.stdin.buffer.readline().strip() != b"PORTS OK":
             raise RuntimeError("Workstation did not save and confirm the ports")
+        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+        need_firewall = not all(shutil.which(tool) for tool in ("ufw", "nft"))
+        if not req.get("resume") or need_firewall:
+            with apt_daily_session():
+                if not req.get("resume"):
+                    event(progress="Проверка доступности пакетов ОС до изменения SSH")
+                    preflight_os_packages(distro, suite)
+                else:
+                    update_apt_indexes()
+                if need_firewall:
+                    change_packages("-y", "--no-remove", "install", "ufw", "nftables")
         if not prepare_ssh(req, ports, provider_accounts):
             return
         event(progress="Включение UFW и фильтра IPv4/IPv6 до публикаций Docker")
-        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-        if not all(shutil.which(tool) for tool in ("ufw", "nft")):
-            with apt_daily_session():
-                update_apt_indexes()
-                change_packages("-y", "--no-remove", "install", "ufw", "nftables")
-        install_server_assets(req["server_assets"], ports)
+        hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
+        secure_ingress(req, ports, hostkey, install_assets=True)
         sys.path.insert(0, "/usr/local/libexec/setup-vps")
         atomic(DATA / "public-ip", str(ipaddress.ip_address(req["public_ip"])) + "\n")
-        command("systemctl", "daemon-reload")
-        command("/usr/bin/python3", "-IB", INGRESS, "--install")
-        event(progress="Проверка нового входа по SSH с включённым firewall")
-        wait_key(ports["ssh"], Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip(), final=True)
         before = prepare_system(st["installation"], arch)
         if before:
             if req.get("expect_new_boot") == before:
@@ -1579,7 +1741,8 @@ def deploy(req):
         command("systemctl", "is-active", "--quiet", "setup-vps-xray-logrotate.timer")
         build_stack(req["compose_yaml"], st, ports)
         event(progress="Сверка и восстановление правил firewall, проверка публикаций Docker")
-        command("/usr/bin/python3", "-IB", INGRESS, "--install")
+        if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
+            secure_ingress(req, ports, hostkey, install_assets=False)
         check_publications(ports)
         report_ingress(ports)
         validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
@@ -1589,7 +1752,11 @@ def deploy(req):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "--restore-ssh":
+        if sys.argv[1:] == ["--restore-access-boot"]:
+            restore_access(boot=True)
+        elif len(sys.argv) == 3 and sys.argv[1] == "--restore-access":
+            restore_access(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--restore-ssh":
             restore_ssh(DATA / "ssh-rollback", sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == "--update-installed":
             update_installed(sys.argv[2])

@@ -1,8 +1,10 @@
 """Manage public ingress on a dedicated SetupVPS host. Run as root."""
 
+import base64
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,19 +17,48 @@ PORTS = Path("/var/lib/setup-vps/ports.json")
 BRIDGE = "svps3xui0"
 START = "# BEGIN SetupVPS ingress\n"
 END = "# END SetupVPS ingress\n"
+RECOVERY_ROOT = Path("/")
+FIREWALL_UNITS = ("ufw.service", "setup-vps-ingress.service")
+RECOVERY_FILES = (
+    "etc/default/ufw", "etc/ufw/ufw.conf", "etc/ufw/user.rules", "etc/ufw/user6.rules",
+    "etc/ufw/after.rules", "etc/ufw/after6.rules",
+    "etc/setup-vps/ingress.nft", "etc/setup-vps/ingress.active",
+    "etc/systemd/system/setup-vps-ingress.service",
+    "run/systemd/system/setup-vps-ingress.service",
+    "etc/systemd/system/ufw.service", "run/systemd/system/ufw.service",
+)
 
 
 def run(*args, data=None):
     return subprocess.run(args, input=data, text=True, stdout=subprocess.PIPE, check=True).stdout
 
 
-def replace(path, content, mode=0o600):
-    if path.exists() and path.read_text() == content:
-        return False
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as temp:
+def sync_directory(path):
+    if os.name == "posix":
+        directory = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def replace(path, content, mode=0o600, owner=None):
+    if isinstance(content, str):
+        content = content.encode()
+    if not path.is_symlink() and path.is_file() and path.read_bytes() == content:
+        info = path.stat()
+        if os.name != "posix" or (
+            stat.S_IMODE(info.st_mode) == mode
+            and (owner is None or (info.st_uid, info.st_gid) == owner)
+        ):
+            return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as temp:
         name = Path(temp.name)
         try:
-            os.fchmod(temp.fileno(), mode)
+            if os.name == "posix":
+                if owner is not None:
+                    os.fchown(temp.fileno(), *owner)
+                os.fchmod(temp.fileno(), mode)
             temp.write(content)
             temp.flush()
             os.fsync(temp.fileno())
@@ -36,14 +67,183 @@ def replace(path, content, mode=0o600):
             raise
     try:
         os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(path.parent)
     finally:
         name.unlink(missing_ok=True)
     return True
+
+
+def file_record(path):
+    if path.is_symlink():
+        return {"link": os.readlink(path)}
+    if not path.exists():
+        return None
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Ожидается обычный файл: {path}")
+    return {
+        "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+        "mode": stat.S_IMODE(info.st_mode),
+        "uid": info.st_uid,
+        "gid": info.st_gid,
+    }
+
+
+def put_record(path, record):
+    if record is None:
+        if path.exists() or path.is_symlink():
+            path.unlink()
+            sync_directory(path.parent)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if "link" in record:
+        if path.is_symlink() and os.readlink(path) == record["link"]:
+            return
+        path.unlink(missing_ok=True)
+        path.symlink_to(record["link"])
+        sync_directory(path.parent)
+    else:
+        replace(path, base64.b64decode(record["data"]), record["mode"], (record["uid"], record["gid"]))
+
+
+def unit_links():
+    # enable/unmask operate on links here. Preserve runtime masks and custom
+    # enablement links, including aliases, rather than guessing the vendor preset.
+    links = set()
+    for base in ("etc/systemd/system", "run/systemd/system"):
+        for path in (RECOVERY_ROOT / base).rglob("*.service"):
+            if path.is_symlink() and (
+                path.name in FIREWALL_UNITS or Path(os.readlink(path)).name in FIREWALL_UNITS
+            ):
+                links.add(path)
+    return links
+
+
+def unit_state(unit):
+    try:
+        output = run("systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 4 or "LoadState=not-found" not in (exc.stdout or ""):
+            raise
+        output = exc.stdout
+    values = dict(line.split("=", 1) for line in output.splitlines())
+    return values["LoadState"], values["ActiveState"]
+
+
+def ufw_active():
+    status = run("ufw", "status").splitlines()
+    if "Status: active" in status:
+        return True
+    if "Status: inactive" in status:
+        return False
+    raise RuntimeError("UFW не сообщил состояние сетевого экрана")
+
+
+def save_firewall(folder):
+    manifest = folder / "firewall.json"
+    if manifest.exists():
+        json.loads(manifest.read_bytes())
+        return
+    defaults = RECOVERY_ROOT / "etc/default/ufw"
+    if defaults.exists() and re.search(
+        r"""(?im)^\s*(?:export\s+)?MANAGE_BUILTINS\s*=\s*["']?yes\b""", defaults.read_text()
+    ):
+        raise ValueError("MANAGE_BUILTINS=yes может удалить сторонние правила при включении UFW")
+    paths = {RECOVERY_ROOT / name for name in RECOVERY_FILES}
+    # Some images link their UFW rules into another configuration directory.
+    # UFW may write through such a link whereas our atomic writer replaces it.
+    for path in tuple(paths):
+        if path.is_symlink() and path.resolve().is_file():
+            paths.add(path.resolve())
+    files = {str(p): file_record(p) for p in paths | unit_links()}
+    services = {}
+    for unit in FIREWALL_UNITS:
+        _, state = unit_state(unit)
+        if state not in ("active", "inactive"):
+            raise RuntimeError(f"Нестабильное состояние {unit}: {state}")
+        services[unit] = state == "active"
+    table = ""
+    if "table inet setup_vps" in run("nft", "list", "tables").splitlines():
+        table = run("nft", "-n", "list", "table", "inet", "setup_vps")
+    policies = {}
+    tools = ["iptables"]
+    if (RECOVERY_ROOT / "proc/net/if_inet6").exists():
+        tools.append("ip6tables")
+    for tool in tools:
+        rules = run(tool, "-w", "-S")
+        chains = dict(re.findall(r"(?m)^-P (INPUT|OUTPUT|FORWARD) (ACCEPT|DROP)$", rules))
+        if len(chains) != 3:
+            raise RuntimeError(f"Не удалось сохранить политики фильтра {tool}")
+        policies[tool] = chains
+    record = {
+        "files": files, "units": services, "ufw": ufw_active(),
+        "table": table, "policies": policies,
+    }
+    replace(manifest, json.dumps(record))
+
+
+def restore_firewall(folder, boot):
+    saved = json.loads((folder / "firewall.json").read_bytes())
+    files = {Path(name): record for name, record in saved["files"].items()}
+    # Ignore dependencies for these rescue jobs during early boot. Waiting
+    # for network-pre.target (ordered after the recovery unit) would deadlock.
+    ctl = ("systemctl", "--job-mode=ignore-dependencies")
+    for unit in reversed(FIREWALL_UNITS):
+        load, state = unit_state(unit)
+        if not saved["units"][unit] and (state != "inactive" or (boot and load == "loaded")):
+            run(*ctl, "stop", unit)
+    for path in unit_links() - files.keys():
+        put_record(path, None)
+    for path, record in files.items():
+        put_record(path, record)
+    run("systemctl", "daemon-reload")
+    for unit in FIREWALL_UNITS:
+        if not saved["units"][unit]:
+            continue
+        load, state = unit_state(unit)
+        if state == "active":
+            continue
+        # A service may have been masked while still running. Start the
+        # underlying unit before restoring its persistent and runtime masks.
+        masks = []
+        if load == "masked":
+            for base in ("etc/systemd/system", "run/systemd/system"):
+                path = RECOVERY_ROOT / base / unit
+                if path.resolve() == Path("/dev/null") or (path.is_file() and not path.stat().st_size):
+                    masks.append(path)
+        try:
+            for path in masks:
+                put_record(path, None)
+            if masks:
+                run("systemctl", "daemon-reload")
+            run(*ctl, "start", unit)
+        finally:
+            for path in masks:
+                put_record(path, files[path])
+            if masks:
+                run("systemctl", "daemon-reload")
+    if saved["ufw"]:
+        run("ufw", "--force", "enable")
+        # ufw enable leaves already-running rules in place.
+        run("ufw", "reload")
+    else:
+        # Recover even from a partial install where "ufw status" cannot
+        # initialize. force-stop cleans both families regardless of ENABLED.
+        run("/lib/ufw/ufw-init", "force-stop")
+    # The CLI also rewrites ENABLED in ufw.conf. Its original boot setting
+    # can differ from the kernel state captured above.
+    conf = RECOVERY_ROOT / "etc/ufw/ufw.conf"
+    if conf.is_symlink() and conf.resolve() in files:
+        put_record(conf.resolve(), files[conf.resolve()])
+    put_record(conf, files[conf])
+    # UFW resets the built-in policies when stopped, including FORWARD on
+    # hosts whose original policy was set independently by Docker.
+    for tool, chains in saved["policies"].items():
+        for chain, policy in chains.items():
+            run(tool, "-w", "-P", chain, policy)
+    run("nft", "-f", "-", data="add table inet setup_vps\ndelete table inet setup_vps\n" + saved["table"])
+    if ufw_active() != saved["ufw"]:
+        raise RuntimeError("Не восстановлено исходное состояние UFW")
 
 
 def vpn_ports(roles, path):
@@ -192,6 +392,9 @@ def apply(ssh, ports, install):
         )
         # Some cloud images mask the packaged unit even when the ufw CLI is installed.
         run("systemctl", "unmask", "ufw.service")
+        run("systemctl", "--runtime", "unmask", "ufw.service")
+        if "IPV6=yes" not in original.splitlines():
+            run("ufw", "prepend", "allow", f"{ssh}/tcp")
         run("ufw", "default", "deny", "incoming")
         run("ufw", "default", "allow", "outgoing")
         run("ufw", "default", "deny", "routed")
@@ -201,8 +404,17 @@ def apply(ssh, ports, install):
     verify(ssh, ports)
 
 
-def main(action):
+def main(action, folder=None):
     os.environ["LC_ALL"] = "C"
+    if action in ("--snapshot", "--restore", "--restore-boot"):
+        if folder is None:
+            raise ValueError("Не указан каталог отката firewall")
+        folder = Path(folder)
+        if action == "--snapshot":
+            return save_firewall(folder)
+        return restore_firewall(folder, action == "--restore-boot")
+    if folder is not None:
+        raise ValueError("Неожиданный аргумент firewall")
     roles = json.loads(PORTS.read_bytes())
     ssh = roles["ssh"]
     if type(ssh) is not int or not 1 <= ssh <= 65535:
@@ -226,6 +438,6 @@ def main(action):
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        main(*sys.argv[1:])
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         sys.exit(f"Ошибка настройки firewall: {exc}")

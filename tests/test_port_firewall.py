@@ -2,11 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import vps_ports
 
 
-class StackFixture:
+class StackFixture(vps_ports.Stack):
     """Docker recreation and the firewall run in other processes on a real VPS."""
 
     def __init__(self, project):
@@ -15,6 +16,10 @@ class StackFixture:
         self.allowed = self.active.copy()
         self.recreates = []
         self.interrupt = False
+        self.db_container = "a" * 64
+        self.db_start = "first start"
+        self.db_ports = {"5432/tcp": None}
+        self.db_identity = "7200000000000000000|16384"
 
     def published(self):
         return set((self.project / vps_ports.PUBLISHED).read_text().splitlines())
@@ -42,8 +47,14 @@ class StackFixture:
         if self.active != {f"{p}/{proto}" for p, proto, _, _ in bindings}:
             raise ValueError("running container has different bindings")
 
-    def database(self, expected=None):
-        return ["container", "start"]
+    def inspect(self, service):
+        assert service == "postgres"
+        return {"id": self.db_container, "started": self.db_start, "ports": self.db_ports}
+
+    def run(self, args):
+        assert args[:3] == ["docker", "exec", self.db_container]
+        assert "psql" in args and "pg_control_system()" in args[-1]
+        return self.db_identity
 
     def settings(self, roles, require_private=True):
         return "/"
@@ -89,6 +100,70 @@ class PortFirewallTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.manage(action, item)
             self.assertEqual(self.stack.allowed, during)
+            self.stack.db_start += " restarted"
             self.assertEqual(self.manage("list"), [(443, "tcp")])
             self.assertEqual(self.stack.allowed, {"443/tcp"})
             self.assertFalse((self.project / vps_ports.JOURNAL).exists())
+
+    def interrupt_remove(self):
+        self.stack.interrupt = True
+        with self.assertRaises(SystemExit):
+            self.manage("remove", (443, "tcp"))
+        return self.project / vps_ports.JOURNAL
+
+    def test_recreated_postgres_can_recover_with_same_database(self):
+        journal = self.interrupt_remove()
+        self.stack.db_container = "b" * 64
+        self.assertEqual(self.manage("list"), [(443, "tcp")])
+        self.assertEqual(self.stack.allowed, {"443/tcp"})
+        self.assertFalse(journal.exists())
+
+    def test_restart_during_active_add_rolls_back_without_opening_port(self):
+        recreate = self.stack.up
+
+        def recreate_with_restart():
+            recreate()
+            self.stack.db_start = "second start"
+
+        with patch.object(self.stack, "up", recreate_with_restart):
+            with self.assertRaisesRegex(RuntimeError, "Прежние публикации восстановлены"):
+                self.manage("add", (5300, "udp"))
+        self.assertEqual(self.manage("list"), [(443, "tcp")])
+        self.assertEqual(self.stack.allowed, {"443/tcp"})
+        self.assertFalse((self.project / vps_ports.JOURNAL).exists())
+
+    def test_recovery_waits_for_original_private_database(self):
+        journal = self.interrupt_remove()
+        original = self.stack.db_identity
+        before_retry = (self.project / "compose.yaml").read_bytes()
+        for identity, ports in [
+            ("7300000000000000000|16384", {}),
+            ("7200000000000000000|16400", {}),
+            (original, {"5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5432"}]}),
+        ]:
+            with self.subTest(identity=identity, ports=ports):
+                self.stack.db_identity, self.stack.db_ports = identity, ports
+                with self.assertRaises(ValueError):
+                    self.manage("list")
+                self.assertEqual(self.stack.allowed, set())
+                self.assertEqual(self.stack.published(), set())
+                self.assertEqual((self.project / "compose.yaml").read_bytes(), before_retry)
+                self.assertTrue(journal.exists())
+        self.stack.db_identity, self.stack.db_ports = original, {}
+        self.assertEqual(self.manage("list"), [(443, "tcp")])
+        self.assertFalse(journal.exists())
+
+    def test_legacy_journal_requires_original_container_and_allows_restart(self):
+        journal = self.interrupt_remove()
+        record = json.loads(journal.read_bytes())
+        record["postgres"] = [self.stack.db_container, self.stack.db_start]
+        journal.write_text(json.dumps(record))
+        self.stack.db_start = "second start"
+        self.stack.db_container = "b" * 64
+        with self.assertRaises(ValueError):
+            self.manage("list")
+        self.assertTrue(journal.exists())
+        self.assertEqual(self.stack.allowed, set())
+        self.stack.db_container = record["postgres"][0]
+        self.assertEqual(self.manage("list"), [(443, "tcp")])
+        self.assertFalse(journal.exists())

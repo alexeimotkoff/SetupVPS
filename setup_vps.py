@@ -590,9 +590,11 @@ def receipt(alias, host, key, state):
     else:
         sections.append("Порты ещё не сохранены.")
     sections.append(
-        f"Показать отчёт ещё раз из папки SetupVPS\n   .\\setup.cmd --credentials-by-alias {alias}"
+        f"Снова показать данные для входа из папки SetupVPS\n   .\\setup.cmd --credentials-by-alias {alias}"
     )
-    return "\n\n".join(sections)
+    header = " ДАННЫЕ ДЛЯ ВХОДА ".center(60, "=")
+    footer = "=" * len(header)
+    return "\n\n".join([f"\n{header}", *sections, f"{footer}\n"])
 
 
 def wire_script(source):
@@ -834,6 +836,8 @@ def check_key(host, port, identity, installation=None, trust=None, stderr=None, 
         "ssh",
         "-T",
         *ssh_options(options),
+        "-o",
+        "ControlPath=none",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -1399,7 +1403,10 @@ case "${ID:-unknown}" in
     ubuntu|debian) ;;
     *) fail "Unsupported OS: ${ID:-unknown} ${VERSION_ID:-}. Select Ubuntu or Debian with APT and systemd." ;;
 esac
-if [ ! -x /usr/bin/python3 ]; then
+python_ready() {
+    [ -x /usr/bin/python3 ] && /usr/bin/python3 -I -c 'import secrets, shutil, ssl, sys, urllib.request, uuid; sys.exit(sys.version_info < (3, 8))'
+}
+if ! python_ready 2>/dev/null; then
     [ -d /run/systemd/system ] && command -v apt-get >/dev/null || fail "Missing systemd or APT on $ID ${VERSION_ID:-}"
     printf 'Preparing Python 3 on %s %s\\n' "$ID" "${VERSION_ID:-}" >&2
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C
@@ -1427,7 +1434,7 @@ if [ ! -x /usr/bin/python3 ]; then
         ) 9>&-
     ) 9>>"${StateDir}/daily_lock" </dev/null >&2 || fail 'APT could not install python3; see SSH log'
 fi
-/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || fail "Python 3.8+ required on $ID ${VERSION_ID:-}"
+python_ready || fail "Full system Python 3.8+ required on $ID ${VERSION_ID:-}"
 printf 'SETUPVPS-READY\\n'
 exec /usr/bin/python3 -u -B -c "$1"
 """
@@ -1436,6 +1443,7 @@ exec /usr/bin/python3 -u -B -c "$1"
 def resume_connection(host, identity, trust, state):
     options = [
         "StrictHostKeyChecking=yes",
+        "ControlPath=none",
         "ForwardAgent=no",
         "BatchMode=yes",
         "IdentitiesOnly=yes",
@@ -1480,6 +1488,7 @@ def provision(
     # Authenticate the provider's freshly installed host before sending the bootstrap password.
     options = (
         "ForwardAgent=no",
+        "ControlPath=none",
         "StrictHostKeyChecking=ask",
         "ServerAliveInterval=20",
         "ServerAliveCountMax=6",
@@ -1624,10 +1633,14 @@ def provision(
                 if not ok:
                     key_failure = f"VPS не подтвердил выполнение команды от {state['username']} на порту {port}. Сообщения SSH приведены в журнале."
                     log.note(key_failure)
-            elif event.get("secured") is True and not resume:
+            elif event.get("handoff") is True and not resume:
+                # The server can revert to the provider login until the next connection confirms UFW.
+                completed = True
+            elif event.get("secured") is True:
                 state["ssh_secured"] = True
                 save_state(statepath, state)
-                completed = True
+                if not resume:
+                    completed = True
             elif resume and event.get("applied") is True:
                 completed = True
             elif "error" in event:
