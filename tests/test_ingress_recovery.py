@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,144 @@ import ingress
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_ufw_failure_still_restores_the_ssh_firewall_and_can_be_retried(self):
+        for active in (True, False):
+            with self.subTest(active=active), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                conf = root / "etc/ufw/ufw.conf"
+                conf.parent.mkdir(parents=True)
+                conf.write_bytes(b"ENABLED=no\n")
+                old_table = "table inet setup_vps {\n chain access { tcp dport 22 accept; }\n}\n"
+                # Also exercise a journal written by an installer without sysctl snapshots.
+                (root / "firewall.json").write_text(json.dumps({
+                    "files": {str(conf): ingress.file_record(conf)},
+                    "units": dict.fromkeys(ingress.FIREWALL_UNITS, False),
+                    "ufw": active, "table": old_table, "policies": {"iptables": {"INPUT": "ACCEPT"}},
+                }))
+                state = {"table": "new port only", "input": "DROP", "fail": True}
+
+                def run(*args, data=None):
+                    if args[:2] == ("systemctl", "show"):
+                        return "LoadState=not-found\nActiveState=inactive\n"
+                    if args == ("ufw", "--force", "enable"):
+                        conf.write_bytes(b"ENABLED=yes\n")
+                    elif args in (("ufw", "reload"), ("/lib/ufw/ufw-init", "force-stop")):
+                        if state["fail"]:
+                            raise RuntimeError("UFW rules failed")
+                    elif args == ("nft", "-f", "-"):
+                        state["table"] = data.split("delete table inet setup_vps\n", 1)[1]
+                    elif args[:4] == ("iptables", "-w", "-P", "INPUT"):
+                        state["input"] = args[4]
+                    elif args == ("ufw", "status"):
+                        return "Status: " + ("active" if active else "inactive")
+                    return ""
+
+                with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run", run):
+                    with self.assertRaisesRegex(RuntimeError, "UFW rules failed"):
+                        ingress.main("--restore", root)
+                    self.assertEqual(state["table"], old_table)
+                    self.assertEqual(state["input"], "ACCEPT")
+                    self.assertEqual(conf.read_bytes(), b"ENABLED=no\n")
+                    state["fail"] = False
+                    ingress.main("--restore-boot", root)
+
+    def test_failed_ufw_reload_restores_working_chains_without_flushing_other_filters(self):
+        original = (
+            "-P INPUT DROP\n-P OUTPUT ACCEPT\n-P FORWARD DROP\n"
+            "-N ufw-user-input\n-N f2b-sshd\n-A INPUT -j f2b-sshd\n"
+            "-A INPUT -j ufw-user-input\n-A INPUT -j DROP\n"
+            "-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n"
+        )
+        partial = (
+            "-P INPUT DROP\n-P OUTPUT ACCEPT\n-P FORWARD DROP\n"
+            "-N ufw-extra\n-N f2b-sshd\n-N other\n-A INPUT -j other\n"
+            "-A INPUT -j f2b-sshd\n-A INPUT -j ufw-extra\n-A INPUT -j DROP\n"
+            "-A f2b-sshd -s 192.0.2.2/32 -j DROP\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live = original
+            transactions = []
+
+            def run(*args, data=None):
+                if args == ("iptables", "-w", "-S"):
+                    return live
+                if args[:2] == ("systemctl", "show"):
+                    return "LoadState=not-found\nActiveState=inactive\n"
+                if args == ("ufw", "status"):
+                    return "Status: active"
+                if args == ("ufw", "reload"):
+                    raise RuntimeError("broken UFW hook")
+                if args[0] == "iptables-restore":
+                    self.assertIn("--noflush", args)
+                    transactions.extend(data.splitlines())
+                return ""
+
+            with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run", run):
+                ingress.main("--snapshot", root)
+                live = partial
+                with self.assertRaisesRegex(RuntimeError, "broken UFW hook"):
+                    ingress.main("--restore", root)
+            self.assertIn("-A ufw-user-input -p tcp --dport 22 -j ACCEPT", transactions)
+            self.assertIn("-I INPUT 3 -j ufw-user-input", transactions)
+            self.assertIn("-D INPUT -j ufw-extra", transactions)
+            self.assertIn("-X ufw-extra", transactions)
+            self.assertFalse(any("f2b-sshd" in line or "other" in line for line in transactions))
+
+    def test_existing_ufw_hook_regains_priority_over_original_drop(self):
+        saved = ingress.ufw_filter("-N ufw-user-input\n-A INPUT -j ufw-user-input\n-A INPUT -j DROP")
+        current = "-N ufw-user-input\n-A INPUT -j new-ban\n-A INPUT -j DROP\n-A INPUT -j ufw-user-input"
+        with patch.object(ingress, "run", return_value=current) as firewall:
+            ingress.restore_ufw_filter("iptables", saved)
+        self.assertEqual(firewall.call_args.kwargs.get("data", "").splitlines(), [
+            "*filter", "-D INPUT -j ufw-user-input", "-I INPUT 2 -j ufw-user-input", "COMMIT",
+        ])
+
+    def test_rollback_restores_live_ufw_sysctls_and_preserves_unrelated_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            defaults = root / "etc/default/ufw"
+            defaults.parent.mkdir(parents=True)
+            defaults.write_text('IPT_SYSCTL="/etc/ufw/network.conf"\n')
+            conf = root / "etc/ufw/ufw.conf"
+            conf.parent.mkdir(parents=True)
+            conf.write_bytes(b"ENABLED=no\n")
+            settings = conf.with_name("network.conf")
+            settings.write_text(
+                "# network settings\nnet.ipv4.conf.all.rp_filter=1\n"
+                "-net/ipv4/conf/uplink.10/accept_redirects = 0\nnet.ipv6.conf.all.forwarding=1\n"
+            )
+            kernel = root / "proc/sys/net/ipv4/conf"
+            rp_filter = kernel / "all/rp_filter"
+            redirects = kernel / "uplink.10/accept_redirects"
+            unrelated = kernel / "all/log_martians"
+            for knob in (rp_filter, redirects, unrelated):
+                knob.parent.mkdir(parents=True, exist_ok=True)
+                knob.write_bytes(b"2\n")
+
+            def run(*args, data=None):
+                if args[0] in ("sh", "/bin/sh"):
+                    return "/etc/ufw/network.conf"
+                if args[:2] == ("systemctl", "show"):
+                    return "LoadState=not-found\nActiveState=inactive\n"
+                if args == ("iptables", "-w", "-S"):
+                    return "-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P FORWARD DROP\n"
+                if args == ("ufw", "status"):
+                    return "Status: inactive"
+                return ""
+
+            with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run", run):
+                ingress.main("--snapshot", root)
+                rp_filter.write_bytes(b"1\n")
+                redirects.write_bytes(b"0\n")
+                unrelated.write_bytes(b"1\n")
+                ingress.main("--snapshot", root)
+                ingress.main("--restore-boot", root)
+                ingress.main("--restore", root)
+            self.assertEqual(rp_filter.read_bytes(), b"2\n")
+            self.assertEqual(redirects.read_bytes(), b"2\n")
+            self.assertEqual(unrelated.read_bytes(), b"1\n")
+
     def test_first_snapshot_restores_files_units_and_only_the_managed_nft_table(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

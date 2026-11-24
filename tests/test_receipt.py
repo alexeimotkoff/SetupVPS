@@ -1,11 +1,15 @@
 import io
 import json
+import os
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -127,8 +131,32 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("--panel-path", report)
 
     def start_legacy_wizard(self, *, supplied=None, owner=None, remote_path="/team/desk/",
-                            panel_status=200, panel_token="example-token", tunnel_error=None):
+                            panel_status=200, panel_token="example-token", tunnel_error=None,
+                            login_banner="", response_padding=0):
         del self.state["layout"], self.state["panel_path"]
+        self.panel_requests = []
+        requests = self.panel_requests
+        body = json.dumps({"success": True, "obj": panel_token}).encode() + b" " * response_padding
+
+        class Panel(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(panel_status)
+                if panel_status == 302:
+                    self.send_header("Location", "/redirected/")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Panel)
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        serving.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(serving.join)
+        self.addCleanup(server.shutdown)
+        self.ports["panel"] = server.server_port
         self.state.update(ports=self.ports, key="ssh-ed25519 AAAA", verified=True)
         if tunnel_error:
             self.state["os_update_boot"] = "previously-updated"
@@ -138,17 +166,47 @@ class ReceiptTests(unittest.TestCase):
         identity.write_bytes(b"fixture-key")
         session = MagicMock()
         session.__enter__.return_value = session
-        session.stdout = io.BytesIO(
-            ("vpsuser\n" + (owner or self.state["installation"]) + "\n").encode()
-        )
-        body = json.dumps({"success": True, "obj": panel_token})
-        session.communicate.return_value = (
-            f"{remote_path}\n{body}\n{panel_status}".encode(), b"",
-        )
+        session.stdin = io.BytesIO()
+        self.password_input = session.stdin
+        session.stdout = io.BytesIO((
+            f"SSH login banner\nSETUPVPS-SU {owner or self.state['installation']}\n"
+            f"{login_banner}\nSETUPVPS-PANEL-READY\n"
+        ).encode())
         session.returncode = 0
+
+        # Exercise the Python command actually sent to su with the stored database row
+        # and a real loopback HTTP response. No other VPS executable is available.
+        def run_probe(expected):
+            self.assertEqual(session.stdin.getvalue(), (self.state["root"] + "\n").encode())
+            root_command = shlex.split(ssh.call_args.args[0][-1])[-1]
+            source, port = shlex.split(root_command)[-2:]
+            self.assertEqual(int(port), self.ports["panel"])
+            output = io.StringIO()
+
+            def lookup(command, **_):
+                if command[:4] != ["docker", "exec", "3xui_postgres", "psql"]:
+                    raise FileNotFoundError(command[0])
+                return (remote_path + "\n").encode()
+
+            with (
+                patch.object(sys, "argv", ["-c", port]),
+                patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(expected))),
+                patch.object(subprocess, "check_output", side_effect=lookup),
+                patch.object(signal, "alarm", create=True),
+                patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}),
+                redirect_stdout(output),
+            ):
+                try:
+                    exec(source, {})
+                except SystemExit as exc:
+                    session.returncode = exc.code
+            self.probe_output = output.getvalue()
+            return self.probe_output.encode(), b""
+
+        session.communicate.side_effect = run_probe
         effective = {
             "hostname": ["203.0.113.10"], "user": ["vpsuser"], "port": ["27481"],
-            "localforward": ["127.0.0.1:18240 127.0.0.1:23170"],
+            "localforward": [f"127.0.0.1:18240 127.0.0.1:{server.server_port}"],
         }
         argv = ["setup_vps.py", "203.0.113.10", "--alias", "my-vps"]
         if supplied is not None:
@@ -185,8 +243,11 @@ class ReceiptTests(unittest.TestCase):
         command = self.ssh.call_args.args[0]
         for value in ("vpsuser@203.0.113.10", "StrictHostKeyChecking=yes", "27481"):
             self.assertIn(value, command)
-        self.assertNotIn(self.state["root"], str(command))
-        self.assertNotIn("/team/desk/", str(command))
+        (log_path,) = (self.state_path.parent / "logs").glob("*.log")
+        diagnostics = self.stderr + log_path.read_text(encoding="utf8") + self.probe_output
+        for secret in (self.state["root"], "example-token", "/team/desk/"):
+            self.assertNotIn(secret, str(command))
+            self.assertNotIn(secret, diagnostics)
 
     def test_old_path_needs_the_original_url_when_missing(self):
         self.start_legacy_wizard()
@@ -201,11 +262,27 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(self.code, 0, self.stderr)
         self.assertEqual(setup_vps.read_state(self.state_path)["panel_path"], "/team/desk/")
 
+    def test_control_character_in_database_path_cannot_certify_a_different_path(self):
+        self.start_legacy_wizard(supplied="/team/desk/", remote_path="/team/desk/\r")
+        self.assertEqual(self.code, 1)
+        self.assertEqual(self.panel_requests, [])
+
+    def test_root_login_banner_does_not_replace_the_database_path(self):
+        self.start_legacy_wizard(supplied="/team/desk/", login_banner="Welcome to the server!\n")
+        self.assertEqual(self.code, 0, self.stderr)
+        self.assertEqual(self.panel_requests, ["/team/desk/csrf-token"])
+
+    def test_legacy_probe_contacts_the_panel_without_curl(self):
+        self.start_legacy_wizard(supplied="/", remote_path="/")
+        self.assertEqual(self.code, 0, self.stderr)
+        self.assertEqual(self.panel_requests, ["/csrf-token"])
+
     def test_wrong_installation_never_receives_the_root_password(self):
         self.start_legacy_wizard(supplied="/team/desk/", owner="00000000-0000-4000-8000-000000000000")
         self.assertEqual(self.code, 1)
         self.ssh.assert_called_once()
         self.sent.assert_not_called()
+        self.assertEqual(self.password_input.getvalue(), b"")
         self.updated.assert_not_called()
         self.assertEqual(self.state_path.read_bytes(), self.original)
 
@@ -216,12 +293,19 @@ class ReceiptTests(unittest.TestCase):
         self.updated.assert_not_called()
         self.assertEqual(self.state_path.read_bytes(), self.original)
         self.assertNotIn("/team/desk/", self.stderr)
+        self.assertEqual(self.panel_requests, [])
 
     def test_redirect_from_the_panel_cannot_confirm_legacy_path(self):
         self.start_legacy_wizard(supplied="/team/desk/", panel_status=302)
         self.assertEqual(self.code, 1)
         self.ssh.assert_called_once()
         self.updated.assert_not_called()
+        self.assertEqual(self.state_path.read_bytes(), self.original)
+        self.assertEqual(self.panel_requests, ["/team/desk/csrf-token"])
+
+    def test_oversized_response_cannot_confirm_a_legacy_path(self):
+        self.start_legacy_wizard(supplied="/team/desk/", response_padding=8192)
+        self.assertEqual(self.code, 1)
         self.assertEqual(self.state_path.read_bytes(), self.original)
 
     def test_non_token_json_is_not_proof_of_a_live_panel(self):

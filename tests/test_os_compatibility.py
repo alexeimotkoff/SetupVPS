@@ -1,10 +1,15 @@
+import contextlib
+import io
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import provision
@@ -35,6 +40,7 @@ class OsCompatibilityTests(unittest.TestCase):
         with (
             patch.object(provision, "update_apt_indexes"),
             patch.object(provision, "event"),
+            patch.object(provision, "docker_packages", return_value=[]),
             patch.object(provision, "apt_candidate", side_effect=lambda p: candidates.get(p, "1")),
             patch.object(provision, "command", side_effect=command),
             patch.object(provision.shutil, "which", return_value="/usr/bin/tool"),
@@ -75,6 +81,193 @@ class OsCompatibilityTests(unittest.TestCase):
         self.assertTrue(any(version in c.kwargs.get("info", "") for c in event.call_args_list))
         self.assertTrue(any(c.args[:3] == ("apt-get", "-s", "install") and "docker-ce" in c.args
                             for c in run.call_args_list))
+
+    def test_client_only_preflight_plans_missing_engine_compose_and_buildx(self):
+        parsed = []
+
+        def command(*args, **kwargs):
+            if args[0] == "systemctl":
+                self.assertIn(args[1], ("cat", "is-active"))
+                return 0 if args[1] == "cat" else 3
+            if args[:3] == ("docker", "compose", "version"):
+                return "2.0.0"
+            if args[:2] == ("docker", "compose"):
+                self.assertIn("config", args)
+                self.assertEqual(args[args.index("-f") + 1].read_text(), "services: {}")
+                parsed.append(True)
+                raise RuntimeError("unknown flag: --format")
+            if args[:2] == ("docker", "buildx"):
+                return 1
+            if args[0] == "dpkg":
+                return "amd64"
+            if args[0] == "apt-get":
+                return ""
+            self.fail(f"Unexpected command: {args}")
+
+        candidates = {"docker.io": "28.2.2", "docker-compose-v2": "2.38", "docker-buildx": "0.21"}
+        with (
+            patch.dict(os.environ),
+            patch.object(provision, "update_apt_indexes"),
+            patch.object(provision, "event"),
+            patch.object(provision, "installed", side_effect=lambda p: p == "ca-certificates"),
+            patch.object(provision, "apt_candidate", side_effect=candidates.get),
+            patch.object(provision.shutil, "which", side_effect=lambda t: "/usr/bin/docker" if t == "docker" else None),
+            patch.object(provision.Path, "exists", return_value=False),
+            patch.object(provision, "command", side_effect=command) as run,
+        ):
+            provision.preflight_os_packages("debian", "trixie", template="services: {}")
+        self.assertEqual(parsed, [True])
+        self.assertTrue(any(c.args[0] == "apt-get" and "-s" in c.args and
+                            set(candidates).issubset(c.args) for c in run.call_args_list))
+
+    def test_preflight_checks_running_local_engine_and_installer_compose_template(self):
+        template = (Path(provision.__file__).parent / "compose.yaml").read_text(encoding="utf-8")
+        probed = []
+
+        def command(*args, **kwargs):
+            if args[0] == "systemctl":
+                self.assertIn(args[1], ("cat", "is-active"))
+                return 0
+            if args[:2] == ("docker", "version"):
+                self.assertEqual(os.environ.get("DOCKER_HOST"), "unix:///var/run/docker.sock")
+                self.assertNotIn("DOCKER_CONTEXT", os.environ)
+                return "28.4.0"
+            if args[:3] == ("docker", "compose", "version"):
+                return "2.39.0"
+            if args[:2] == ("docker", "compose"):
+                self.assertEqual(args[args.index("-f") + 1].read_text(), template)
+                probed.append("config" if "config" in args else args[-2])
+                return 0
+            if args[:2] == ("docker", "buildx"):
+                return 0
+            if args[0] == "dpkg":
+                return "amd64"
+            if args[0] == "apt-get":
+                self.assertIn("-s", args)
+                return ""
+            self.fail(f"Unexpected command: {args}")
+
+        with (
+            patch.dict(os.environ, {"DOCKER_CONTEXT": "foreign", "DOCKER_HOST": "tcp://example.test"}),
+            patch.object(provision, "update_apt_indexes"),
+            patch.object(provision, "event"),
+            patch.object(provision, "apt_candidate", side_effect=AssertionError("unneeded package")),
+            patch.object(provision, "installed", return_value=True),
+            patch.object(provision.shutil, "which", side_effect=lambda t: t if t == "docker" else None),
+            patch.object(provision, "command", side_effect=command),
+        ):
+            provision.preflight_os_packages("debian", "trixie", template=template)
+        self.assertEqual(probed, ["config", "ps"])
+
+    def test_stopped_compatible_engine_does_not_require_archived_packages_or_use_the_socket(self):
+        parsed = []
+
+        def command(*args, **kwargs):
+            if args[:2] == ("systemctl", "cat"):
+                return 0
+            if args[:2] == ("systemctl", "is-active"):
+                return 3
+            if args == ("dockerd", "--version"):
+                return "Docker version 28.1.1, build 4eba377"
+            if args[:3] == ("docker", "compose", "version"):
+                return "2.35.1"
+            if args[:2] == ("docker", "compose"):
+                self.assertIn("config", args)
+                self.assertNotEqual(os.environ.get("DOCKER_HOST"), "unix:///var/run/docker.sock")
+                parsed.append(args[args.index("-f") + 1].read_text())
+                return 0
+            if args[:2] == ("docker", "buildx"):
+                return 0
+            if args[0] == "apt-get":
+                self.assertIn("-s", args)
+                self.assertNotIn("docker-ce", args)
+                return ""
+            self.fail(f"Unexpected command while docker.service is stopped: {args}")
+
+        with (
+            patch.dict(os.environ),
+            patch.object(provision, "update_apt_indexes"),
+            patch.object(provision, "apt_candidate", side_effect=AssertionError("unneeded APT package")),
+            patch.object(provision, "event"),
+            patch.object(provision.shutil, "which", side_effect=lambda t: t if t in ("docker", "dockerd") else None),
+            patch.object(provision, "command", side_effect=command),
+        ):
+            provision.preflight_os_packages("debian", "trixie", "amd64", "services: {}")
+        self.assertEqual(parsed, ["services: {}"])
+
+    def test_firewall_bootstrap_requests_only_missing_tools(self):
+        cases = (({"nft"}, ("ufw",), True), ({"ufw"}, ("nftables",), True),
+                 (set(), ("ufw", "nftables"), True), ({"nft", "ufw"}, (), True),
+                 ({"nft"}, ("ufw",), False))
+        for tools, packages, provide_tools in cases:
+            with self.subTest(tools=tools, provide_tools=provide_tools), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "etc").mkdir()
+                (root / "etc/os-release").write_text("ID=debian\nVERSION_CODENAME=trixie\n")
+                (root / "run/systemd/system").mkdir(parents=True)
+                req = {"state": {"username": "operator", "root": "s" * 36, "user_password": "p" * 36,
+                                 "installation": "test"}, "bootstrap_user": "root", "initial_port": 22,
+                       "pub": "ssh-ed25519 AAAA", "compose_yaml": "services: {}"}
+                linux = {"pwd": SimpleNamespace(getpwall=list), "grp": SimpleNamespace(getgrall=list),
+                         "fcntl": SimpleNamespace(flock=lambda *_: None, LOCK_EX=2, LOCK_NB=4)}
+                available = tools | {"apt-get", "dpkg", "systemctl"}
+
+                def command(*args, **kwargs):
+                    if args[0] == "dpkg":
+                        return "amd64"
+                    if "apt-get" in args and "install" in args and provide_tools:
+                        available.update("nft" if p == "nftables" else p for p in args[args.index("install") + 1:])
+                    return ""
+
+                with (
+                    patch.dict(sys.modules, linux), patch.dict(os.environ),
+                    patch.object(provision, "Path", side_effect=lambda p: root / p.lstrip("/")),
+                    patch.object(provision, "DATA", root / "state"), patch.object(provision, "PROJECT", root / "stack"),
+                    patch.object(provision.os, "geteuid", return_value=0, create=True),
+                    patch.object(provision.os, "umask"), patch.object(provision, "event"),
+                    patch.object(provision, "assigned_ports", return_value={}),
+                    patch.object(provision.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n"))),
+                    patch.object(provision.shutil, "which", side_effect=available.__contains__),
+                    patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext),
+                    patch.object(provision, "preflight_os_packages") as preflight,
+                    patch.object(provision, "prepare_ssh", return_value=False) as switch,
+                    patch.object(provision, "command", side_effect=command) as run,
+                    contextlib.nullcontext() if provide_tools else self.assertRaisesRegex(RuntimeError, "ufw"),
+                ):
+                    provision.deploy(req)
+                self.assertEqual(switch.called, provide_tools)
+                installs = [call.args for call in run.call_args_list if "apt-get" in call.args and "install" in call.args]
+                self.assertEqual([cmd[cmd.index("install") + 1:] for cmd in installs], [packages] if packages else [])
+                self.assertIn(req["compose_yaml"], (*preflight.call_args.args, *preflight.call_args.kwargs.values()))
+
+    def test_apt_hook_checks_actual_transitive_firewall_change_before_dpkg(self):
+        with patch.object(provision, "command") as run:
+            provision.install_before_ssh("ufw")
+        args = run.call_args.args
+        self.assertIn("NEEDRESTART_SUSPEND=1", args)
+        self.assertIn("--no-remove", args)
+        self.assertIn("--no-upgrade", args)
+        guard = next(arg.split("=", 1)[1] for arg in args if arg.startswith("DPkg::Pre-Install-Pkgs::="))
+        cases = (("installed", True, ["ufw"], True),
+                 ("installed", True, ["ufw", "nftables"], False),
+                 ("config-files", True, ["nftables"], False),
+                 ("not-installed", False, ["ufw", "nftables"], True))
+        for status, active, packages, allowed in cases:
+            def command(argv, **kwargs):
+                if argv[0] == "dpkg-query":
+                    return subprocess.CompletedProcess(argv, 1, f"nftables {status}\n")
+                self.assertEqual(argv, ["systemctl", "is-active", "--quiet", "nftables.service"])
+                return subprocess.CompletedProcess(argv, 0 if active else 3)
+
+            archives = "".join(f"/var/cache/apt/archives/{p}_1.1_all.deb\n" for p in packages)
+            with (
+                self.subTest(status=status, active=active, packages=packages),
+                patch.object(sys, "stdin", io.StringIO(archives)),
+                patch.object(subprocess, "run", side_effect=command),
+                patch.object(subprocess, "check_output", side_effect=packages),
+                contextlib.nullcontext() if allowed else self.assertRaisesRegex(SystemExit, "nftables"),
+            ):
+                exec(shlex.split(guard)[-1], {})
 
     def test_existing_swap_device_of_two_gib_skips_new_file(self):
         with tempfile.TemporaryDirectory() as tmp:

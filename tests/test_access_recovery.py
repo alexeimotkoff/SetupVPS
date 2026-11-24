@@ -84,6 +84,7 @@ class AccessRecoveryTests(unittest.TestCase):
             if line.startswith(("Before=", "After="))
         )
         self.assertIn("nftables.service", ordering["After"].split())
+        self.assertIn("systemd-sysctl.service", ordering["After"].split())
         for unit in ("ufw.service", "setup-vps-ingress.service", "ssh.socket", "ssh.service"):
             self.assertIn(unit, ordering["Before"].split())
 
@@ -216,10 +217,13 @@ class AccessRecoveryTests(unittest.TestCase):
         self.stage_transition()
         helper = self.folder / "recover.py"
         helper.write_bytes(b"# old helper without worker support")
+        firewall = self.folder / "ingress.py"
+        firewall.write_bytes(b"# old UFW rollback")
 
         def system(*args, **kwargs):
             if "--change-access" in args:
                 self.assertEqual(helper.read_bytes(), b"# recovery source")
+                self.assertEqual(firewall.read_bytes(), b"# fixture")
             return self.command(*args, **kwargs)
 
         with patch.object(provision, "command", side_effect=system), patch.object(provision, "wait_key"):

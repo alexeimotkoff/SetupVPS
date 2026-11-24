@@ -4,10 +4,12 @@ import base64
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 CONFIG = Path("/etc/setup-vps/ingress.nft")
@@ -19,6 +21,8 @@ START = "# BEGIN SetupVPS ingress\n"
 END = "# END SetupVPS ingress\n"
 RECOVERY_ROOT = Path("/")
 FIREWALL_UNITS = ("ufw.service", "setup-vps-ingress.service")
+BUILTIN_CHAINS = ("INPUT", "FORWARD", "OUTPUT")
+UFW_PREFIXES = ("ufw-", "ufw6-")
 RECOVERY_FILES = (
     "etc/default/ufw", "etc/ufw/ufw.conf", "etc/ufw/user.rules", "etc/ufw/user6.rules",
     "etc/ufw/after.rules", "etc/ufw/after6.rules",
@@ -139,6 +143,131 @@ def ufw_active():
     raise RuntimeError("UFW не сообщил состояние сетевого экрана")
 
 
+def ufw_sysctls():
+    defaults = RECOVERY_ROOT / "etc/default/ufw"
+    conf = RECOVERY_ROOT / "etc/ufw/ufw.conf"
+    if not defaults.is_file() or not conf.is_file():
+        return {}
+    # ufw-init sources these files in this order. Respect an empty IPT_SYSCTL,
+    # quotes and administrator overrides without interpreting them as Python.
+    filename = run(
+        "/bin/sh", "-ec", '. "$1" >/dev/null; . "$2" >/dev/null; printf "%s" "${IPT_SYSCTL:-}"',
+        "ufw", str(defaults), str(conf),
+    )
+    if not filename:
+        return {}
+    config = RECOVERY_ROOT / filename.lstrip("/") if filename.startswith("/") else Path(filename)
+    if not config.is_file():
+        return {}
+
+    proc = RECOVERY_ROOT / "proc/sys"
+    direct, wildcard, excluded = set(), set(), set()
+    for line in config.read_text(errors="surrogateescape").splitlines():
+        key, assign, _ = line.strip().partition("=")
+        if not key or key.startswith(("#", ";")) or (not assign and not key.startswith("-")):
+            continue
+        key = key.strip().lstrip("-")
+        # procps uses the first separator to distinguish dotted names from
+        # paths that can contain a literal dot, e.g. a VLAN interface.
+        if re.match(r"^[^/.]*\.", key):
+            key = key.translate(str.maketrans("./", "/."))
+        key = key.lstrip("/")
+        if not key or ".." in key.split("/"):
+            raise ValueError(f"Некорректное имя sysctl в {config}: {key}")
+        if not assign:
+            excluded.update(proc.glob(key))
+        elif any(char in key for char in "*?["):
+            wildcard.update(proc.glob(key))
+        else:
+            direct.add(proc / key)
+
+    paths = direct | (wildcard - excluded)
+    forwarding = {"net/ipv4/ip_forward", "net/ipv4/conf/all/forwarding", "net/ipv6/conf/all/forwarding"}
+    for path in tuple(paths):
+        name = path.relative_to(proc).as_posix()
+        # Kernel writes to all/default can propagate to existing interfaces.
+        if re.fullmatch(r"net/ipv[46]/conf/(all|default)/[^/]+", name):
+            paths.update(path.parent.parent.glob("*/" + path.name))
+        if name in forwarding:
+            family = proc / "/".join(name.split("/")[:2]) / "conf"
+            paths.update(family.glob("*/forwarding"))
+            if "ipv4" in name:
+                paths.update(family.glob("*/accept_redirects"))
+
+    def restore_order(path):
+        name = path.relative_to(proc).as_posix()
+        return (name not in forwarding, path.parent.name not in ("all", "default"), name)
+
+    return {
+        path.relative_to(proc).as_posix(): base64.b64encode(path.read_bytes()).decode("ascii")
+        for path in sorted(paths, key=restore_order) if path.is_file()
+    }
+
+
+def restore_sysctl(name, encoded):
+    path = RECOVERY_ROOT / "proc/sys" / name
+    value = base64.b64decode(encoded)
+    # A transient interface may no longer exist after reboot. Avoid writing
+    # unchanged values: some sysctl handlers reset other settings on a write.
+    if path.is_file() and path.read_bytes() != value:
+        path.write_bytes(value)
+
+
+def ufw_filter(rules):
+    # Built-in rules provide ordering anchors. Foreign chains belong to their
+    # own managers (for example Docker or Fail2ban) and are never replayed.
+    chains = {name: [] for name in BUILTIN_CHAINS}
+    for line in rules.splitlines():
+        op, _, rest = line.partition(" ")
+        name = rest.partition(" ")[0]
+        if op == "-N" and name.startswith(UFW_PREFIXES):
+            chains[name] = []
+        elif op == "-A" and name in chains:
+            chains[name].append(line)
+    return chains
+
+
+def jumps_to_ufw(rule):
+    fields = shlex.split(rule)
+    return any(op in ("-j", "-g") and target.startswith(UFW_PREFIXES)
+               for op, target in zip(fields, fields[1:]))
+
+
+def restore_ufw_filter(tool, saved):
+    live = ufw_filter(run(tool, "-w", "-S"))
+    commands, rules = [], []
+    for name, original in saved.items():
+        if name in BUILTIN_CHAINS or live.get(name) == original:
+            continue
+        commands.append(("-F " if name in live else "-N ") + name)
+        rules.extend(original)
+    commands.extend(rules)  # Referenced chains must all exist first.
+    for name in BUILTIN_CHAINS:
+        common = set(live[name]).intersection(saved[name])
+        original_order = [rule for rule in saved[name] if rule in common or jumps_to_ufw(rule)]
+        current_order = [rule for rule in live[name] if rule in common or jumps_to_ufw(rule)]
+        if current_order == original_order:
+            continue
+        commands.extend(rule.replace("-A ", "-D ", 1) for rule in live[name] if jumps_to_ufw(rule))
+        others = [rule for rule in live[name] if not jumps_to_ufw(rule)]
+        position = len(others)
+        # Insert each hook before its next surviving original rule. Newly
+        # added foreign rules keep their order, including bans at the head.
+        for rule in reversed(saved[name]):
+            if jumps_to_ufw(rule):
+                commands.append(f"-I {name} {position + 1} " + rule.split(" ", 2)[2])
+            elif rule in others[:position]:
+                position = max(i for i in range(position) if others[i] == rule)
+    if commands:
+        run(tool + "-restore", "-w", "--noflush", data="\n".join(["*filter", *commands, "COMMIT", ""]))
+    # A concurrent foreign reference can prevent deletion. Keep cleanup in
+    # a separate transaction so it cannot undo the repaired SSH path.
+    extra = sorted(live.keys() - saved.keys())
+    if extra:
+        remove = [op + name for op in ("-F ", "-X ") for name in extra]
+        run(tool + "-restore", "-w", "--noflush", data="\n".join(["*filter", *remove, "COMMIT", ""]))
+
+
 def save_firewall(folder):
     manifest = folder / "firewall.json"
     if manifest.exists():
@@ -165,7 +294,7 @@ def save_firewall(folder):
     table = ""
     if "table inet setup_vps" in run("nft", "list", "tables").splitlines():
         table = run("nft", "-n", "list", "table", "inet", "setup_vps")
-    policies = {}
+    policies, filters = {}, {}
     tools = ["iptables"]
     if (RECOVERY_ROOT / "proc/net/if_inet6").exists():
         tools.append("ip6tables")
@@ -175,16 +304,15 @@ def save_firewall(folder):
         if len(chains) != 3:
             raise RuntimeError(f"Не удалось сохранить политики фильтра {tool}")
         policies[tool] = chains
+        filters[tool] = ufw_filter(rules)
     record = {
         "files": files, "units": services, "ufw": ufw_active(),
-        "table": table, "policies": policies,
+        "table": table, "policies": policies, "ufw_filter": filters, "sysctls": ufw_sysctls(),
     }
     replace(manifest, json.dumps(record))
 
 
-def restore_firewall(folder, boot):
-    saved = json.loads((folder / "firewall.json").read_bytes())
-    files = {Path(name): record for name, record in saved["files"].items()}
+def restore_ufw(saved, files, boot):
     # Ignore dependencies for these rescue jobs during early boot. Waiting
     # for network-pre.target (ordered after the recovery unit) would deadlock.
     ctl = ("systemctl", "--job-mode=ignore-dependencies")
@@ -222,26 +350,37 @@ def restore_firewall(folder, boot):
                 put_record(path, files[path])
             if masks:
                 run("systemctl", "daemon-reload")
-    if saved["ufw"]:
-        run("ufw", "--force", "enable")
-        # ufw enable leaves already-running rules in place.
-        run("ufw", "reload")
-    else:
-        # Recover even from a partial install where "ufw status" cannot
-        # initialize. force-stop cleans both families regardless of ENABLED.
-        run("/lib/ufw/ufw-init", "force-stop")
-    # The CLI also rewrites ENABLED in ufw.conf. Its original boot setting
-    # can differ from the kernel state captured above.
-    conf = RECOVERY_ROOT / "etc/ufw/ufw.conf"
-    if conf.is_symlink() and conf.resolve() in files:
-        put_record(conf.resolve(), files[conf.resolve()])
-    put_record(conf, files[conf])
-    # UFW resets the built-in policies when stopped, including FORWARD on
-    # hosts whose original policy was set independently by Docker.
-    for tool, chains in saved["policies"].items():
-        for chain, policy in chains.items():
-            run(tool, "-w", "-P", chain, policy)
-    run("nft", "-f", "-", data="add table inet setup_vps\ndelete table inet setup_vps\n" + saved["table"])
+    try:
+        if saved["ufw"]:
+            run("ufw", "--force", "enable")
+            # ufw enable leaves already-running rules in place.
+            run("ufw", "reload")
+        else:
+            run("/lib/ufw/ufw-init", "force-stop")
+    finally:
+        # Even a failed enable can rewrite the boot preference in ufw.conf.
+        conf = RECOVERY_ROOT / "etc/ufw/ufw.conf"
+        if conf.is_symlink() and conf.resolve() in files:
+            put_record(conf.resolve(), files[conf.resolve()])
+        put_record(conf, files[conf])
+
+
+def restore_firewall(folder, boot):
+    saved = json.loads((folder / "firewall.json").read_bytes())
+    files = {Path(name): record for name, record in saved["files"].items()}
+    # UFW can change kernel settings even on failure. Attempt every independent
+    # restore, including our SSH filter, and propagate errors so systemd retries.
+    with ExitStack() as cleanup:
+        nft = "add table inet setup_vps\ndelete table inet setup_vps\n" + saved["table"]
+        cleanup.callback(run, "nft", "-f", "-", data=nft)
+        for tool, chains in saved["policies"].items():
+            for chain, policy in chains.items():
+                cleanup.callback(run, tool, "-w", "-P", chain, policy)
+        for tool, chains in saved.get("ufw_filter", {}).items():
+            cleanup.callback(restore_ufw_filter, tool, chains)
+        for name, value in reversed(list(saved.get("sysctls", {}).items())):
+            cleanup.callback(restore_sysctl, name, value)
+        restore_ufw(saved, files, boot)
     if ufw_active() != saved["ufw"]:
         raise RuntimeError("Не восстановлено исходное состояние UFW")
 

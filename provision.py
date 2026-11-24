@@ -229,6 +229,34 @@ def stage_tools(lib, sources):
     return release.name.encode("ascii") + b"\n"
 
 
+def check_tool_requirements(system_root):
+    issues = []
+    firewall_files = (
+        SERVER_ASSETS["vpn_security/setup-vps-ingress.service"],
+        "/etc/setup-vps/ingress.nft",
+        "/etc/setup-vps/ingress.active",
+    )
+    missing = [name for name in firewall_files if not (system_root / name.lstrip("/")).is_file()]
+    if missing:
+        issues.append(
+            "Для vps-port настройте или восстановите управляемый firewall SetupVPS. "
+            "Не найдены файлы " + ", ".join(missing) + "."
+        )
+    address_file = DATA / "public-ip"
+    try:
+        address = (system_root / address_file.relative_to("/")).read_text(encoding="ascii")
+        ipaddress.ip_address(address.strip())
+    except (OSError, ValueError):
+        issues.append(f"Для vps-client запишите IP установки одной строкой в {address_file}.")
+    # vps-trojan uses this fixed root PATH, including for its show command.
+    search_dirs = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
+    search_path = os.pathsep.join(str(system_root / folder) for folder in search_dirs)
+    if not shutil.which("qrencode", path=search_path):
+        issues.append("Для vps-trojan установите пакет qrencode.")
+    if issues:
+        raise ValueError("Обновление утилит остановлено до замены файлов.\n" + "\n".join(issues))
+
+
 def update_tool_files(assets, *, system_root=Path("/")):
     if set(assets) != set(TOOL_FILES):
         raise ValueError("Неполный или неизвестный комплект утилит SetupVPS")
@@ -276,6 +304,7 @@ def update_tool_files(assets, *, system_root=Path("/")):
     before_hashes = tool_hashes(before)
     before_hashes.update(dict.fromkeys(missing_commands))
     event(tools_before=before_hashes)
+    check_tool_requirements(system_root)
     installed = before
     if before != wanted or wrappers:
         lib.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -584,7 +613,7 @@ def major_version(version):
     return int(match.group(1)) if match else 0
 
 
-def compose_probe(cli, template):
+def compose_probe(cli, template, *, check_engine=True):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "src").mkdir()
@@ -593,11 +622,11 @@ def compose_probe(cli, template):
         prefix = compose_project(cli, root, "setup-vps-preflight")
         # vps-port reads normalized publications in Compose JSON.
         command(*prefix, "config", "--format", "json", quiet=True)
-        # Exercise this client's Engine API with a read-only request.
-        command(*prefix, "ps", "-q", quiet=True)
+        if check_engine:
+            command(*prefix, "ps", "-q", quiet=True)
 
 
-def find_compose(template=None):
+def find_compose(template=None, *, check_engine=True):
     for cli in (("docker", "compose"), ("docker-compose",)):
         if shutil.which(cli[0]):
             try:
@@ -612,7 +641,7 @@ def find_compose(template=None):
                 continue
             if template is not None:
                 try:
-                    compose_probe(cli, template)
+                    compose_probe(cli, template, check_engine=check_engine)
                 except RuntimeError as exc:
                     event(
                         info=f"{' '.join(cli)} {version}: проверка совместимости не прошла. {exc}"
@@ -667,9 +696,41 @@ def apt_daily_session():
         yield
 
 
-def change_packages(*args):
+def change_packages(*args, before_ssh=False):
     # Other package managers may also use dpkg independently of the daily service.
-    command("apt-get", "-o", "DPkg::Lock::Timeout=-1", *args)
+    apt = ("apt-get", "-o", "DPkg::Lock::Timeout=-1")
+    if before_ssh:
+        command("env", "NEEDRESTART_SUSPEND=1", *apt, *args, label="Установка пакетов до сохранения SSH")
+    else:
+        command(*apt, *args)
+
+
+def install_before_ssh(*packages):
+    # APT supplies the actual archives to this hook under its frontend lock, before dpkg.
+    # An upgrade of an active nftables.service may reload the provider's entire ruleset.
+    guard = r'''import subprocess
+import sys
+
+protected = ("nftables", "ufw", "iptables", "openssh-server")
+query = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\n", *protected],
+                       text=True, capture_output=True)
+if query.returncode not in (0, 1):  # 1 also means that a requested package is absent.
+    sys.exit("Не удалось проверить состояние пакетов SSH и сетевого экрана.")
+states = dict(line.split() for line in query.stdout.splitlines())
+for name, state in states.items():
+    if state not in ("not-installed", "config-files", "installed"):
+        sys.exit(f"До сохранения SSH требуется завершить настройку пакета {name} ({state}).")
+for archive in sys.stdin:
+    name = subprocess.check_output(["dpkg-deb", "-f", archive.rstrip("\n"), "Package"], text=True).strip()
+    if states.get(name) == "installed" or (name == "nftables" and
+            subprocess.run(["systemctl", "is-active", "--quiet", "nftables.service"]).returncode == 0):
+        sys.exit(f"До сохранения SSH и правил firewall APT требует изменить {name}. Проверьте пакет через консоль VPS.")
+'''
+    hook = "/usr/bin/python3 -IB -c " + shlex.quote(guard)
+    change_packages(
+        "-yq", "--no-upgrade", "--no-remove", "--no-install-recommends", "-o", "DPkg::Pre-Install-Pkgs::=" + hook,
+        "install", *packages, before_ssh=True,
+    )
 
 
 def install_speedtest(arch):
@@ -798,6 +859,8 @@ def add_docker_repository(distro, suite, arch):
     indexes = command("apt-get", "indextargets", "--format", "$(SITE) $(RELEASE)", capture=True)
     if f"{base} {suite}" in indexes.splitlines():
         return
+    if not installed("ca-certificates"):
+        install_before_ssh("ca-certificates")
     try:
         with urlopen(Request(f"{base}/dists/{suite}/InRelease", method="HEAD"), timeout=20):
             pass
@@ -845,7 +908,7 @@ def add_docker_repository(distro, suite, arch):
         raise
 
 
-def check_docker_replacements(plan):
+def check_docker_replacements(plan, selected=(), engine=""):
     removed = set(re.findall(r"^Remv (\S+)", plan, re.MULTILINE))
     expected = {
         "docker.io",
@@ -859,11 +922,53 @@ def check_docker_replacements(plan):
     extra = removed - expected
     if extra:
         raise RuntimeError("APT предлагает удалить сторонние пакеты: " + ", ".join(sorted(extra)))
+    if engine and (removed or "docker.io" in selected or "docker-ce" in selected):
+        if command("docker", "ps", "-aq", capture=True):
+            raise RuntimeError(
+                f"На VPS с Docker {engine} есть контейнеры. Для замены движка требуется чистый VPS."
+            )
     return removed
 
 
 def engine_version():
     return command("docker", "version", "--format", "{{.Server.Version}}", capture=True, quiet=True)
+
+
+def select_docker_packages(distro, suite, arch, template, *, start_service):
+    os.environ.pop("DOCKER_CONTEXT", None)
+    host = "unix:///var/run/docker.sock"
+    os.environ["DOCKER_HOST"] = host
+    binary = shutil.which("docker")
+    engine = ""
+    running = False
+    if command("systemctl", "cat", "docker.service", quiet=True, check=False) == 0:
+        if start_service:
+            command("systemctl", "start", "docker")
+        if binary:
+            running = start_service or command(
+                "systemctl", "is-active", "--quiet", "docker.service", quiet=True, check=False
+            ) == 0
+            if running:
+                engine = engine_version()
+            elif shutil.which("dockerd"):
+                version = command("dockerd", "--version", capture=True, quiet=True, check=False)
+                match = re.match(r"Docker version ([^,\s]+)", version)
+                if match:
+                    engine = match[1]
+    elif binary and Path("/var/run/docker.sock").exists():
+        raise RuntimeError("Docker управляется вне docker.service. Требуется системный Docker на новом VPS.")
+    if engine:
+        event(info=f"Уже установлен Docker Engine {engine}")
+    # Even a client-side plugin probe must not activate an idle docker.socket.
+    if not running:
+        os.environ["DOCKER_HOST"] = "unix:///dev/null"
+    try:
+        cli = find_compose(template, check_engine=running and major_version(engine) >= 28)
+        buildx = bool(binary) and command("docker", "buildx", "version", quiet=True, check=False) == 0
+    finally:
+        os.environ["DOCKER_HOST"] = host
+    selected = docker_packages(distro, suite, arch, engine, cli, buildx)
+    return selected, engine if running else "", cli
 
 
 def docker_packages(distro, suite, arch, engine, cli, buildx):
@@ -920,12 +1025,7 @@ def install_docker_packages(selected, engine):
         return
     event(progress="Установка пакетов Docker: " + ", ".join(selected))
     plan = command("apt-get", "-s", "install", *selected, capture=True)
-    removed = check_docker_replacements(plan)
-    changes_engine = removed or "docker.io" in selected or "docker-ce" in selected
-    if engine and changes_engine and command("docker", "ps", "-aq", capture=True):
-        raise RuntimeError(
-            f"На VPS с Docker {engine} есть контейнеры. Для замены движка требуется чистый VPS."
-        )
+    removed = check_docker_replacements(plan, selected, engine)
     change_packages("-yq", *([] if removed else ["--no-remove"]), "install", *selected)
 
 
@@ -935,40 +1035,32 @@ HOST_PACKAGES = (
 )
 
 
-def preflight_os_packages(distro, suite):
-    """Check the clean-host installation plan while the provider's SSH login still works."""
+def preflight_os_packages(distro, suite, arch=None, template=None):
+    """Check the installation plan while the provider's SSH login still works."""
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     update_apt_indexes("-o", "APT::Update::Error-Mode=any")
     if distro == "ubuntu" and not all(apt_candidate(p) for p in ("fail2ban", "qrencode")):
         event(progress="Подключение компонента universe в настроенных источниках Ubuntu")
         if not shutil.which("add-apt-repository"):
-            change_packages(
-                "-yq", "--no-remove", "--no-install-recommends", "install", "software-properties-common"
-            )
+            install_before_ssh("software-properties-common")
         command("add-apt-repository", "-y", "-n", "universe")
         update_apt_indexes("-o", "APT::Update::Error-Mode=any")
         missing = [p for p in ("fail2ban", "qrencode") if not apt_candidate(p)]
         if missing:
             raise RuntimeError(f"В источниках Ubuntu {suite} нет пакетов universe: {', '.join(missing)}")
 
-    selected = []
-    if not shutil.which("docker"):
-        # The signed Docker repository may be needed before the bulk package installation.
-        if not installed("ca-certificates"):
-            change_packages("-yq", "--no-remove", "install", "ca-certificates")
+    if arch is None:
         arch = command("dpkg", "--print-architecture", capture=True)
-        selected = docker_packages(distro, suite, arch, "", None, False)
-        if distro == "ubuntu" and suite == "focal" and "docker-ce" in selected:
-            event(info=f"Ubuntu 20.04 использует архивный Docker CE {apt_candidate('docker-ce')} для focal.")
+    selected, engine, _ = select_docker_packages(distro, suite, arch, template, start_service=False)
+    if distro == "ubuntu" and suite == "focal" and "docker-ce" in selected:
+        event(info=f"Ubuntu 20.04 использует архивный Docker CE {apt_candidate('docker-ce')} для focal.")
     plan = command("apt-get", "-s", "install", *HOST_PACKAGES, *selected, capture=True)
-    check_docker_replacements(plan)
+    check_docker_replacements(plan, selected, engine)
 
 
 def packages(distro, suite, arch, template):
     global COMPOSE_CLI
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-    os.environ.pop("DOCKER_CONTEXT", None)
-    os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
     update_apt_indexes("-q")
     change_packages(
         "-yq",
@@ -978,24 +1070,7 @@ def packages(distro, suite, arch, template):
         "install",
         *HOST_PACKAGES,
     )
-    engine = ""
-    if command("systemctl", "cat", "docker.service", quiet=True, check=False) == 0:
-        command("systemctl", "start", "docker")
-        if shutil.which("docker"):
-            engine = engine_version()
-    elif shutil.which("docker") and Path("/var/run/docker.sock").exists():
-        engine = engine_version()
-        raise RuntimeError(
-            f"Docker {engine} управляется вне docker.service. Требуется системный Docker на новом VPS."
-        )
-    if engine:
-        event(info=f"Уже установлен Docker Engine {engine}")
-    cli = find_compose(template if major_version(engine) >= 28 else None)
-    buildx = (
-        shutil.which("docker")
-        and command("docker", "buildx", "version", quiet=True, check=False) == 0
-    )
-    selected = docker_packages(distro, suite, arch, engine, cli, buildx)
+    selected, engine, cli = select_docker_packages(distro, suite, arch, template, start_service=True)
     install_docker_packages(selected, engine)
     command("systemctl", "enable", "--now", "docker")
     engine = engine_version()
@@ -1573,7 +1648,7 @@ def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
         command("/usr/bin/python3", "-IB", folder / "ingress.py", "--snapshot", folder)
         unit = (
             "[Unit]\nDescription=Restore unconfirmed SetupVPS SSH and firewall settings\n"
-            "DefaultDependencies=no\nAfter=local-fs.target nftables.service\n"
+            "DefaultDependencies=no\nAfter=local-fs.target nftables.service systemd-sysctl.service\n"
             "Before=sysinit.target network-pre.target ufw.service "
             "setup-vps-ingress.service ssh.socket ssh.service\n"
             f"ConditionPathExists={journal}\n\n"
@@ -1733,10 +1808,15 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
             raise RuntimeError("Журнал доступа принадлежит другой установке")
         token = record["id"]
         with access_step(token):
-            # A previous installer can have armed a helper without worker support.
-            helper = journal.with_name("recover.py")
-            if not helper.is_file() or helper.read_bytes() != BOOTSTRAP_SOURCE:
-                atomic(helper, BOOTSTRAP_SOURCE)
+            # A resumed transition must use the current rollback code with its original snapshot.
+            helpers = {
+                "ingress.py": request["server_assets"]["ingress.py"].encode("utf-8"),
+                "recover.py": BOOTSTRAP_SOURCE,
+            }
+            for name, content in helpers.items():
+                helper = journal.with_name(name)
+                if not helper.is_file() or helper.read_bytes() != content:
+                    atomic(helper, content)
     else:
         # Covers existing installations, the first run after reboot, and repairs after Docker starts.
         token = arm_access_rollback(request)
@@ -1899,16 +1979,21 @@ def deploy(req):
         if sys.stdin.buffer.readline().strip() != b"PORTS OK":
             raise RuntimeError("Workstation did not save and confirm the ports")
         os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-        need_firewall = not all(shutil.which(tool) for tool in ("ufw", "nft"))
-        if not req.get("resume") or need_firewall:
+        missing_firewall = {
+            tool: package for tool, package in (("ufw", "ufw"), ("nft", "nftables")) if not shutil.which(tool)
+        }
+        if not req.get("resume") or missing_firewall:
             with apt_daily_session():
                 if not req.get("resume"):
                     event(progress="Проверка доступности пакетов ОС до изменения SSH")
-                    preflight_os_packages(distro, suite)
+                    preflight_os_packages(distro, suite, arch, req["compose_yaml"])
                 else:
                     update_apt_indexes()
-                if need_firewall:
-                    change_packages("-y", "--no-remove", "install", "ufw", "nftables")
+                if missing_firewall:
+                    install_before_ssh(*missing_firewall.values())
+                    missing = [tool for tool in missing_firewall if not shutil.which(tool)]
+                    if missing:
+                        raise RuntimeError("После установки APT отсутствуют команды firewall: " + ", ".join(missing))
         if not prepare_ssh(req, ports, provider_accounts):
             return
         event(progress="Включение UFW и фильтра IPv4/IPv6 до публикаций Docker")

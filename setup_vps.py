@@ -1219,49 +1219,67 @@ def update_configured_system(host, identity, trust, state, statepath, log):
     log.note("Подтверждены новый boot_id, вход по ключу и Ookla Speedtest.")
 
 
-def verify_legacy_panel(host, identity, trust, state, base_path, errors):
-    # Query the original database before accepting a user-supplied path. The probe
-    # contacts only the saved loopback port and never follows HTTP redirects.
-    query = "SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key = 'webBasePath'), ''), '/')"
-    lookup = shlex.join([
-        "docker", "exec", "3xui_postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
-        "-U", "xui", "-d", "xui", "-c", query,
-    ])
-    port = int(state["ports"]["panel"])
-    # Pass the URL to curl on stdin so the private path stays out of process listings.
-    probe = f"""set -eu
-path=$({lookup})
-case "$path" in ''|*[!a-zA-Z0-9._~/%-]*) exit 1 ;; esac
-printf '%s\\n' "$path"
-url="http://127.0.0.1:{port}/${{path#/}}"
-printf 'url = "%s/csrf-token"\\n' "${{url%/}}" |
-    curl -q --config - --noproxy '*' --silent --fail --max-time 10 --globoff -w '\\n%{{http_code}}'
+LEGACY_PANEL_PROBE = """import http.client, json, signal, subprocess, sys
+from urllib.parse import unquote
+
+print("\\nSETUPVPS-PANEL-READY", flush=True)
+expected = sys.stdin.buffer.readline().decode("ascii").rstrip("\\n")
+query = "SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key = 'webBasePath'), ''), '/')"
+lookup = ["docker", "exec", "3xui_postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+          "-U", "xui", "-d", "xui", "-c", query]
+try:
+    row = subprocess.check_output(lookup, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    path, tail = row.decode("utf8").split("\\n")
+    # Compare decoded segments with the already validated workstation path.
+    segments = [unquote(part) for part in path.strip("/").split("/")]
+    if tail or not path or "//" in path or segments != expected.strip("/").split("/"):
+        sys.exit(1)
+    signal.alarm(10)
+    conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=10)
+    try:
+        conn.request("GET", expected + "csrf-token")
+        with conn.getresponse() as reply:
+            if reply.status != 200:
+                sys.exit(1)
+            body = reply.read(8193)
+    finally:
+        conn.close()
+    if len(body) > 8192:
+        sys.exit(1)
+    token = json.loads(body)
+    if not (isinstance(token, dict) and token.get("success") is True
+            and isinstance(token.get("obj"), str) and token["obj"]):
+        sys.exit(1)
+except (OSError, ValueError, RecursionError, http.client.HTTPException, subprocess.SubprocessError):
+    sys.exit(1)
+print("SETUPVPS-PANEL-OK")
 """
-    remote = "id -un && cat /etc/setup-vps-install-id && exec su --login -c " + shlex.quote(probe)
+
+
+def verify_legacy_panel(host, identity, trust, state, base_path, errors):
+    installation = str(uuid.UUID(state["installation"]))
+    username = validate_username(state["username"])
+    port = int(state["ports"]["panel"])
+    probe = shlex.join(["/usr/bin/python3", "-IuB", "-c", LEGACY_PANEL_PROBE, str(port)])
+    authenticated = "SETUPVPS-SU " + installation
+    remote = (
+        f'test "$(id -un)" = {shlex.quote(username)} && '
+        f'test "$(cat /etc/setup-vps-install-id)" = {installation} && '
+        f"printf '\\n{authenticated}\\n' && exec su --login -c " + shlex.quote("exec " + probe)
+    )
     with subprocess.Popen(
         [*resume_connection(host, identity, trust, state), remote],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
     ) as session, ssh_deadline(session, 45):
-        # su receives the password only after this same SSH session proves ownership.
-        if (
-            session.stdout.readline().rstrip() != state["username"].encode("ascii")
-            or session.stdout.readline().rstrip() != state["installation"].encode("ascii")
-        ):
+        if not any(line.strip() == authenticated.encode("ascii") for line in session.stdout):
             raise ValueError("Не удалось подтвердить исходную установку VPS по SSH.")
-        result, _ = session.communicate((state["root"] + "\n").encode("ascii"))
-    path, _, response = result.partition(b"\n")
-    body, _, status = response.rpartition(b"\n")
-    if session.returncode or status != b"200" or normalize_panel_path(path.decode("ascii")) != base_path:
+        session.stdin.write((state["root"] + "\n").encode("ascii"))
+        session.stdin.flush()
+        if not any(line.strip() == b"SETUPVPS-PANEL-READY" for line in session.stdout):
+            raise ValueError("VPS не подтвердил вход через su под root.")
+        result, _ = session.communicate((base_path + "\n").encode("ascii"))
+    if session.returncode or b"SETUPVPS-PANEL-OK" not in result.splitlines():
         raise ValueError("VPS не подтвердил прежний путь работающей панели. Проверьте --panel-path.")
-    try:
-        token = json.loads(body)
-    except ValueError:
-        token = None
-    if not (
-        isinstance(token, dict) and token.get("success") is True
-        and isinstance(token.get("obj"), str) and token["obj"]
-    ):
-        raise ValueError("3x-ui не подтвердила доступ по указанному пути.")
 
 
 def install(args, log):

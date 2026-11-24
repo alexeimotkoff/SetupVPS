@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,21 @@ class ToolUpdateTests(unittest.TestCase):
         self.sbin = self.root / "usr/local/sbin"
         self.lib.mkdir(parents=True)
         self.sbin.mkdir(parents=True)
+        self.public_ip = self.root / "var/lib/setup-vps/public-ip"
+        self.public_ip.parent.mkdir(parents=True)
+        self.public_ip.write_text("192.168.10.5\n", encoding="ascii")
+        self.qrencode = self.root / "usr/bin" / ("qrencode.exe" if os.name == "nt" else "qrencode")
+        self.qrencode.parent.mkdir(parents=True)
+        self.qrencode.touch()
+        self.qrencode.chmod(0o755)
+        self.ingress_files = [
+            self.root / "etc/systemd/system/setup-vps-ingress.service",
+            self.root / "etc/setup-vps/ingress.nft",
+            self.root / "etc/setup-vps/ingress.active",
+        ]
+        for path in self.ingress_files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"configured\n")
         self.old = self.sources("old")
         self.new = self.sources("new")
         for name, source in self.old.items():
@@ -84,6 +100,13 @@ class ToolUpdateTests(unittest.TestCase):
                 self.apply()
         for name in ("vps_ports.py", "vps_trojan.py", "vps_client.py"):
             self.assertEqual(self.command_output(name), "old old")
+        previous = (self.lib / ".tools-current").read_bytes()
+        self.public_ip.unlink()
+        with patch.object(provision, "event"), self.assertRaisesRegex(ValueError, "public-ip"):
+            self.apply()
+        self.assertEqual((self.lib / ".tools-current").read_bytes(), previous)
+        self.assertEqual(self.command_output(), "old old")
+        self.public_ip.write_text("192.168.10.5\n", encoding="ascii")
         with patch.object(provision, "event"):
             self.apply()
         self.assertEqual(self.command_output(), "new new")
@@ -130,21 +153,62 @@ class ToolUpdateTests(unittest.TestCase):
             self.apply()
         self.assertEqual((self.sbin / "vps-client").read_bytes(), b"#!/bin/sh\necho custom\n")
 
-    def test_migrates_older_direct_vps_port_and_installs_missing_client(self):
-        old_command = ('#!/usr/bin/python3\n'
-                       '"""Manage the VPN port publications of the local SetupVPS Compose project."""\n'
-                       'print("legacy")\n')
-        (self.lib / "vps_ports.py").unlink()
-        (self.sbin / "vps-port").write_bytes(old_command.encode())
-        (self.sbin / "vps-client").unlink()
-        (self.lib / "vps_client.py").unlink()
-        with patch.object(provision, "event") as event:
+    def standalone_port(self):
+        old_command = (b'#!/usr/bin/python3\n'
+                       b'"""Manage the VPN port publications of the local SetupVPS Compose project."""\n'
+                       b'print("legacy")\n')
+        for module in ("vps_ports.py", "vps_client.py", "vps_trojan.py", "panel_api.py"):
+            (self.lib / module).unlink()
+        for name in ("vps-client", "vps-trojan"):
+            (self.sbin / name).unlink()
+        (self.sbin / "vps-port").write_bytes(old_command)
+        return old_command
+
+    def test_first_installation_keeps_its_standalone_port_and_reports_missing_requirements(self):
+        old_command = self.standalone_port()
+        (self.lib / "ingress.py").unlink()
+        self.lib.rmdir()
+        for path in (*self.ingress_files, self.qrencode, self.public_ip):
+            path.unlink()
+        with patch.object(provision, "event") as event, self.assertRaises(ValueError) as refused:
+            self.apply()
+        for reason in ("setup-vps-ingress.service", "ingress.nft", "ingress.active", "qrencode", "public-ip"):
+            self.assertIn(reason, str(refused.exception))
+        self.assertFalse(any("tools_after" in call.kwargs for call in event.call_args_list))
+        self.assertFalse(self.lib.exists())
+        self.assertEqual({p.name: p.read_bytes() for p in self.sbin.iterdir()}, {"vps-port": old_command})
+
+    def test_each_missing_requirement_keeps_the_previous_tools_with_managed_ingress(self):
+        old_command = self.standalone_port()
+        for path in (*self.ingress_files, self.qrencode, self.public_ip):
+            with self.subTest(path=path.name):
+                saved = path.with_suffix(".saved")
+                path.rename(saved)
+                try:
+                    with patch.object(provision, "event"), self.assertRaisesRegex(ValueError, path.stem):
+                        self.apply()
+                    self.assertEqual((self.sbin / "vps-port").read_bytes(), old_command)
+                    self.assertFalse((self.lib / ".tools-current").exists())
+                finally:
+                    saved.rename(path)
+        self.public_ip.write_bytes(b"invalid\n")
+        with patch.object(provision, "event"), self.assertRaisesRegex(ValueError, "public-ip"):
+            self.apply()
+        self.assertEqual((self.sbin / "vps-port").read_bytes(), old_command)
+
+    def test_migrates_compatible_standalone_port_without_touching_pending_port_transaction(self):
+        old_command = self.standalone_port()
+        journal = self.public_ip.parent / "vps-port-transaction.json"
+        journal.write_bytes(b'{"before":"old","after":"new"}')
+        with (patch.object(provision, "event") as event,
+              patch.object(provision, "command", side_effect=AssertionError("external command"))):
             self.apply()
         before = event.call_args_list[0].kwargs["tools_before"]
-        self.assertEqual(before["vps_ports.py"], hashlib.sha256(old_command.encode()).hexdigest())
+        self.assertEqual(before["vps_ports.py"], hashlib.sha256(old_command).hexdigest())
         self.assertIsNone(before["vps_client.py"])
         self.assertTrue((self.sbin / "vps-client").is_file())
         self.assertEqual(self.command_output("vps_ports.py"), "new new")
+        self.assertEqual(journal.read_bytes(), b'{"before":"old","after":"new"}')
 
     def test_reports_an_uninstalled_command_when_its_module_is_already_present(self):
         (self.sbin / "vps-client").unlink()
