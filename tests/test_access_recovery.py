@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,11 @@ class AccessRecoveryTests(unittest.TestCase):
             self.enabled.add(args[-1])
         if args[:4] == ("systemctl", "show", "-p", "ActiveState"):
             return "inactive"
+        if args[:2] == ("systemctl", "list-jobs"):
+            return ""
+        if args[0] == "systemd-run" and "--change-access" in args:
+            provision.change_access(args[-2], args[-1], json.loads(kwargs["data"]))
+            return "OK"
         return 0
 
     def stage_transition(self):
@@ -126,6 +132,100 @@ class AccessRecoveryTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), "new ssh")
         self.assertTrue(self.marker.exists())
 
+    def test_watchdog_recovers_while_firewall_change_is_stuck(self):
+        token = self.stage_transition()
+        guard = threading.Lock()
+        started, stopped, restored = (threading.Event() for _ in range(3))
+        failures = []
+
+        def system(*args, **kwargs):
+            if "--install" in args:
+                started.set()
+                stopped.wait()
+                raise RuntimeError("firewall change interrupted")
+            if args[:2] == ("systemctl", "stop") and any(
+                token in str(arg) and ".service" in str(arg) for arg in args[2:]
+            ):
+                stopped.set()
+            return self.command(*args, **kwargs)
+
+        def install():
+            try:
+                provision.secure_ingress(self.request, self.ports, "host-key", install_assets=False)
+            except RuntimeError as exc:
+                failures.append(str(exc))
+
+        def watchdog():
+            provision.restore_access(token)
+            restored.set()
+
+        with (
+            patch.object(provision, "transaction_lock", lambda folder: guard),
+            patch.object(provision, "command", side_effect=system),
+        ):
+            installer = threading.Thread(target=install)
+            timer = threading.Thread(target=watchdog)
+            installer.start()
+            try:
+                self.assertTrue(started.wait(3))
+                timer.start()
+                self.assertTrue(restored.wait(5), "watchdog blocked behind the hung firewall")
+            finally:
+                stopped.set()
+                installer.join(3)
+                if timer.ident is not None:
+                    timer.join(3)
+        self.assertEqual(failures, ["firewall change interrupted"])
+        self.assertEqual(self.config.read_bytes(), b"provider ssh config\n")
+        self.assertFalse(self.pending.exists())
+
+    def test_recovery_drains_a_firewall_job_before_restoring_the_snapshot(self):
+        token = self.stage_transition()
+        pending_jobs = "12 ufw.service start running\n15 unrelated.service start waiting"
+
+        def system(*args, **kwargs):
+            self.command(*args, **kwargs)
+            return pending_jobs if args[:2] == ("systemctl", "list-jobs") else 0
+
+        with patch.object(provision, "command", side_effect=system):
+            provision.restore_access(token)
+        stops = [i for i, args in enumerate(self.commands) if "stop" in args and "ufw.service" in args]
+        self.assertTrue(stops, "a previously submitted start job could still reapply firewall rules")
+        restored_at = next(i for i, args in enumerate(self.commands) if "--restore" in args)
+        self.assertLess(stops[0], restored_at)
+        self.assertFalse(any("unrelated.service" in args for args in self.commands))
+
+    def test_worker_terminated_without_completion_cannot_confirm_the_firewall(self):
+        self.stage_transition()
+
+        def system(*args, **kwargs):
+            if "--change-access" in args:
+                return ""  # systemd may treat a stop via SIGTERM as a clean service exit.
+            return self.command(*args, **kwargs)
+
+        with (
+            patch.object(provision, "command", side_effect=system),
+            patch.object(provision, "wait_key") as confirm,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "прерван"):
+                provision.secure_ingress(self.request, self.ports, "host-key", install_assets=False)
+        confirm.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), b"provider ssh config\n")
+
+    def test_resume_from_older_installer_upgrades_the_armed_helper_before_applying(self):
+        self.stage_transition()
+        helper = self.folder / "recover.py"
+        helper.write_bytes(b"# old helper without worker support")
+
+        def system(*args, **kwargs):
+            if "--change-access" in args:
+                self.assertEqual(helper.read_bytes(), b"# recovery source")
+            return self.command(*args, **kwargs)
+
+        with patch.object(provision, "command", side_effect=system), patch.object(provision, "wait_key"):
+            provision.secure_ingress(self.request, self.ports, "host-key", install_assets=False)
+        self.assertFalse(self.pending.exists())
+
     def test_firewall_only_rollback_preserves_previously_committed_ssh(self):
         self.marker.write_text("fixture")
         with patch.object(provision, "wait_key", side_effect=RuntimeError("unreachable")):
@@ -150,6 +250,8 @@ class AccessRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "firewall busy"):
                 provision.restore_access(boot=True)
         self.assertEqual(json.loads(self.pending.read_bytes())["id"], token)
+        with self.assertRaisesRegex(RuntimeError, "истекла"):
+            provision.change_access(token, "allow-ssh", {"port": 22100})
         provision.restore_access(boot=True)
         self.assertFalse(self.pending.exists())
 

@@ -1,0 +1,290 @@
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext, redirect_stderr
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import provision
+import setup_vps
+
+
+NAMES = ("vps_ports.py", "vps_trojan.py", "vps_client.py", "panel_api.py", "ingress.py")
+COMMANDS = {"vps-port": "vps_ports.py", "vps-trojan": "vps_trojan.py", "vps-client": "vps_client.py"}
+
+
+class ToolUpdateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lib = self.root / "usr/local/libexec/setup-vps"
+        self.sbin = self.root / "usr/local/sbin"
+        self.lib.mkdir(parents=True)
+        self.sbin.mkdir(parents=True)
+        self.old = self.sources("old")
+        self.new = self.sources("new")
+        for name, source in self.old.items():
+            (self.lib / name).write_bytes(source.encode())
+        for command, module in COMMANDS.items():
+            (self.sbin / command).write_bytes(
+                f'#!/bin/sh\nexec /usr/bin/python3 -EsB /usr/local/libexec/setup-vps/{module} "$@"\n'.encode()
+            )
+            (self.sbin / command).chmod(0o755)
+
+    @staticmethod
+    def sources(version):
+        return {
+            "panel_api.py": f"VERSION = '{version}'\n",
+            **{name: f"from panel_api import VERSION\nprint('{version}', VERSION)\n"
+               for name in NAMES if name != "panel_api.py"},
+        }
+
+    def command_output(self, name="vps_client.py"):
+        return subprocess.check_output(
+            [sys.executable, "-EsB", str(self.lib / name)], text=True
+        ).strip()
+
+    def apply(self):
+        return provision.update_tool_files(self.new, system_root=self.root)
+
+    def test_updates_running_code_and_reports_hashes_without_touching_configuration(self):
+        sentinel = self.lib / "operator.txt"
+        sentinel.write_bytes(b"keep")
+        with patch.object(provision, "event") as event:
+            self.apply()
+            first = event.call_args_list.copy()
+            event.reset_mock()
+            self.apply()
+        for name in NAMES:
+            old_hash = hashlib.sha256(self.old[name].encode()).hexdigest()
+            new_hash = hashlib.sha256(self.new[name].encode()).hexdigest()
+            self.assertEqual(first[0].kwargs["tools_before"][name], old_hash)
+            self.assertEqual(first[-1].kwargs["tools_after"][name], new_hash)
+            self.assertEqual(event.call_args_list[0].kwargs["tools_before"][name], new_hash)
+        self.assertEqual(self.command_output(), "new new")
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        self.assertFalse((self.root / "root/3x-ui").exists())
+
+    def test_interrupted_first_migration_keeps_old_tools_and_retry_completes(self):
+        real_atomic = provision.atomic
+
+        def interrupt(path, data, *args):
+            if path == self.lib / "vps_trojan.py":
+                raise OSError("disk full")
+            real_atomic(path, data, *args)
+
+        with patch.object(provision, "event"), patch.object(provision, "atomic", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.apply()
+        for name in ("vps_ports.py", "vps_trojan.py", "vps_client.py"):
+            self.assertEqual(self.command_output(name), "old old")
+        with patch.object(provision, "event"):
+            self.apply()
+        self.assertEqual(self.command_output(), "new new")
+
+    def test_running_command_keeps_its_imports_when_another_release_activates(self):
+        self.new["vps_client.py"] = (
+            "print('ready', flush=True)\ninput()\nfrom panel_api import VERSION\nprint(VERSION)\n"
+        )
+        with patch.object(provision, "event"):
+            self.apply()
+            with subprocess.Popen(
+                [sys.executable, "-EsB", str(self.lib / "vps_client.py")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as running:
+                try:
+                    self.assertEqual(running.stdout.readline().strip(), "ready")
+                    self.new = self.sources("next")
+                    self.apply()
+                    output, _ = running.communicate("\n", timeout=10)
+                finally:
+                    if running.poll() is None:
+                        running.kill()
+            self.assertEqual(output.strip(), "new")
+            self.assertEqual(self.command_output(), "next next")
+
+    def test_port_command_invokes_the_ingress_helper_from_its_own_release(self):
+        import vps_ports
+
+        stack = Mock()
+        vps_ports.Stack.ingress(stack, "--verify")
+        called = Path(stack.run.call_args.args[0][2])
+        self.assertEqual(called, Path(vps_ports.__file__).resolve().with_name("ingress.py"))
+
+    def test_bad_or_incomplete_payload_and_foreign_launcher_leave_old_command_running(self):
+        for bad in (dict(self.new, **{"ingress.py": "if"}), {"vps_client.py": "pass"},
+                    dict(self.new, **{"../../unrelated": "pass"})):
+            self.new, previous = bad, self.new
+            with self.assertRaises((ValueError, SyntaxError)):
+                self.apply()
+            self.new = previous
+            self.assertEqual(self.command_output(), "old old")
+        (self.sbin / "vps-client").write_bytes(b"#!/bin/sh\necho custom\n")
+        with self.assertRaisesRegex(ValueError, "vps-client"):
+            self.apply()
+        self.assertEqual((self.sbin / "vps-client").read_bytes(), b"#!/bin/sh\necho custom\n")
+
+    def test_migrates_older_direct_vps_port_and_installs_missing_client(self):
+        old_command = ('#!/usr/bin/python3\n'
+                       '"""Manage the VPN port publications of the local SetupVPS Compose project."""\n'
+                       'print("legacy")\n')
+        (self.lib / "vps_ports.py").unlink()
+        (self.sbin / "vps-port").write_bytes(old_command.encode())
+        (self.sbin / "vps-client").unlink()
+        (self.lib / "vps_client.py").unlink()
+        with patch.object(provision, "event") as event:
+            self.apply()
+        before = event.call_args_list[0].kwargs["tools_before"]
+        self.assertEqual(before["vps_ports.py"], hashlib.sha256(old_command.encode()).hexdigest())
+        self.assertIsNone(before["vps_client.py"])
+        self.assertTrue((self.sbin / "vps-client").is_file())
+        self.assertEqual(self.command_output("vps_ports.py"), "new new")
+
+    def test_reports_an_uninstalled_command_when_its_module_is_already_present(self):
+        (self.sbin / "vps-client").unlink()
+        with patch.object(provision, "event") as event:
+            self.apply()
+        self.assertIsNone(event.call_args_list[0].kwargs["tools_before"]["vps_client.py"])
+        self.assertTrue((self.sbin / "vps-client").is_file())
+
+    def test_cli_requires_a_verified_local_installation_before_ssh(self):
+        private = self.root / ".ssh/vps-setup"
+        private.mkdir(parents=True)
+        path = private / "demo.state"
+        path.touch()
+        with (patch.object(Path, "home", return_value=self.root),
+              patch.object(setup_vps, "read_state", return_value={"verified": False}),
+              patch.object(sys, "argv", ["setup_vps.py", "--update-tools", "--alias", "Demo"]),
+              patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")),
+              redirect_stderr(io.StringIO()) as console):
+            try:
+                status = setup_vps.main()
+            except SystemExit as exc:
+                status = exc.code
+        self.assertEqual(status, 1)
+        self.assertIn("заверш", console.getvalue())
+
+    def test_rejects_wrong_saved_destination_before_opening_ssh(self):
+        private = self.root / ".ssh/vps-setup"
+        private.mkdir(parents=True)
+        (private / "demo.state").touch()
+        state = {"host": "192.0.2.10", "verified": True}
+        with (patch.object(Path, "home", return_value=self.root),
+              patch.object(setup_vps, "read_state", return_value=state),
+              patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")),
+              self.assertRaisesRegex(ValueError, "IP")):
+            setup_vps.update_tools("demo", "192.0.2.11", Mock())
+
+    @unittest.skipUnless(shutil.which("ssh"), "Requires the local OpenSSH client")
+    def test_effective_ssh_uses_the_pinned_file_and_identity_from_saved_alias(self):
+        instance = "0dc77ef0-87ba-45a1-96fe-b7f273f670ac"
+        home = self.root / "test user"
+        private = home / ".ssh/vps-setup"
+        keydir = private / "instances" / instance
+        keydir.mkdir(parents=True)
+        (private / "demo.state").touch()
+        (keydir / "ssh_demo").touch()
+        (keydir / "known_hosts").touch()
+        state = {"installation": instance, "layout": 4, "key": "test-key", "verified": True,
+                 "username": "operator", "host": "192.0.2.10", "ports": {"ssh": 22001}, "root": "secret"}
+
+        def inspect(ssh, sent_state, assets, log, errors):
+            effective = subprocess.check_output([ssh[0], "-G", *ssh[1:]], text=True)
+            config = dict(line.split(" ", 1) for line in effective.splitlines() if " " in line)
+            self.assertIn(config["stricthostkeychecking"], ("true", "yes"))
+            self.assertEqual(config["globalknownhostsfile"], "none")
+            self.assertEqual(Path(config["userknownhostsfile"]), keydir / "known_hosts")
+            self.assertEqual(config["hostkeyalgorithms"], "ssh-ed25519")
+            self.assertEqual(config["forwardagent"], "no")
+            self.assertEqual(config["port"], "22001")
+            self.assertEqual(config["user"], "operator")
+            self.assertEqual(config["hostname"], "192.0.2.10")
+            self.assertEqual(set(assets), set(NAMES))
+
+        log = Mock()
+        log.ssh_stderr.return_value = nullcontext(subprocess.DEVNULL)
+        with (patch.object(Path, "home", return_value=home),
+              patch.object(setup_vps, "read_state", return_value=state),
+              patch.object(setup_vps, "usable_public_key", return_value=b"test-key"),
+              patch.object(setup_vps, "send_tool_update", side_effect=inspect)):
+            setup_vps.update_tools("DEMO", None, log)
+
+    def test_transport_sends_only_tools_after_authentication_and_checks_final_hashes(self):
+        # Use real process pipes in place of a running SSH server and PAM.
+        remote = self.root / "remote.py"
+        capture = self.root / "request.json"
+        remote.write_text("""
+import hashlib, json, pathlib, sys
+r = sys.stdin.buffer
+print('Welcome', flush=True)
+print('SETUPVPS-SU 0dc77ef0-87ba-45a1-96fe-b7f273f670ac', flush=True)
+assert r.readline() == b'example-root-password\\n'
+print('Login banner', flush=True)
+print('SETUPVPS-TOOLS-READY', flush=True)
+r.read(int(r.readline()))
+request = json.loads(r.readline())
+pathlib.Path(sys.argv[1]).write_text(json.dumps(request))
+versions = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in request['tools'].items()}
+if sys.argv[2] != 'no-before':
+    print('SETUPVPS ' + json.dumps({'tools_before': {n: None for n in versions}}), flush=True)
+if sys.argv[2] == 'mismatch':
+    versions['ingress.py'] = '0' * 64
+print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
+""", encoding="utf8")
+        state = {"installation": "0dc77ef0-87ba-45a1-96fe-b7f273f670ac", "username": "operator",
+                 "root": "example-root-password", "db": "example-db", "user_password": "example-panel"}
+        for result in ("ok", "mismatch", "no-before"):
+            log = Mock()
+            remote_ssh = [sys.executable, "-B", str(remote), str(capture), result]
+            if result == "ok":
+                setup_vps.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
+                request = json.loads(capture.read_bytes())
+                self.assertEqual(set(request), {"installation", "username", "tools"})
+                self.assertEqual(request["tools"], self.new)
+                shown = "\n".join(str(c.args[0]) for c in log.note.call_args_list)
+                self.assertIn("vps-client", shown)
+                self.assertIn(hashlib.sha256(self.new["vps_client.py"].encode()).hexdigest()[:12], shown)
+                self.assertNotIn(state["root"], shown)
+            else:
+                with self.assertRaisesRegex(ValueError, "версии"):
+                    setup_vps.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
+
+    def test_rejected_remote_identity_receives_no_root_password(self):
+        process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"SETUPVPS-SU\ndenied\n"))
+        state = {"installation": "0dc77ef0-87ba-45a1-96fe-b7f273f670ac", "username": "operator",
+                 "root": "example-password"}
+        with (patch.object(setup_vps.subprocess, "Popen") as start,
+              self.assertRaisesRegex(ValueError, "подтвердил")):
+            start.return_value.__enter__.return_value = process
+            setup_vps.send_tool_update(["ssh"], state, self.new, Mock(), subprocess.DEVNULL)
+        self.assertEqual(process.stdin.getvalue(), b"")
+        self.assertNotIn(state["root"], " ".join(start.call_args.args[0]))
+
+    def test_stalled_ssh_or_su_handshake_times_out_and_reaps_the_process(self):
+        state = {"installation": "0dc77ef0-87ba-45a1-96fe-b7f273f670ac", "username": "operator",
+                 "root": "example-password"}
+        spawn = subprocess.Popen
+        for prompt in ("", "print('SETUPVPS-SU 0dc77ef0-87ba-45a1-96fe-b7f273f670ac', flush=True);"):
+            remote = f"import time; {prompt} time.sleep(30)"
+            children = []
+
+            def start(*args, **kwargs):
+                children.append(spawn(*args, **kwargs))
+                return children[-1]
+
+            with (self.subTest(prompt=prompt), patch.object(subprocess, "Popen", start),
+                  self.assertRaises(TimeoutError)):
+                setup_vps.send_tool_update(
+                    [sys.executable, "-Bc", remote], state, self.new, Mock(), subprocess.DEVNULL, timeout=0.3
+                )
+            self.assertIsNotNone(children[0].returncode)
+
+
+if __name__ == "__main__":
+    unittest.main()

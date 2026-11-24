@@ -1,7 +1,9 @@
 import contextlib
+import hashlib
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -87,7 +89,7 @@ class AptProgressTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as temp,
             contextlib.redirect_stderr(Terminal()) as out,
             RunLog(Path(temp), "fixture") as log,
-            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 255)),
+            patch.object(subprocess, "run", side_effect=update_ssh),
             patch.object(subprocess, "Popen") as launch,
             self.assertRaisesRegex(ValueError, "after lock"),
         ):
@@ -95,3 +97,137 @@ class AptProgressTests(unittest.TestCase):
             session.wait.return_value = 1
             setup_vps.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
         self.assertIn("\r", out.getvalue())
+
+
+def update_ssh(args, **kwargs):
+    if "input" in kwargs:
+        return subprocess.CompletedProcess(args, 0, b"/tmp/setup-vps-update-a8hz2k19-test\n")
+    return subprocess.CompletedProcess(args, 255, b"")
+
+
+class SystemUpdateTransferTests(unittest.TestCase):
+    def test_large_update_source_keeps_windows_ssh_command_short_and_uses_the_native_terminal(self):
+        session = MagicMock()
+        session.stdout = io.BytesIO(b'SETUPVPS-ROOT-READY\nSETUPVPS {"error":"fixture stop"}\n')
+        state = {"installation": "00000000-0000-4000-8000-000000000000", "username": "fixture",
+                 "ports": {"ssh": 22001}}
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            contextlib.redirect_stderr(io.StringIO()),
+            RunLog(Path(temp), "fixture") as log,
+            patch.object(setup_vps, "HERE", Path(temp)),
+            patch.object(subprocess, "run", side_effect=update_ssh) as transfer,
+            patch.object(subprocess, "Popen") as terminal,
+            self.assertRaisesRegex(ValueError, "fixture stop"),
+        ):
+            source = b"#" + os.urandom(128 * 1024).hex().encode("ascii") + b"\n"
+            (Path(temp) / "provision.py").write_bytes(source)
+            terminal.return_value.__enter__.return_value = session
+            setup_vps.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
+        for call in [*transfer.call_args_list, terminal.call_args]:
+            cmdline = subprocess.list2cmdline(call.args[0])
+            self.assertLess(len(cmdline.encode("utf-16-le")) // 2 + 1, 32767)
+        self.assertEqual([c.kwargs["input"] for c in transfer.call_args_list if "input" in c.kwargs], [source])
+        self.assertIn("-tt", terminal.call_args.args[0])
+        self.assertIsNone(terminal.call_args.kwargs.get("stdin"))
+        self.assertIn(hashlib.sha256(source).hexdigest(), terminal.call_args.args[0][-1])
+
+    def test_changed_source_of_the_same_size_cannot_execute_as_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "upload"
+            sentinel = Path(temp) / "ran"
+            source = f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n".encode()
+            path.write_bytes(source)
+            expected = hashlib.sha256(b"#" * len(source)).hexdigest()
+            with (
+                patch.object(sys, "argv", ["-c", str(path), str(len(source)), expected, "fixture"]),
+                patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True),
+                patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True),
+                self.assertRaises(SystemExit),
+            ):
+                exec(setup_vps.STAGED_UPDATE_LOADER, {})
+            self.assertFalse(sentinel.exists())
+
+    def test_verified_bytes_execute_with_original_update_arguments_and_are_removed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "upload"
+            result = Path(temp) / "args"
+            source = (
+                "import sys\nfrom pathlib import Path\n"
+                f"Path({str(result)!r}).write_text(' '.join(sys.argv[1:]))\n"
+            ).encode()
+            path.write_bytes(source)
+            with (
+                patch.object(sys, "argv", ["-c", str(path), str(len(source)),
+                                           hashlib.sha256(source).hexdigest(), "fixture"]),
+                patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True),
+                patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True),
+            ):
+                exec(setup_vps.STAGED_UPDATE_LOADER, {})
+            self.assertEqual(result.read_text(), "--update-installed fixture")
+            self.assertFalse(path.exists())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(os, "O_NOFOLLOW"), "Требуется POSIX")
+    def test_symlinks_and_pipes_are_rejected_without_waiting_or_reading_the_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            target = folder / "target"
+            target.write_bytes(b"raise SystemExit(0)")
+            (folder / "linked").symlink_to(target)
+            os.mkfifo(folder / "pipe")
+            for name in ("linked", "pipe"):
+                with self.subTest(name=name):
+                    result = subprocess.run(
+                        [sys.executable, "-IB", "-c", setup_vps.STAGED_UPDATE_LOADER, str(folder / name),
+                         str(target.stat().st_size), hashlib.sha256(target.read_bytes()).hexdigest(), "fixture"],
+                        capture_output=True, timeout=3,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(target.exists())
+
+    @unittest.skipUnless(os.name == "posix", "Требуются POSIX, sh и su")
+    def test_ordinary_user_upload_and_su_cleanup_with_a_harmless_update(self):
+        import pwd
+        import stat
+
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        installation = "00000000-0000-4000-8000-000000000000"
+        marker = f'cat() {{ printf "%s\\n" {installation}; }}\n'
+        real_run = subprocess.run
+        paths = []
+        source = b"import sys\nprint(' '.join(sys.argv[1:]))\n"
+
+        def local_ssh(args, **kwargs):
+            result = real_run(["/bin/sh", "-c", marker + args[-1]], **kwargs)
+            if "input" in kwargs:
+                path = Path(result.stdout.decode().strip())
+                self.addCleanup(path.unlink, missing_ok=True)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(path.read_bytes(), source)
+                paths.append(path)
+            return result
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(setup_vps, "HERE", Path(temp)),
+            patch.object(subprocess, "run", side_effect=local_ssh),
+        ):
+            (Path(temp) / "provision.py").write_bytes(source)
+            for reject in (False, True):
+                with self.subTest(reject=reject), setup_vps.staged_system_update(
+                    ["ssh", "fixture"], user, installation, subprocess.DEVNULL,
+                ) as command:
+                    su = ""
+                    if reject:
+                        su = "su() { return 15; }\n"
+                    elif os.geteuid() != 0:
+                        su = 'su() { /bin/sh -c "$3"; }\n'
+                    # Root test environments run the native su with the harmless uploaded program.
+                    result = real_run(
+                        ["/bin/sh", "-c", marker + su + command], stdin=subprocess.DEVNULL,
+                        capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 15 if reject else 0, result.stderr)
+                    if not reject:
+                        self.assertIn(f"--update-installed {installation}".encode(), result.stdout)
+                    self.assertFalse(paths[-1].exists())

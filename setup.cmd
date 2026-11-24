@@ -10,9 +10,17 @@ if errorlevel 1 goto missing
 py -3 -B "%~dp0setup_vps.py" %*
 goto finish
 :missing
-echo SetupVPS requires Python 3.9+ and the Windows OpenSSH client. 1>&2
-exit /b 1
+for /f "tokens=2 delims=:" %%C in ('chcp') do set "setup_codepage=%%C"
+chcp 65001 >nul
+echo Установите Python 3.9 или новее с https://www.python.org/downloads/windows/ 1>&2
+echo Отметьте Add python.exe to PATH и снова запустите setup.cmd. 1>&2
+if defined setup_codepage chcp %setup_codepage% >nul
+set "setup_status=1"
+goto wait_if_interactive
 :finish
 set "setup_status=%errorlevel%"
-if "%~1"=="" pause
+:wait_if_interactive
+if "%~1"=="" (
+    timeout /t 0 >nul 2>&1 && pause
+)
 exit /b %setup_status%

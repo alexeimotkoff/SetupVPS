@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 PROJECT = Path("/root/3x-ui")
 DATA = Path("/var/lib/setup-vps")
+INGRESS_TOOL = str(Path(__file__).resolve().with_name("ingress.py"))
 BEGIN = b"      # BEGIN SetupVPS VPN ports"
 END = b"      # END SetupVPS VPN ports"
 INITIAL = b'      - "${XRAY_PORT}:${XRAY_PORT}/tcp"'
@@ -167,7 +168,7 @@ def command(args, timeout=20, *, data=None):
     firewall_command = args[:3] == [
         "/usr/bin/python3",
         "-IB",
-        "/usr/local/libexec/setup-vps/ingress.py",
+        INGRESS_TOOL,
     ]
     if firewall_command:
         stage = "firewall " + args[-1]
@@ -512,7 +513,7 @@ class Stack:
             [
                 "/usr/bin/python3",
                 "-IB",
-                "/usr/local/libexec/setup-vps/ingress.py",
+                INGRESS_TOOL,
                 action,
             ],
             timeout=120,
@@ -547,18 +548,19 @@ def recover(project, journal, roles, stack):
     orig, new = (record[key].encode("ascii") for key in ("before", "after"))
     block = Block(path.read_bytes(), roles["inbound"])
     desired = Block(block.head + orig + block.tail, roles["inbound"])
-    was_add = len(desired.entries) < len(
-        Block(block.head + new + block.tail, roles["inbound"]).entries
-    )
+    attempted = Block(block.head + new + block.tail, roles["inbound"])
+    was_add = len(desired.entries) < len(attempted.entries)
 
     def restore_files():
         install_block(path, roles["inbound"], (orig, new), orig)
         write_list(project, desired.entries)
 
     if was_add:
-        # Always close the interrupted addition, including when PostgreSQL is unavailable.
         restore_files()
-        stack.ingress("--sync")
+    else:
+        # The removal may have stopped before either the list or the live firewall changed.
+        write_list(project, attempted.entries)
+    stack.ingress("--sync")
     db = stack.database()
     previous = record["postgres"]
     if isinstance(previous, list):

@@ -47,6 +47,12 @@ SPEEDTEST_HASH = {
     "amd64": "35e084567a6388631fb10cf01e5e0d6b57a67d34ede2b72ba111b3d9164c8b94",
     "arm64": "98e7de9db3bf181d08bc67e647bcfc71349c8014e387289c08e54e5c55d82f37",
 }
+TOOL_COMMANDS = {
+    "vps-port": "vps_ports.py",
+    "vps-trojan": "vps_trojan.py",
+    "vps-client": "vps_client.py",
+}
+TOOL_FILES = (*TOOL_COMMANDS.values(), "panel_api.py", "ingress.py")
 
 # Relative destinations are inside the root-owned Compose project.
 SERVER_ASSETS = {
@@ -146,6 +152,10 @@ def atomic(path, data, mode=0o600):
         Path(name).unlink(missing_ok=True)
 
 
+def tool_wrapper(module):
+    return f'#!/bin/sh\nexec /usr/bin/python3 -EsB {SERVER_ASSETS[module]} "$@"\n'.encode()
+
+
 def install_server_assets(assets, ports, *, system_root=Path("/")):
     if set(assets) != set(SERVER_ASSETS) or not all(
         isinstance(body, str) and body.strip() for body in assets.values()
@@ -159,16 +169,8 @@ def install_server_assets(assets, ports, *, system_root=Path("/")):
             else PROJECT / destination
         )
         atomic(path, assets[name], 0o644)
-    for name, module in (
-        ("vps-port", "vps_ports.py"),
-        ("vps-trojan", "vps_trojan.py"),
-        ("vps-client", "vps_client.py"),
-    ):
-        atomic(
-            system_root / "usr/local/sbin" / name,
-            f'#!/bin/sh\nexec /usr/bin/python3 -EsB {SERVER_ASSETS[module]} "$@"\n',
-            0o755,
-        )
+    for name, module in TOOL_COMMANDS.items():
+        atomic(system_root / "usr/local/sbin" / name, tool_wrapper(module), 0o755)
     for name in ("logs", "fail2ban-db", "security/ports"):
         (PROJECT / name).mkdir(parents=True, exist_ok=True, mode=0o700)
     for name in ("access.log", "error.log"):
@@ -179,6 +181,138 @@ def install_server_assets(assets, ports, *, system_root=Path("/")):
     port_file = PROJECT / "security/ports/published"
     if not port_file.exists():
         atomic(port_file, f"{ports['inbound']}/tcp\n")
+
+
+# Every entry point resolves the release once. Its imports use the same immutable directory.
+TOOL_LOADER = b"""# SetupVPS tool loader
+import sys
+from pathlib import Path
+
+_lib = Path(__file__).parent
+_release = _lib / (_lib / ".tools-current").read_text(encoding="ascii").strip()
+sys.path.insert(0, str(_release))
+__file__ = str(_release / Path(__file__).name)
+exec(compile(Path(__file__).read_bytes(), __file__, "exec"))
+"""
+
+
+def tool_hashes(sources):
+    return {
+        name: hashlib.sha256(body).hexdigest() if body is not None else None
+        for name, body in sources.items()
+    }
+
+
+def read_tool(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"Ожидается обычный файл SetupVPS: {path}")
+    return path.read_bytes() if path.is_file() else None
+
+
+def stage_tools(lib, sources):
+    manifest = json.dumps(tool_hashes(sources), sort_keys=True).encode("ascii")
+    release = lib / (".tools-" + hashlib.sha256(manifest).hexdigest())
+    if release.exists():
+        if (release.is_symlink() or not release.is_dir()
+                or {p.name: read_tool(p) for p in release.iterdir()}
+                != {n: b for n, b in sources.items() if b is not None}):
+            raise ValueError(f"Повреждён сохранённый комплект утилит {release.name}")
+    else:
+        with tempfile.TemporaryDirectory(dir=lib) as staging:
+            files = Path(staging) / "files"
+            files.mkdir(mode=0o755)
+            for name, body in sources.items():
+                if body is not None:
+                    atomic(files / name, body, 0o644)
+            os.rename(files, release)
+            sync_directory(lib)
+    return release.name.encode("ascii") + b"\n"
+
+
+def update_tool_files(assets, *, system_root=Path("/")):
+    if set(assets) != set(TOOL_FILES):
+        raise ValueError("Неполный или неизвестный комплект утилит SetupVPS")
+    wanted = {}
+    for name in TOOL_FILES:
+        body = assets[name]
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError(f"Пустой модуль {name}")
+        compile(body, name, "exec")
+        wanted[name] = body.encode("utf8")
+
+    lib = (system_root / INGRESS.lstrip("/")).parent
+    sbin = system_root / "usr/local/sbin"
+    pointer = lib / ".tools-current"
+    active = read_tool(pointer)
+    if active and not re.fullmatch(rb"\.tools-[0-9a-f]{64}\n", active):
+        raise ValueError("Повреждён указатель версии утилит SetupVPS")
+    entries = {name: read_tool(lib / name) for name in TOOL_FILES}
+    before = dict(entries)
+    for name, body in entries.items():
+        if body == TOOL_LOADER:
+            if not active:
+                raise ValueError("Отсутствует указатель версии утилит SetupVPS")
+            before[name] = read_tool(lib / active.decode("ascii").strip() / name)
+
+    wrappers = {}
+    missing_commands = []
+    for command_name, module in TOOL_COMMANDS.items():
+        path = sbin / command_name
+        body = read_tool(path)
+        if body is None:
+            missing_commands.append(module)
+        wrapper = tool_wrapper(module)
+        if body is not None and body != wrapper:
+            # The first installer delivered vps-port as a standalone Python script.
+            if command_name == "vps-port" and body.startswith(
+                b'#!/usr/bin/python3\n"""Manage the VPN port publications of the local SetupVPS Compose project."""\n'
+            ):
+                before[module] = body
+            else:
+                raise ValueError(f"Файл {path} отличается от команды SetupVPS")
+        if body != wrapper or (os.name == "posix" and not os.access(path, os.X_OK)):
+            wrappers[path] = wrapper
+
+    before_hashes = tool_hashes(before)
+    before_hashes.update(dict.fromkeys(missing_commands))
+    event(tools_before=before_hashes)
+    installed = before
+    if before != wanted or wrappers:
+        lib.mkdir(parents=True, exist_ok=True, mode=0o755)
+        next_release = stage_tools(lib, wanted)
+        previous_release = stage_tools(lib, before)
+        # An interrupted migration still resolves every existing command to its old source.
+        if active != previous_release:
+            atomic(pointer, previous_release, 0o644)
+        for name in TOOL_FILES:
+            if entries[name] != TOOL_LOADER:
+                atomic(lib / name, TOOL_LOADER, 0o644)
+        for path, wrapper in wrappers.items():
+            atomic(path, wrapper, 0o755)
+        atomic(pointer, next_release, 0o644)
+        current_dir = lib / pointer.read_text(encoding="ascii").strip()
+        installed = {name: read_tool(current_dir / name) for name in TOOL_FILES}
+        if installed != wanted:
+            raise ValueError("Не удалось сверить установленные версии утилит")
+    event(tools_after=tool_hashes(installed))
+
+
+def update_server_tools(request):
+    import fcntl
+
+    installation = str(uuid.UUID(request["installation"]))
+    if os.geteuid() != 0:
+        raise ValueError("Для обновления утилит нужны права root")
+    with (DATA / "install.lock").open("r+b") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("На VPS уже работает мастер или команда SetupVPS") from None
+        if ((DATA / "installation").read_text().strip() != installation
+                or Path("/etc/setup-vps-install-id").read_text().strip() != installation
+                or (DATA / "username").read_text().strip() != request["username"]):
+            raise ValueError("Не подтверждены завершённая установка и её пользователь")
+        update_tool_files(request["tools"])
 
 
 def compose_project(cli, folder, name):
@@ -1463,7 +1597,8 @@ def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
         try:
             command(
                 "systemd-run", "--quiet", "--collect", "--unit", "setup-vps-rollback-" + token,
-                "--on-active=4min", "--property=Restart=on-failure", "--property=RestartSec=10s",
+                "--on-active=4min", "--timer-property=AccuracySec=1s",
+                "--property=Restart=on-failure", "--property=RestartSec=10s",
                 "/usr/bin/python3", "-IB", recovery, "--restore-access", token,
             )
         except BaseException:
@@ -1479,7 +1614,7 @@ def access_step(token):
     with transaction_lock(folder):
         journal = folder / "pending.json"
         record = json.loads(journal.read_bytes()) if journal.exists() else {}
-        if record.get("id") != token:
+        if record.get("id") != token or (folder / ("stopping-" + token)).exists():
             raise RuntimeError("Проверка доступа истекла. Повторите установку со входа провайдера.")
         yield journal, record
 
@@ -1494,14 +1629,35 @@ def finish_access_journal(journal):
 def restore_access(token=None, *, boot=False):
     folder = DATA / "access-rollback"
     journal = folder / "pending.json"
-    if not journal.exists():
+    try:
+        current = json.loads(journal.read_bytes())["id"]
+    except FileNotFoundError:
         return
+    if token is not None and token != current:
+        return
+    # Fence late launches before trying the lock held by a potentially stuck worker.
+    # A delayed watchdog can only stop workers belonging to its own transaction.
+    stopping = folder / ("stopping-" + current)
+    stopping.touch(mode=0o600)
+    if not boot:
+        command("systemctl", "stop", f"setup-vps-change-{current}-*.service")
     with transaction_lock(folder):
-        if not journal.exists():
+        record = json.loads(journal.read_bytes()) if journal.exists() else {}
+        if record.get("id") != current:
+            stopping.unlink(missing_ok=True)
             return
-        record = json.loads(journal.read_bytes())
-        if token is not None and record["id"] != token:
-            return  # A delayed timer from another attempt.
+        if not boot:
+            # Killing systemctl in the worker does not cancel jobs it sent to PID 1.
+            units = {"ufw.service", "setup-vps-ingress.service"}
+            if record["socket"] is not None:
+                units.update(("ssh.service", "ssh.socket"))
+            jobs = command("systemctl", "list-jobs", "--no-legend", "--full", "--plain", capture=True)
+            pending = {
+                fields[1] for fields in map(str.split, jobs.splitlines())
+                if len(fields) >= 2 and fields[1] in units
+            }
+            if pending:
+                command("systemctl", "--job-mode=ignore-dependencies", "stop", *sorted(pending))
         restore_ssh_settings(record)
         try:
             command(
@@ -1512,6 +1668,61 @@ def restore_access(token=None, *, boot=False):
             if record["socket"] is not None:
                 reload_ssh(record["socket"], boot=boot)
         finish_access_journal(journal)
+        stopping.unlink(missing_ok=True)
+
+
+def run_access_change(token, action, **options):
+    # Only the worker holds guard.lock while changing settings. Stop kills its entire
+    # control group, including ingress.py, ufw and any children, even if SSH drops.
+    completed = command(
+        "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+        "--unit", f"setup-vps-change-{token}-{action}",
+        "--property=RuntimeMaxSec=4min", "--property=TimeoutStopSec=5s",
+        "--property=KillMode=control-group", "--setenv=LC_ALL=C", "--setenv=PATH=" + os.environ["PATH"],
+        "--setenv=SSH_CONNECTION=" + os.environ.get("SSH_CONNECTION", ""),
+        "/usr/bin/python3", "-IB", DATA / "access-rollback" / "recover.py",
+        "--change-access", token, action, data=json.dumps(options).encode(), capture=True,
+    )
+    if completed != "OK":
+        raise RuntimeError("Этап переключения доступа прерван")
+
+
+def change_access(token, action, options):
+    with access_step(token) as (journal, record):
+        if action == "allow-ssh":
+            command("ufw", "prepend", "allow", f"{options['port']}/tcp")
+        elif action == "switch-ssh":
+            port, username = options["port"], options["username"]
+            main = Path("/etc/ssh/sshd_config")
+            auth = Path("/etc/ssh/sshd_config.d/40-cloud-init.conf")
+            atomic(auth, auth_rules(), 0o644)
+            atomic(main, ssh_config_text(auth, port, username), 0o644)
+            if record["socket"]:
+                binds = f"[Socket]\nListenStream=\nListenStream=0.0.0.0:{port}\n"
+                inet6 = Path("/proc/net/if_inet6")
+                if inet6.exists() and inet6.read_text().strip():
+                    binds += f"ListenStream=[::]:{port}\nBindIPv6Only=ipv6-only\n"
+                atomic(SSH_SOCKET_DROPIN, binds, 0o644)
+            validate_sshd(main, port, username)
+            reload_ssh(record["socket"])
+        elif action == "handoff":
+            shadow = command("getent", "shadow", "root", capture=True, quiet=True).split(":")
+            if len(shadow) != 9 or shadow[0] != "root":
+                raise RuntimeError("Не удалось подготовить откат учётной записи root")
+            atomic(journal, json.dumps(dict(record, root_hash=shadow[1])))
+            for user in cloud_shells(record):
+                command("usermod", "--shell", "/usr/sbin/nologin", user)
+            command("chpasswd", data=("root:" + options["root"] + "\n").encode(), quiet=True)
+            atomic(SSH_READY, record["installation"] + "\n", 0o644)
+        elif action == "firewall":
+            ports = options["ports"]
+            if options["assets"] is not None:
+                install_server_assets(options["assets"], ports)
+                command("systemctl", "daemon-reload")
+            command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
+            command("/usr/bin/python3", "-IB", INGRESS, "--install")
+        else:
+            raise ValueError("Неизвестный этап переключения доступа")
 
 
 def secure_ingress(request, ports, hostkey, *, install_assets):
@@ -1521,18 +1732,19 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
         if record["installation"] != request["state"]["installation"]:
             raise RuntimeError("Журнал доступа принадлежит другой установке")
         token = record["id"]
+        with access_step(token):
+            # A previous installer can have armed a helper without worker support.
+            helper = journal.with_name("recover.py")
+            if not helper.is_file() or helper.read_bytes() != BOOTSTRAP_SOURCE:
+                atomic(helper, BOOTSTRAP_SOURCE)
     else:
         # Covers existing installations, the first run after reboot, and repairs after Docker starts.
         token = arm_access_rollback(request)
     timer = "setup-vps-rollback-" + token + ".timer"
     try:
-        with access_step(token):
-            command("systemctl", "restart", timer)
-            if install_assets:
-                install_server_assets(request["server_assets"], ports)
-                command("systemctl", "daemon-reload")
-            command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
-            command("/usr/bin/python3", "-IB", INGRESS, "--install")
+        command("systemctl", "restart", timer)
+        assets = request["server_assets"] if install_assets else None
+        run_access_change(token, "firewall", ports=ports, assets=assets)
         event(progress="Проверка нового входа по SSH с включённым firewall")
         wait_key(ports["ssh"], hostkey, final=True)
         with access_step(token) as (journal, _):
@@ -1572,35 +1784,16 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
     timer = "setup-vps-rollback-" + token + ".timer"
     try:
         event(info="Откат SSH и firewall включён до проверки нового входа с ПК и при перезагрузке.")
-        with access_step(token):
-            # A disabled UFW can already have user rules denying the new SSH port.
-            command("ufw", "prepend", "allow", f"{ssh_port}/tcp")
+        # A disabled UFW can already have user rules denying the new SSH port.
+        run_access_change(token, "allow-ssh", port=ssh_port)
         probe_new_ssh(ports, hostkey, username)
         event(progress="Применение и проверка нового sshd_config")
-        with access_step(token):
-            command("systemctl", "restart", timer)
-            atomic(auth, auth_rules(), 0o644)
-            atomic(main, ssh_config_text(auth, ssh_port, username), 0o644)
-            if active:
-                binds = f"[Socket]\nListenStream=\nListenStream=0.0.0.0:{ssh_port}\n"
-                inet6 = Path("/proc/net/if_inet6")
-                if inet6.exists() and inet6.read_text().strip():
-                    binds += f"ListenStream=[::]:{ssh_port}\nBindIPv6Only=ipv6-only\n"
-                atomic(SSH_SOCKET_DROPIN, binds, 0o644)
-            validate_sshd(main, ssh_port, username)
-            reload_ssh(active)
+        command("systemctl", "restart", timer)
+        run_access_change(token, "switch-ssh", port=ssh_port, username=username)
         wait_key(ssh_port, hostkey, final=True)
-        with access_step(token) as (journal, record):
-            shadow = command("getent", "shadow", "root", capture=True, quiet=True).split(":")
-            if len(shadow) != 9 or shadow[0] != "root":
-                raise RuntimeError("Не удалось подготовить откат учётной записи root")
-            atomic(journal, json.dumps(dict(record, root_hash=shadow[1])))
-            for user in shells:
-                command("usermod", "--shell", "/usr/sbin/nologin", user)
-            command("chpasswd", data=("root:" + request["state"]["root"] + "\n").encode(), quiet=True)
-            # The next, key-only session can use su. Only its post-firewall ACK commits the journal.
-            atomic(SSH_READY, request["state"]["installation"] + "\n", 0o644)
-            command("systemctl", "restart", timer)
+        run_access_change(token, "handoff", root=request["state"]["root"])
+        # The next, key-only session can use su. Only its post-firewall ACK commits the journal.
+        command("systemctl", "restart", timer)
         event(handoff=True)
     except BaseException:
         restore_access(token)
@@ -1756,6 +1949,9 @@ if __name__ == "__main__":
             restore_access(boot=True)
         elif len(sys.argv) == 3 and sys.argv[1] == "--restore-access":
             restore_access(sys.argv[2])
+        elif len(sys.argv) == 4 and sys.argv[1] == "--change-access":
+            change_access(sys.argv[2], sys.argv[3], json.load(sys.stdin.buffer))
+            print("OK", flush=True)
         elif len(sys.argv) == 3 and sys.argv[1] == "--restore-ssh":
             restore_ssh(DATA / "ssh-rollback", sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == "--update-installed":
@@ -1764,8 +1960,10 @@ if __name__ == "__main__":
             deploy(json.loads(sys.stdin.buffer.readline()))
     except Exception as exc:  # noqa: BLE001 -- report every remote failure across the SSH protocol
         last = traceback.extract_tb(exc.__traceback__)[-1]
-        event(
-            error=f"{type(exc).__name__}: {exc}",
-            location=f"{Path(last.filename).name}:{last.lineno} {last.name}",
-        )
+        message = f"{type(exc).__name__}: {exc}"
+        location = f"{Path(last.filename).name}:{last.lineno} {last.name}"
+        if sys.argv[1:2] == ["--change-access"]:
+            print(f"{location}: {message}", file=sys.stderr)
+        else:
+            event(error=message, location=location)
         sys.exit(1)

@@ -118,6 +118,35 @@ class PortFirewallTests(unittest.TestCase):
         self.assertEqual(self.stack.allowed, {"443/tcp"})
         self.assertFalse(journal.exists())
 
+    def test_recovery_closes_removed_port_before_checking_database(self):
+        self.manage("add", (5300, "udp"))
+        original = {"443/tcp", "5300/udp"}
+        remaining = {"5300/udp"}
+        journal = self.project / vps_ports.JOURNAL
+        published = self.project / vps_ports.PUBLISHED
+        save = vps_ports.atomic
+        for last_saved, list_at_crash in [(journal, original), (published, remaining)]:
+            with self.subTest(last_saved=last_saved.name):
+                def interrupt_after_save(path, *args):
+                    save(path, *args)
+                    if path == last_saved:
+                        raise SystemExit("simulated power loss")
+
+                with patch.object(vps_ports, "atomic", interrupt_after_save):
+                    with self.assertRaises(SystemExit):
+                        self.manage("remove", (443, "tcp"))
+                self.assertEqual(self.stack.published(), list_at_crash)
+                self.assertEqual(self.stack.allowed, original)
+                with patch.object(self.stack, "run", side_effect=RuntimeError("database offline")):
+                    with self.assertRaisesRegex(RuntimeError, "database offline"):
+                        self.manage("list")
+                self.assertEqual(self.stack.allowed, remaining)
+                self.assertEqual(self.stack.published(), remaining)
+                self.assertTrue(journal.exists())
+                self.assertEqual(self.manage("list"), [(443, "tcp"), (5300, "udp")])
+                self.assertEqual(self.stack.allowed, original)
+                self.assertFalse(journal.exists())
+
     def test_restart_during_active_add_rolls_back_without_opening_port(self):
         recreate = self.stack.up
 

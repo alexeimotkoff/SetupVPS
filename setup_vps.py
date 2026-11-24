@@ -19,16 +19,19 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-import zlib
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 from provision import (
     SERVER_ASSETS,
+    TOOL_COMMANDS,
+    TOOL_FILES,
     normalize_panel_path,
     saved_panel_path,
+    tool_hashes,
     valid_server_ports,
 )
 from setup_log import RunLog
@@ -47,6 +50,10 @@ SAFE_ALIAS = re.compile(ALIAS_PATTERN + r"\Z")
 INSTANCE_KEY = re.compile(r"vps-setup/instances/[0-9a-f-]{36}/ssh_" + ALIAS_PATTERN + r"\Z")
 LOGIN = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
 KEY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,65}\Z")
+MISSING_PANEL_PATH = (
+    "URL 3x-ui не сохранён. Скопируйте из прежнего полного URL путь после номера порта "
+    "и повторите команду установки с --panel-path и этим путём."
+)
 
 
 def validate_username(name):
@@ -571,7 +578,7 @@ def receipt(alias, host, key, state):
         )
         sections.append(f"{heading}\n   http://127.0.0.1:{ports['local']}{saved_panel_path(state)}")
     elif ports:
-        sections.append("URL 3x-ui не сохранён.")
+        sections.append(MISSING_PANEL_PATH)
 
     sections.append(
         "Данные для входа\n"
@@ -1050,6 +1057,73 @@ def wait_for_su(stream):
     raise ValueError("su не подтвердил вход под root. Повторите запуск мастера.")
 
 
+STAGE_UPDATE_SOURCE = """import os, sys, tempfile
+size = int(sys.argv[1])
+source = sys.stdin.buffer.read(size + 1)
+if len(source) != size:
+    raise SystemExit("Incomplete setup-vps upload")
+fd, path = tempfile.mkstemp(dir="/tmp", prefix="setup-vps-update-")
+try:
+    with os.fdopen(fd, "wb") as staged:
+        staged.write(source)
+    print(path, flush=True)
+except BaseException:
+    os.unlink(path)
+    raise
+"""
+
+STAGED_UPDATE_LOADER = """import hashlib, os, stat, sys
+path, size, digest, installation = sys.argv[1:]
+size = int(size)
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as staged:
+    info = os.fstat(staged.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise SystemExit("Invalid setup-vps update file")
+    source = staged.read(size + 1)
+if len(source) != size or hashlib.sha256(source).hexdigest() != digest:
+    raise SystemExit("SetupVPS update checksum mismatch")
+os.unlink(path)
+sys.argv = ["provision.py", "--update-installed", installation]
+exec(compile(source, "provision.py", "exec"), {"__name__": "__main__", "__file__": "provision.py"})
+"""
+
+
+@contextlib.contextmanager
+def staged_system_update(ssh, username, installation, errors):
+    source = (HERE / "provision.py").read_bytes()
+    upload = shlex.join(["/usr/bin/python3", "-IB", "-c", STAGE_UPDATE_SOURCE, str(len(source))])
+    guard = (
+        f'test "$(id -un)" = {shlex.quote(username)} && '
+        f'test "$(cat /etc/setup-vps-install-id)" = {shlex.quote(installation)} && '
+    )
+    batch = [ssh[0], "-T", *ssh[1:]]
+    result = subprocess.run(
+        [*batch, guard + "exec " + upload], input=source, stdout=subprocess.PIPE, stderr=errors,
+        timeout=60, check=False,
+    )
+    path = result.stdout.strip()
+    if result.returncode or not re.fullmatch(rb"/tmp/setup-vps-update-[A-Za-z0-9_-]{6,64}", path):
+        raise ValueError("VPS не подтвердил получение файла обновления ОС.")
+    path = path.decode("ascii")
+    loader = shlex.join([
+        "/usr/bin/python3", "-IuB", "-c", STAGED_UPDATE_LOADER, path, str(len(source)),
+        hashlib.sha256(source).hexdigest(), installation,
+    ])
+    cleanup = f"/bin/rm -f -- {path}"
+    try:
+        # The login shell owns the temporary file and cleans it if su rejects the password.
+        yield guard + f"trap {shlex.quote(cleanup)} 0 && LC_ALL=C su - -c " + shlex.quote(loader)
+    except BaseException:
+        # The PTY session may have failed before the login shell installed its cleanup trap.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [*batch, guard + cleanup], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=errors, timeout=12, check=False,
+            )
+        raise
+
+
 def update_configured_system(host, identity, trust, state, statepath, log):
     installation = str(uuid.UUID(state["installation"]))
     username = state["username"]
@@ -1057,6 +1131,7 @@ def update_configured_system(host, identity, trust, state, statepath, log):
         "BatchMode=yes",
         "IdentitiesOnly=yes",
         "StrictHostKeyChecking=yes",
+        "ControlPath=none",
         "ForwardAgent=no",
         "ClearAllForwardings=yes",
         "ConnectTimeout=6",
@@ -1096,23 +1171,13 @@ def update_configured_system(host, identity, trust, state, statepath, log):
 
     current = check()
     if current is None:
-        # Only program source is in argv. su reads its password from the user's native SSH terminal.
-        source = base64.b64encode(zlib.compress((HERE / "provision.py").read_bytes(), 9)).decode(
-            "ascii"
-        )
-        loader = f"import base64,zlib;exec(compile(zlib.decompress(base64.b64decode('{source}')),'provision.py','exec'))"
-        command = (
-            "/usr/bin/python3 -IuB -c "
-            + shlex.quote(loader)
-            + " --update-installed "
-            + installation
-        )
         log.step(f"VPS · Обновление существующей установки через {username} и su -")
         log.note("Введите пароль root в запросе su в этом терминале.")
         with (
             log.ssh_stderr() as errors,
+            staged_system_update(ssh, username, installation, errors) as command,
             subprocess.Popen(
-                [ssh[0], "-tt", *ssh[1:], "LC_ALL=C su - -c " + shlex.quote(command)],
+                [ssh[0], "-tt", *ssh[1:], command],
                 stdout=subprocess.PIPE,
                 stderr=errors,
             ) as process,
@@ -1152,6 +1217,51 @@ def update_configured_system(host, identity, trust, state, statepath, log):
             )
     record_updated_boot(statepath, state, current)
     log.note("Подтверждены новый boot_id, вход по ключу и Ookla Speedtest.")
+
+
+def verify_legacy_panel(host, identity, trust, state, base_path, errors):
+    # Query the original database before accepting a user-supplied path. The probe
+    # contacts only the saved loopback port and never follows HTTP redirects.
+    query = "SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key = 'webBasePath'), ''), '/')"
+    lookup = shlex.join([
+        "docker", "exec", "3xui_postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+        "-U", "xui", "-d", "xui", "-c", query,
+    ])
+    port = int(state["ports"]["panel"])
+    # Pass the URL to curl on stdin so the private path stays out of process listings.
+    probe = f"""set -eu
+path=$({lookup})
+case "$path" in ''|*[!a-zA-Z0-9._~/%-]*) exit 1 ;; esac
+printf '%s\\n' "$path"
+url="http://127.0.0.1:{port}/${{path#/}}"
+printf 'url = "%s/csrf-token"\\n' "${{url%/}}" |
+    curl -q --config - --noproxy '*' --silent --fail --max-time 10 --globoff -w '\\n%{{http_code}}'
+"""
+    remote = "id -un && cat /etc/setup-vps-install-id && exec su --login -c " + shlex.quote(probe)
+    with subprocess.Popen(
+        [*resume_connection(host, identity, trust, state), remote],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+    ) as session, ssh_deadline(session, 45):
+        # su receives the password only after this same SSH session proves ownership.
+        if (
+            session.stdout.readline().rstrip() != state["username"].encode("ascii")
+            or session.stdout.readline().rstrip() != state["installation"].encode("ascii")
+        ):
+            raise ValueError("Не удалось подтвердить исходную установку VPS по SSH.")
+        result, _ = session.communicate((state["root"] + "\n").encode("ascii"))
+    path, _, response = result.partition(b"\n")
+    body, _, status = response.rpartition(b"\n")
+    if session.returncode or status != b"200" or normalize_panel_path(path.decode("ascii")) != base_path:
+        raise ValueError("VPS не подтвердил прежний путь работающей панели. Проверьте --panel-path.")
+    try:
+        token = json.loads(body)
+    except ValueError:
+        token = None
+    if not (
+        isinstance(token, dict) and token.get("success") is True
+        and isinstance(token.get("obj"), str) and token["obj"]
+    ):
+        raise ValueError("3x-ui не подтвердила доступ по указанному пути.")
 
 
 def install(args, log):
@@ -1216,7 +1326,15 @@ def install(args, log):
                 "installation": str(uuid.uuid4()),
                 "layout": 4,
             }
-        base_path = saved_panel_path(state)
+        recovering_path = "panel_path" not in state
+        if recovering_path:
+            if not requested_path:
+                raise ValueError(MISSING_PANEL_PATH)
+            if not state.get("ports"):
+                raise ValueError("Порты исходного VPS не сохранены. Проверить прежний путь панели невозможно.")
+            base_path = requested_path
+        else:
+            base_path = saved_panel_path(state)
         if requested_path and requested_path != base_path:
             raise ValueError("Для этой установки уже сохранён другой путь панели 3x-ui.")
         vpn_port = getattr(args, "vpn_port", None)
@@ -1225,13 +1343,16 @@ def install(args, log):
             if assigned is not None and assigned != vpn_port:
                 raise ValueError(f"Для этой установки уже назначен порт VPN {assigned}/tcp.")
             state["vpn_port"] = vpn_port
-        if vpn_port is not None or not statepath.exists():
+        if not recovering_path and (vpn_port is not None or not statepath.exists()):
             save_state(statepath, state)
         username = state["username"]
         log.hide(
             state["root"], state["user_password"], state["db"], base_path if base_path != "/" else None
         )
-        if state.get("layout") == 3 and not state.get("key") and "config_existed" not in state:
+        if (
+            not recovering_path and state.get("layout") == 3
+            and not state.get("key") and "config_existed" not in state
+        ):
             # This interrupted legacy setup never registered a key or wrote an alias.
             state["layout"] = 4
             save_state(statepath, state)
@@ -1247,7 +1368,7 @@ def install(args, log):
             pinfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             for path in (identity, Path(str(identity) + ".pub"), pinfile):
                 plain_path(path)
-        if state.get("key") and not identity.is_file():
+        if (recovering_path or state.get("key")) and not identity.is_file():
             raise ValueError(f"Восстановите исходный SSH-ключ {identity}")
         guard = lock_file(private / "shared-key.lock") if shared else contextlib.nullcontext()
         with guard, log.ssh_stderr() as errors:
@@ -1255,18 +1376,24 @@ def install(args, log):
         if state.get("key") not in (None, pub):
             raise ValueError("The local key differs from the original installation key")
         state["key"] = pub
-        save_state(statepath, state)
+        if not recovering_path:
+            save_state(statepath, state)
         finished = False
         updated_existing = False
         if state.get("os_reboot_from"):
             port = (
                 state["ports"]["ssh"]
-                if state.get("cutover") or state.get("verified")
+                if recovering_path or state.get("cutover") or state.get("verified")
                 else args.initial_port
             )
             log.step("ПК · Ожидание доступности SSH после предыдущего запуска")
             wait_ssh_banner(host, port)
-        if state.get("cutover") or state.get("verified"):
+        if recovering_path:
+            log.step("ПК · Сверка прежнего пути с работающей панелью исходного VPS")
+            with log.ssh_stderr() as errors:
+                verify_legacy_panel(host, identity, trust, state, base_path, errors)
+            finished = True
+        elif state.get("cutover") or state.get("verified"):
             log.step(f"ПК · Проверка ранее настроенного входа {username}")
             with log.ssh_stderr() as errors:
                 finished = check_key(
@@ -1388,6 +1515,8 @@ def install(args, log):
             log.note(
                 "VPS подтвердил изоляцию порта панели. Через SSH-туннель получен ответ HTTP 200."
             )
+        if recovering_path:
+            state["panel_path"] = base_path
         state["verified"] = True
         save_state(statepath, state)
         log.note("Установка и проверка доступа завершены")
@@ -1465,6 +1594,136 @@ def resume_connection(host, identity, trust, state):
         str(state["ports"]["ssh"]),
         state["username"] + "@" + host,
     ]
+
+
+@contextlib.contextmanager
+def ssh_deadline(proc, timeout):
+    expired = threading.Event()
+
+    def expire():
+        if proc.poll() is None:
+            expired.set()
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+    deadline = threading.Timer(timeout, expire)
+    deadline.start()
+    try:
+        yield
+    finally:
+        deadline.cancel()
+        deadline.join()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        if expired.is_set():
+            raise TimeoutError("Истекло время ожидания ответа SSH")
+
+
+def send_tool_update(ssh, state, assets, log, errors, *, timeout=120):
+    installation = str(uuid.UUID(state["installation"]))
+    username = validate_username(state["username"])
+    loader = """import json, sys
+r = sys.stdin.buffer
+ns = {"__name__": "provision"}
+exec(compile(r.read(int(r.readline())), "provision.py", "exec"), ns)
+try:
+    ns["update_server_tools"](json.loads(r.readline()))
+except Exception as exc:
+    ns["event"](error=str(exc))
+    sys.exit(1)
+"""
+    run_as_root = "printf 'SETUPVPS-TOOLS-READY\\n' && exec /usr/bin/python3 -IuB -c " + shlex.quote(loader)
+    authenticated = "SETUPVPS-SU " + installation
+    remote = (
+        f'test "$(id -un)" = {shlex.quote(username)} && '
+        f'test "$(cat /etc/setup-vps-install-id)" = {installation} && '
+        f"printf '{authenticated}\\n' && exec su --login -c " + shlex.quote(run_as_root)
+    )
+    request = {"installation": installation, "username": username, "tools": assets}
+    upload = wire_script((HERE / "provision.py").read_bytes()) + json.dumps(request).encode() + b"\n"
+    with (
+        subprocess.Popen([*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as proc,
+        ssh_deadline(proc, timeout),
+    ):
+        if not any(line.strip() == authenticated.encode("ascii") for line in proc.stdout):
+            raise ValueError("VPS не подтвердил пользователя и идентификатор завершённой установки")
+        proc.stdin.write(state["root"].encode("ascii") + b"\n")
+        proc.stdin.flush()
+        if not any(line.strip() == b"SETUPVPS-TOOLS-READY" for line in proc.stdout):
+            raise ValueError("VPS не подтвердил вход через su под root")
+        output, _ = proc.communicate(upload)
+    expected = tool_hashes({name: body.encode("utf8") for name, body in assets.items()})
+    labels = {module: name for name, module in TOOL_COMMANDS.items()}
+    reported_before = False
+    confirmed = False
+    for line in output.splitlines():
+        if not line.startswith(b"SETUPVPS "):
+            continue
+        item = json.loads(line[len(b"SETUPVPS "):])
+        if "error" in item:
+            raise ValueError(item["error"])
+        for key, title in (("tools_before", "До обновления"), ("tools_after", "После обновления")):
+            if key not in item:
+                continue
+            versions = item[key]
+            if set(versions) != set(expected) or any(
+                value is not None and not re.fullmatch(r"[0-9a-f]{64}", value)
+                for value in versions.values()
+            ):
+                raise ValueError("VPS вернул некорректные версии файлов")
+            if key == "tools_before":
+                reported_before = True
+            else:
+                if not reported_before:
+                    raise ValueError("VPS не сообщил версии утилит до обновления")
+                if versions != expected:
+                    raise ValueError("Установленные версии утилит отличаются от файлов на ПК")
+                confirmed = True
+            log.note(title + " (SHA-256, первые 12 знаков)\n" + "\n".join(
+                f"  {labels.get(name, name):14} {versions[name][:12] if versions[name] else 'отсутствует'}"
+                for name in TOOL_FILES
+            ))
+    if proc.returncode or not confirmed:
+        raise ValueError(f"VPS не подтвердил обновление утилит. Код SSH {proc.returncode}.")
+
+
+def update_tools(alias, supplied_host, log):
+    if not SAFE_ALIAS.fullmatch(alias):
+        raise ValueError("Недопустимый SSH-алиас")
+    sshdir = Path.home() / ".ssh"
+    private = sshdir / "vps-setup"
+    with lock_file(private / (alias.lower() + ".lock")):
+        statepath = active_statepath(private, alias)
+        if not statepath.is_file():
+            raise ValueError(f"Для алиаса {alias} нет сохранённых данных установки")
+        alias = statepath.stem
+        state = read_state(statepath)
+        if state.get("verified") is not True:
+            raise ValueError("Для обновления утилит сначала завершите установку VPS")
+        host = str(ipaddress.ip_address(state["host"]))
+        if supplied_host and str(ipaddress.ip_address(supplied_host)) != host:
+            raise ValueError("Указанный IP отличается от сохранённого для этого алиаса")
+        if backup_directory(private, alias, state).exists():
+            raise ValueError("Для этого алиаса прерван локальный откат")
+        base_path = state.get("panel_path")
+        log.hide(state["root"], state.get("user_password"), state.get("db"), base_path if base_path != "/" else None)
+        key = identity_relative(alias, state)
+        identity = sshdir / key
+        trust = trust_option(key, state) or "~/.ssh/known_hosts"
+        pinfile = sshdir / trust.removeprefix("~/.ssh/")
+        if not identity.is_file() or not pinfile.is_file():
+            raise ValueError("Восстановите исходный SSH-ключ и файл known_hosts этой установки")
+        assets = {name: (HERE / name).read_text(encoding="utf8") for name in TOOL_FILES}
+        with log.ssh_stderr() as errors:
+            if usable_public_key(identity, errors).decode("ascii") != state.get("key"):
+                raise ValueError("SSH-ключ отличается от ключа этой установки")
+            # Pass the exact file we checked, including Windows profile paths with spaces.
+            pinned = pinfile.as_posix().replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+            ssh = resume_connection(host, identity, f'"{pinned}"', state)
+            ssh[1:1] = ["-F", "none", "-o", "GlobalKnownHostsFile=none", "-o", "HostKeyAlgorithms=ssh-ed25519"]
+            log.step(f"VPS · Обновление серверных утилит для {alias}")
+            send_tool_update(ssh, state, assets, log, errors)
 
 
 def provision(
@@ -1675,7 +1934,7 @@ def main():
         description="Set up a new Ubuntu or Debian VPS from your workstation."
     )
     p.add_argument(
-        "host", nargs="?", help="IP нового VPS. Для просмотра отчёта и локального отката необязателен."
+        "host", nargs="?", help="IP нового VPS. Для команд с сохранённым алиасом IP можно пропустить."
     )
     p.add_argument("--alias", help="Имя SSH-алиаса на этом ПК")
     p.add_argument("--username", help="Имя нового пользователя ОС и администратора 3x-ui")
@@ -1705,6 +1964,9 @@ def main():
     )
     action.add_argument(
         "--credentials-by-alias", metavar="ALIAS", help="Показать локальный отчёт по SSH-алиасу"
+    )
+    action.add_argument(
+        "--update-tools", action="store_true", help="Обновить серверные утилиты завершённой установки по --alias"
     )
     action.add_argument(
         "--rollback-local",
@@ -1758,7 +2020,7 @@ def main():
             raise ValueError("Недопустимый логин провайдера")
         if not SAFE_ALIAS.fullmatch(args.alias) or not 1 <= args.initial_port <= 65535:
             raise ValueError("Invalid alias or port")
-        if not args.host and not (args.credentials or args.rollback_local):
+        if not args.host and not (args.credentials or args.rollback_local or args.update_tools):
             p.error("Укажите IP нового VPS")
         if args.archive_legacy_key and not args.rollback_local:
             p.error("--archive-legacy-key используется вместе с --rollback-local")
@@ -1783,10 +2045,15 @@ def main():
                 try:
                     if args.rollback_local:
                         rollback_local(args.alias, args.host, log, args.archive_legacy_key)
+                    elif args.update_tools:
+                        update_tools(args.alias, args.host, log)
                     else:
                         install(args, log)
                 except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- top-level diagnostic boundary
                     log.failed(exc)
+                    if args.update_tools:
+                        log.note(f"Чтобы повторить обновление утилит: {launcher} --update-tools --alias {args.alias}")
+                        return 130 if isinstance(exc, KeyboardInterrupt) else 1
                     if not args.rollback_local:
                         log.note(
                             "Для продолжения на том же VPS повторите исходную команду с тем же IP и алиасом."
