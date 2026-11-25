@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -24,6 +25,28 @@ class Terminal(io.StringIO):
 
 
 class AptProgressTests(unittest.TestCase):
+    def test_background_update_displays_elapsed_time_while_the_server_is_silent(self):
+        tick = threading.Event()
+
+        class ClockTerminal(Terminal):
+            def write(self, text):
+                result = super().write(text)
+                if "00:01" in text:
+                    tick.set()
+                return result
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(ClockTerminal()) as out:
+            with RunLog(Path(temp), "fixture") as log:
+                log.note("Ожидание фонового обновления APT")
+                self.assertTrue(tick.wait(3), "ожидание не обновляется без новых сообщений SSH")
+                log.note("Блокировка фонового обновления APT освобождена.")
+                log.step("VPS · Обновление индексов APT")
+            saved = log.path.read_text(encoding="utf-8")
+        self.assertIn("Ожидание фонового обновления APT 00:01", out.getvalue())
+        self.assertIn("Ожидание фонового обновления APT заняло", saved)
+        self.assertNotIn("\r", saved)
+        self.assertLess(saved.index("заняло"), saved.index("Обновление индексов"))
+
     def test_ssh_wait_redraws_one_row_and_preserves_the_following_error(self):
         with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(Terminal()) as out:
             with RunLog(Path(temp), "fixture") as log:

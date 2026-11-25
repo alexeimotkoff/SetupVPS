@@ -62,6 +62,15 @@ class PackageFirewallTests(unittest.TestCase):
                 expected = rules.copy()
                 active_guard = ""
                 attempts = []
+                stages = []
+
+                @contextlib.contextmanager
+                def daily():
+                    # The background updater may restart the unit before releasing daily_lock.
+                    if "RefuseManualStop=yes" not in active_guard:
+                        rules.clear()
+                    self.assertNotIn("Обновление индексов APT", stages)
+                    yield
 
                 def command(*args, **kwargs):
                     nonlocal active_guard
@@ -88,9 +97,9 @@ class PackageFirewallTests(unittest.TestCase):
                         patch.object(provision.os, "geteuid", return_value=0, create=True), \
                         patch.dict(sys.modules, {"fcntl": SimpleNamespace(flock=lambda *a: None, LOCK_EX=1, LOCK_NB=2)}), \
                         patch.object(provision, "boot_id", return_value=boot), \
-                        patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
+                        patch.object(provision, "apt_daily_session", side_effect=daily), \
                         patch.object(provision, "update_apt_indexes"), \
-                        patch.object(provision, "event"), \
+                        patch.object(provision, "event", side_effect=lambda **e: stages.append(e.get("progress"))), \
                         patch.object(provision, "command", side_effect=command), \
                         patch.object(provision, "change_packages", side_effect=upgrade), \
                         patch.object(provision, "speedtest_version", return_value="fixture"), \
@@ -108,6 +117,7 @@ class PackageFirewallTests(unittest.TestCase):
                     self.assertFalse(guard.exists())
                     self.assertFalse(active_guard)
                     reboot.assert_not_called()
+                    stages.clear()
                     run()
                 self.assertEqual(len(attempts), 2)
                 self.assertTrue(all(attempts))

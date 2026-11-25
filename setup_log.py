@@ -12,6 +12,8 @@ import uuid
 from datetime import datetime
 from urllib.parse import quote
 
+from provision import APT_DAILY_READY, APT_DAILY_WAIT
+
 
 class RunLog:
     def __init__(self, directory, alias):
@@ -27,6 +29,8 @@ class RunLog:
         self.stage = "Запуск"
         self.apt_wait_started = None
         self.apt_wait_frame = 0
+        self.apt_wait_label = ""
+        self.apt_wait_timer = None
 
     def __enter__(self):
         self.note(f"Журнал {self.path}")
@@ -85,38 +89,60 @@ class RunLog:
         minutes, seconds = divmod(int(time.monotonic() - self.apt_wait_started), 60)
         return f"{minutes:02}:{seconds:02}"
 
+    def _draw_apt_wait(self):
+        frame = "|/-\\"[self.apt_wait_frame % 4]
+        self.apt_wait_frame += 1
+        print(f"\r{frame} {self.apt_wait_label} {self._wait_duration()}", end="", file=sys.stderr, flush=True)
+
+    def _tick_apt_wait(self, stop):
+        while not stop.wait(1):
+            with self.lock:
+                if not stop.is_set():
+                    self._draw_apt_wait()
+
     def _show_apt_wait(self, kind, reason):
+        label = APT_DAILY_WAIT if reason == APT_DAILY_WAIT else "Ожидание блокировки APT"
+        if label != self.apt_wait_label:
+            self._finish_apt_wait()
         if self.apt_wait_started is None:
+            self.apt_wait_label = label
             self.apt_wait_started = time.monotonic()
             self.apt_wait_frame = 0
             self._log_text(kind, reason)
             if not sys.stderr.isatty():
-                print("Ожидание блокировки APT…", file=sys.stderr, flush=True)
+                print(label + "…", file=sys.stderr, flush=True)
+            elif label == APT_DAILY_WAIT:
+                # flock sleeps on the VPS. Only the workstation needs to redraw.
+                self.apt_wait_timer = threading.Event()
+                threading.Thread(target=self._tick_apt_wait, args=(self.apt_wait_timer,), daemon=True).start()
         if sys.stderr.isatty():
-            frame = "|/-\\"[self.apt_wait_frame % 4]
-            self.apt_wait_frame += 1
-            print(
-                f"\r{frame} Ожидание блокировки APT {self._wait_duration()}",
-                end="",
-                file=sys.stderr,
-                flush=True,
-            )
+            self._draw_apt_wait()
 
     def _finish_apt_wait(self):
         if self.apt_wait_started is None:
             return
-        summary = f"Ожидание блокировки APT заняло {self._wait_duration()}."
+        if self.apt_wait_timer is not None:
+            self.apt_wait_timer.set()
+            self.apt_wait_timer = None
+        summary = f"{self.apt_wait_label} заняло {self._wait_duration()}."
         self._log_text("ИНФО", summary)
         print(("\r" if sys.stderr.isatty() else "") + summary, file=sys.stderr, flush=True)
         self.apt_wait_started = None
+        self.apt_wait_label = ""
 
     def write(self, kind, text, show=False):
         safe = self.clean(text)
         with self.lock:
-            if kind in ("SSH", "VPS") and safe.startswith("Waiting for cache lock: "):
+            if safe == APT_DAILY_READY:
+                self._finish_apt_wait()
+                return
+            if safe == APT_DAILY_WAIT or (kind in ("SSH", "VPS") and safe.startswith("Waiting for cache lock: ")):
                 self._show_apt_wait(kind, safe)
                 return
-            self._finish_apt_wait()
+            if self.apt_wait_label != APT_DAILY_WAIT or kind in ("ЭТАП", "ОШИБКА"):
+                self._finish_apt_wait()
+            elif show and sys.stderr.isatty():
+                print(file=sys.stderr)  # Keep other SSH diagnostics off the timer row.
             self._log_text(kind, safe)
             if show:
                 print(safe, file=sys.stderr, flush=True)

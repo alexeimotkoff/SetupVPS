@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -37,6 +38,10 @@ IMAGE = "setup-vps/3x-ui:" + VERSION
 COMMIT = "c621ba9014a6aa21fd7c9ecf45655e44e24ebf13"
 XRAY_VERSION = "26.10.21"
 SUBSCRIPTION_PORT = 2096
+APT_DAILY_WAIT = "Ожидание фонового обновления APT"
+APT_DAILY_READY = "Блокировка фонового обновления APT освобождена."
+OS_UPGRADE = ("--with-new-pkgs", "--no-remove", "upgrade")
+BUILD_OUTPUT_TIMEOUT = 15 * 60
 PROJECT = Path("/root/3x-ui")
 DATA = Path("/var/lib/setup-vps")
 BOOTSTRAP_SOURCE = globals().get("BOOTSTRAP_SOURCE", b"")
@@ -865,6 +870,42 @@ def preflight_build_resources(default_snapshotter=None):
             raise
 
 
+def check_boot_space():
+    boot = Path("/boot")
+    if not boot.is_dir():
+        return
+    plan = command("apt-get", "-s", *OS_UPGRADE, capture=True)
+    packages = re.findall(r"^(?:Inst|Conf) ([^:\s]+)", plan, re.MULTILINE)
+    if not packages:
+        return
+    kernel_image = re.compile(r"linux-image-(?:unsigned-)?(\d[\w.+~-]*?)(?:-unsigned)?")
+    kernels = {match[1] for name in packages if (match := kernel_image.fullmatch(name))}
+
+    def largest(pattern):
+        return max((p.stat().st_size for p in boot.glob(pattern) if p.is_file()), default=0)
+
+    initrd = largest("initrd.img-*")
+    if not initrd and not kernels:
+        return
+    mib = 1024**2
+    # Package triggers can rebuild an existing initrd even without a kernel upgrade.
+    # update-initramfs stages its replacement alongside the live image.
+    new_kernels = sum(not (boot / ("vmlinuz-" + release)).is_file() for release in kernels)
+    required = initrd
+    if kernels:
+        kernel_files = sum(largest(prefix + "-*") for prefix in ("vmlinuz", "System.map", "config", "abi"))
+        replacing = len(kernels) > new_kernels
+        image_size = initrd or 128 * mib
+        required = new_kernels * image_size + (image_size if initrd or replacing else 0)
+        required += (new_kernels + int(replacing)) * (kernel_files or 32 * mib)
+    required += max(16 * mib, required // 8)
+    free = shutil.disk_usage(boot).free
+    if free < required:
+        raise RuntimeError(f"Недостаточно места в /boot для обновления ядра или initramfs. "
+                           f"По плану APT нужно около {(required + mib - 1) // mib} МиБ, "
+                           f"свободно {free // mib} МиБ. Освободите место в /boot и повторите запуск.")
+
+
 def read_release(text):
     fields = {}
     for line in text.splitlines():
@@ -972,8 +1013,9 @@ def apt_daily_session():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            event(info="Система автоматически обновляет пакеты. Мастер продолжит после завершения.")
+            event(info=APT_DAILY_WAIT)
             fcntl.flock(lock, fcntl.LOCK_EX)
+            event(info=APT_DAILY_READY)
         yield
 
 
@@ -1252,17 +1294,16 @@ def prepare_system(installation, arch):
         UCF_FORCE_CONFFOLD="1",
         APT_LISTCHANGES_FRONTEND="none",
     )
-    event(progress="Обновление индексов APT")
-    with apt_daily_session(), protect_package_firewall():
+    with protect_package_firewall(), apt_daily_session():
+        event(progress="Обновление индексов APT")
         update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+        check_boot_space()
         event(progress="Обновление установленных пакетов ОС (apt upgrade)")
         change_packages(
             "-o",
             "Dpkg::Options::=--force-confold",
             "-y",
-            "--with-new-pkgs",
-            "--no-remove",
-            "upgrade",
+            *OS_UPGRADE,
         )
         event(progress="Установка и проверка Ookla Speedtest CLI")
         install_speedtest(arch)
@@ -1272,7 +1313,14 @@ def prepare_system(installation, arch):
 
 
 def reboot_system(before, confirm):
+    event(progress="Проверка SSH перед перезагрузкой VPS")
     port = json.loads((DATA / "ports.json").read_bytes())["ssh"]
+    # After an OpenSSH upgrade ssh.socket can be listening before ssh.service creates its runtime directory.
+    runtime = Path("/run/sshd")
+    if not runtime.exists() and command(
+        "systemctl", "is-active", "--quiet", "ssh.socket", quiet=True, check=False
+    ) == 0:
+        command("install", "-d", "-m", "0755", "-o", "root", "-g", "root", runtime)
     effective = command("/usr/sbin/sshd", "-T", capture=True)
     if {line for line in effective.splitlines() if line.startswith("port ")} != {f"port {port}"}:
         raise RuntimeError(f"Порт sshd перед перезагрузкой не соответствует сохранённому порту {port}")
@@ -1514,7 +1562,7 @@ def preflight_os_packages(distro, suite, arch=None, template=None):
     plan = command("apt-get", "-s", "install", *HOST_PACKAGES, *selected, capture=True)
     removed = check_docker_replacements(plan, selected, engine)
     event(progress="Загрузка пакетов для обновления ОС до изменения SSH")
-    preflight_apt(distro, suite, "--with-new-pkgs", "--no-remove", "upgrade")
+    preflight_apt(distro, suite, *OS_UPGRADE)
     event(progress="Загрузка пакетов для установки Docker и служб VPS")
     preflight_apt(distro, suite, *([] if removed else ["--no-remove"]), "install", *HOST_PACKAGES, *selected)
     for package in selected:
@@ -1689,37 +1737,70 @@ RUN --mount=type=cache,target=/root/.npm \
 
 
 def stalled_build_layer(output, idle_seconds):
-    # BuildKit includes elapsed time even when the byte counter stops moving.
+    # Only complete lines update a transfer. Reading chunks keeps a partial line from blocking the timer.
     progress = re.compile(r"^(#\d+ sha256:[0-9a-f]{64})\s+([\d.]+[a-zA-Z]+) / ([\d.]+[a-zA-Z]+) (\d+(?:\.\d+)?)s\b")
-    last_change = {}
-    for line in output:
-        sys.stderr.write(line)
-        sys.stderr.flush()
-        match = progress.match(line)
-        if not match:
-            continue
-        layer, received, total, elapsed = match.groups()
-        if received == "0B" or received == total or line.rstrip().endswith(" done"):
-            last_change.pop(layer, None)
-            continue
-        seconds = float(elapsed)
-        previous, changed_at = last_change.get(layer, (None, seconds))
-        if received != previous or seconds < changed_at:
-            last_change[layer] = received, seconds
-        elif seconds - changed_at >= idle_seconds:
-            return layer
-    return None
+    layers = {}
+    last_download = time.monotonic()
+    output_deadline = last_download + idle_seconds
+    partial_line = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(output, selectors.EVENT_READ)
+        while True:
+            deadline, reason = output_deadline, "BuildKit перестал выводить сообщения"
+            for layer, (size, _, changed) in layers.items():
+                # BuildKit queues some layers at zero while another transfer makes progress.
+                since = max(changed, last_download) if size == "0B" else changed
+                if since + idle_seconds <= deadline:
+                    deadline, reason = since + idle_seconds, f"Остановилась загрузка слоя {layer}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return reason
+            if not selector.select(remaining):
+                continue
+            chunk = output.buffer.read1(65536)
+            if not chunk:
+                if partial_line:
+                    print(partial_line.decode("utf8", errors="replace"), file=sys.stderr, flush=True)
+                return None
+            lines = (partial_line + chunk).split(b"\n")
+            partial_line = lines.pop()
+            for raw in lines:
+                line = raw.decode("utf8", errors="replace").rstrip("\r")
+                print(line, file=sys.stderr, flush=True)
+                now = time.monotonic()
+                # Give quiet compilation and layer exports more time than registry transfers.
+                output_deadline = now + BUILD_OUTPUT_TIMEOUT
+                match = progress.match(line)
+                if not match:
+                    finished = re.match(r"^(#\d+) (?:DONE|CACHED|CANCELED)\b", line)
+                    if finished:
+                        layers = {k: v for k, v in layers.items() if not k.startswith(finished[1] + " ")}
+                    continue
+                layer, received, total, elapsed = match.groups()
+                if line.endswith(" done") or (received != "0B" and received == total):
+                    layers.pop(layer, None)
+                    last_download = now
+                    continue
+                seconds = float(elapsed)
+                previous, first_elapsed, changed = layers.get(layer, (None, seconds, now))
+                if received != previous or seconds < first_elapsed or (received == "0B" and last_download > changed):
+                    layers[layer] = received, seconds, now
+                    if received != "0B":
+                        last_download = now
+                elif seconds - first_elapsed >= idle_seconds:
+                    return f"Остановилась загрузка слоя {layer}"
 
 
 def stop_image_build(process):
     try:
         os.killpg(process.pid, signal.SIGTERM)
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+        # Compose can exit on TERM while a plugin in the same group is still downloading.
+        os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    process.wait()
 
 
 def build_panel_image(*, no_cache):
@@ -1729,19 +1810,23 @@ def build_panel_image(*, no_cache):
                               text=True, encoding="utf-8", errors="replace", start_new_session=True,
                               env=dict(os.environ, BUILDKIT_PROGRESS="plain")) as process:
             try:
-                layer = stalled_build_layer(process.stdout, idle_seconds)
+                reason = stalled_build_layer(process.stdout, idle_seconds)
+                if reason is None:
+                    try:
+                        code = process.wait(timeout=idle_seconds)
+                    except subprocess.TimeoutExpired:
+                        reason = "Docker Compose закрыл поток вывода и не завершил сборку"
             except BaseException:
                 stop_image_build(process)
                 raise
-            if layer is None:
-                code = process.wait()
+            if reason is None:
                 if code:
                     raise RuntimeError(f"Docker Compose не собрал 3x-ui (код {code})")
                 return
             stop_image_build(process)
         if idle_seconds == 180:
-            event(progress=f"Docker перестал получать данные слоя {layer}. Повтор сборки")
-    raise RuntimeError(f"Docker повторно остановился при загрузке слоя {layer}. Проверьте доступ VPS к реестру образов.")
+            event(progress=f"{reason}. Повтор сборки")
+    raise RuntimeError(f"Повторная сборка Docker остановлена. {reason}.")
 
 
 def build_stack(compose_yaml, state, ports):
@@ -2758,6 +2843,7 @@ def deploy(req):
                 if not req.get("resume"):
                     event(progress="Проверка доступности пакетов ОС до изменения SSH")
                     default_snapshotter = preflight_os_packages(distro, suite, arch, req["compose_yaml"])
+                    check_boot_space()
                 else:
                     update_apt_indexes()
                 if missing_firewall:
@@ -2783,8 +2869,8 @@ def deploy(req):
                 )
             reboot_system(before, confirm=True)
             return
-        event(progress="Установка пакетов, Docker и Docker Compose")
-        with apt_daily_session(), protect_package_firewall():
+        with protect_package_firewall(), apt_daily_session():
+            event(progress="Установка пакетов, Docker и Docker Compose")
             packages(distro, suite, arch, req["compose_yaml"])
         event(progress="Настройка Fail2ban и ротации журналов")
         configure_fail2ban(ports)

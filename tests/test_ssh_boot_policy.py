@@ -21,6 +21,8 @@ class SshBootPolicyTests(unittest.TestCase):
         self.main = self.root / "sshd_config"
         self.auth = self.root / "auth.conf"
         self.binds = self.root / "socket.conf"
+        self.ssh_runtime = self.root / "sshd"
+        self.ssh_runtime.mkdir()
         self.main.write_bytes(b"Port 22512\nBanner /etc/issue.net\n")
         self.binds.write_bytes(b"[Socket]\nListenStream=\nListenStream=22\n")
         self.request = {"state": {"installation": "fixture", "username": "operator"},
@@ -43,6 +45,7 @@ class SshBootPolicyTests(unittest.TestCase):
             return {
                 "/etc/ssh/sshd_config": self.main,
                 "/etc/ssh/sshd_config.d/40-cloud-init.conf": self.auth,
+                "/run/sshd": self.ssh_runtime,
                 "/proc/net/if_inet6": self.root / "ipv6-disabled",
             }.get(str(value), Path(value))
 
@@ -61,7 +64,12 @@ class SshBootPolicyTests(unittest.TestCase):
 
     def command(self, *args, **kwargs):
         self.commands.append(args)
+        if args[:2] == ("install", "-d"):
+            Path(args[-1]).mkdir(exist_ok=True)
+            return 0
         if args[:2] == ("/usr/sbin/sshd", "-T"):
+            if not self.ssh_runtime.is_dir():
+                raise RuntimeError("Missing privilege separation directory: /run/sshd")
             return self.daemon_ports
         if args[0] == "systemd-run" and "--change-access" in args:
             provision.change_access(args[-2], args[-1], json.loads(kwargs["data"]))
@@ -127,7 +135,22 @@ class SshBootPolicyTests(unittest.TestCase):
                 self.daemon_ports, self.forced_listen = daemon, socket
                 with self.assertRaises(RuntimeError):
                     provision.reboot_system("before", confirm=False)
+                provision.event.assert_called_with(progress="Проверка SSH перед перезагрузкой VPS")
                 self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+
+    def test_reboot_checks_sshd_when_only_the_ssh_socket_is_running_after_upgrade(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        self.properties["ssh.socket"].update(ActiveState="active", Accept="no")
+        self.properties["ssh.service"]["ActiveState"] = "inactive"
+        self.forced_listen = "0.0.0.0:22512 (Stream)"
+        self.ssh_runtime.rmdir()
+
+        provision.reboot_system("before", confirm=False)
+
+        self.assertIn(("/usr/sbin/sshd", "-T"), self.commands)
+        self.assertIn(("systemctl", "--no-block", "reboot"), self.commands)
+        for cmd in self.commands:
+            self.assertFalse(cmd[0] == "systemctl" and {"start", "stop", "restart"}.intersection(cmd), cmd)
 
     def test_reboot_keeps_a_service_only_installation_with_an_unused_vendor_socket(self):
         (self.root / "ports.json").write_text(json.dumps(self.ports))

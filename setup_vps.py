@@ -26,6 +26,8 @@ from pathlib import Path
 from panel_probe import check_panel_token
 
 from provision import (
+    APT_DAILY_READY,
+    APT_DAILY_WAIT,
     BULLSEYE_ARCHIVE_SH,
     BULLSEYE_MIRROR_404,
     SERVER_ASSETS,
@@ -39,6 +41,8 @@ from provision import (
 from setup_log import RunLog
 
 HERE = Path(__file__).resolve().parent
+# OpenSSH uses -1 when the peer closes without an exit status: 8 bits on POSIX, 32 on Windows.
+SSH_DISCONNECT_CODES = (255, 0xFFFFFFFF)
 ALIAS_SSH_OPTIONS = (
     "StrictHostKeyChecking=no",
     "ForwardAgent=yes",
@@ -1174,7 +1178,7 @@ def update_configured_system(host, identity, trust, state, statepath, log):
             )
         except subprocess.TimeoutExpired:
             return None
-        if r.returncode == 255:
+        if r.returncode in SSH_DISCONNECT_CODES:
             return None
         if r.returncode:
             raise ValueError("Не удалось проверить состояние ОС и Speedtest на настроенном VPS")
@@ -1211,7 +1215,7 @@ def update_configured_system(host, identity, trust, state, statepath, log):
                 elif "error" in item:
                     raise ValueError(item["error"])
             code = process.wait()
-            if code and not (requested and code == 255):
+            if code and not (requested and code in SSH_DISCONNECT_CODES):
                 raise ValueError(f"Обновление под root завершилось с кодом {code}")
         log.step(f"ПК · Ожидание новой загрузки VPS и входа по ключу {username}")
         deadline = time.monotonic() + 480
@@ -1515,7 +1519,8 @@ def install(args, log):
         print(receipt(alias, host, key, state))
 
 
-BOOTSTRAP_SH = """set -eu
+BOOTSTRAP_SH = (
+    """set -eu
 fail() { printf 'SETUPVPS-ERROR %s\\n' "$1"; exit 1; }
 if [ -r /etc/os-release ]; then . /etc/os-release
 elif [ -r /usr/lib/os-release ]; then . /usr/lib/os-release
@@ -1543,8 +1548,9 @@ if ! python_ready 2>/dev/null; then
     eval "$(apt-config shell StateDir Dir::State/d)"
     (
         if ! flock -xn 9; then
-            echo 'Automatic APT update in progress. Waiting for it to finish.'
+            echo 'SETUP_APT_DAILY_WAIT'
             flock -x 9 || exit 1
+            echo 'SETUP_APT_DAILY_READY'
         fi
         (
             waiting=
@@ -1572,7 +1578,12 @@ fi
 python_ready || fail "Full system Python 3.8+ required on $ID ${VERSION_ID:-}"
 printf 'SETUPVPS-READY\\n'
 exec /usr/bin/python3 -u -B -c "$1"
-""".replace("BULLSEYE_404_PATTERN", BULLSEYE_MIRROR_404).replace("BULLSEYE_ARCHIVE_SCRIPT", BULLSEYE_ARCHIVE_SH)
+"""
+    .replace("SETUP_APT_DAILY_WAIT", APT_DAILY_WAIT)
+    .replace("SETUP_APT_DAILY_READY", APT_DAILY_READY)
+    .replace("BULLSEYE_404_PATTERN", BULLSEYE_MIRROR_404)
+    .replace("BULLSEYE_ARCHIVE_SCRIPT", BULLSEYE_ARCHIVE_SH)
+)
 
 
 def resume_connection(host, identity, trust, state):
@@ -1911,7 +1922,7 @@ def provision(
                     log.write("КОД VPS", event["location"])
                 raise ValueError((key_failure + "\n" if key_failure else "") + event["error"])
         code = process.wait()
-        if reboot and code in (0, 255):
+        if reboot and (code == 0 or code in SSH_DISCONNECT_CODES):
             return reboot
         if key_failure:
             raise ValueError(key_failure)

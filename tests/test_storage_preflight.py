@@ -34,6 +34,7 @@ class StoragePreflightTests(unittest.TestCase):
         self.filesystems = {}
         self.units = {}
         self.planned_snapshotter = None
+        self.upgrade_plan = ""
         self.info = None
         self.activation_error = ""
         self.fstype = "ext4"
@@ -63,6 +64,8 @@ class StoragePreflightTests(unittest.TestCase):
             self.fail("source checkout started before the space check")
         if args[0] == "dpkg":
             return "amd64"
+        if args[0] == "apt-get" and "-s" in args:
+            return self.upgrade_plan
         if args[0] == "systemctl":
             if "ExecStart" in args:
                 service = next(arg for arg in args if str(arg).endswith(".service"))
@@ -101,6 +104,54 @@ class StoragePreflightTests(unittest.TestCase):
         self.patch(provision, "preflight_external_sources")
         self.switch = self.patch(provision, "prepare_ssh", return_value=False)
         provision.deploy(req)
+
+    def test_full_boot_blocks_before_ssh_even_when_only_an_initramfs_trigger_is_updated(self):
+        self.write("/boot/initrd.img-6.1-cloud", "old initrd")
+        self.free[self.root / "boot"] = 0
+        self.upgrade_plan = "Inst xfsprogs [old] (new Debian:stable [amd64])"
+        with self.assertRaisesRegex(RuntimeError, "/boot"):
+            self.deploy_until_ssh()
+        self.switch.assert_not_called()
+
+    def test_first_kernel_planned_without_an_existing_initrd_still_requires_boot_space(self):
+        (self.root / "boot").mkdir()
+        self.free[self.root / "boot"] = 1024**2
+        self.upgrade_plan = "Inst linux-image-unsigned-6.8.0-1-generic (1 Ubuntu:noble [amd64])"
+        with self.assertRaisesRegex(RuntimeError, "/boot"):
+            self.deploy_until_ssh()
+        self.switch.assert_not_called()
+
+    def test_full_boot_does_not_prevent_an_upgrade_with_no_work(self):
+        self.write("/boot/initrd.img-6.1-cloud", "old initrd")
+        self.free[self.root / "boot"] = 0
+        self.deploy_until_ssh()
+        self.switch.assert_called_once()
+
+    def test_boot_budget_covers_each_new_kernel_flavour_and_existing_initrd(self):
+        for name, size in (("initrd.img-6.1-cloud", 20), ("vmlinuz-6.1-cloud", 4)):
+            with self.write("/boot/" + name, "").open("wb") as f:
+                f.truncate(size * 1024**2)
+        self.free[self.root / "boot"] = 64 * 1024**2
+        self.upgrade_plan = "Inst linux-image-6.2-cloud (new Debian:stable [amd64])"
+        provision.check_boot_space()
+        self.upgrade_plan += "\nInst linux-image-6.2-rt-amd64 (new Debian:stable [amd64])"
+        with self.assertRaisesRegex(RuntimeError, "/boot"):
+            provision.check_boot_space()
+
+    def test_upgrade_rechecks_boot_space_after_background_updates(self):
+        self.write("/boot/initrd.img-6.1-cloud", "old initrd")
+        self.upgrade_plan = "Inst initramfs-tools [old] (new Debian:stable [all])"
+        self.patch(provision, "SYSTEM_UPDATE_RECORD", self.root / "updated")
+        self.patch(provision, "boot_id", return_value="fixture")
+        self.patch(provision, "apt_daily_session", side_effect=contextlib.nullcontext)
+        self.patch(provision, "protect_package_firewall", side_effect=contextlib.nullcontext)
+        self.patch(provision, "update_apt_indexes", side_effect=lambda *_: self.free.update({self.root / "boot": 0}))
+        upgrade = self.patch(provision, "change_packages")
+        self.patch(provision, "install_speedtest")
+        self.patch(provision, "speedtest_version")
+        with self.assertRaisesRegex(RuntimeError, "/boot"):
+            provision.prepare_system("fixture", "amd64")
+        upgrade.assert_not_called()
 
     def test_rejected_swap_is_cleaned_before_any_ssh_switch(self):
         self.write("/proc/meminfo", "MemTotal: 1048576 kB\n")

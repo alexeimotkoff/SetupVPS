@@ -27,12 +27,13 @@ class SecureInstallTests(unittest.TestCase):
                 fcntl.flock(updater, exclusive)
                 with self.assertRaisesRegex(RuntimeError, "package failure"), \
                         provision.apt_daily_session():
-                    busy.assert_called_once()
+                    self.assertEqual([entry.kwargs["info"] for entry in busy.call_args_list],
+                                     ["Ожидание фонового обновления APT", "Блокировка фонового обновления APT освобождена."])
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(updater, exclusive)
                     raise RuntimeError("package failure")
                 with provision.apt_daily_session():
-                    busy.assert_called_once()
+                    self.assertEqual(busy.call_count, 2)
                 fcntl.flock(updater, exclusive)
 
     def test_apt_reports_real_errors_without_retrying(self):
@@ -60,6 +61,7 @@ class SecureInstallTests(unittest.TestCase):
                     patch.object(provision, "command", side_effect=[locked, 0, 0]) as command, \
                     patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
                     patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \
+                    patch.object(provision, "check_boot_space"), \
                     patch.object(provision, "wait_for_apt_lists") as wait, \
                     patch.object(provision, "install_speedtest"), \
                     patch.object(provision, "speedtest_version", return_value="fixture"), \
