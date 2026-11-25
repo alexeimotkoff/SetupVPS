@@ -1,10 +1,48 @@
 """Read-only panel port check using the configured user's authenticated SSH session."""
 
+import http.client
 import ipaddress
 import json
+import signal
 import socket
 import subprocess
 import sys
+from urllib.parse import unquote
+
+
+def check_panel_token(port, base_path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", base_path + "csrf-token")
+        with conn.getresponse() as response:
+            if response.status == 200:
+                body = response.read(8193)
+                if len(body) <= 8192:
+                    token = json.loads(body)
+                    if (isinstance(token, dict) and token.get("success") is True
+                            and isinstance(token.get("obj"), str) and token["obj"]):
+                        return
+    except (ValueError, RecursionError, http.client.HTTPException) as exc:
+        raise ValueError("Некорректный ответ 3x-ui при проверке CSRF-токена.") from exc
+    finally:
+        conn.close()
+    raise ValueError("Панель не подтвердила CSRF-токен по сохранённому адресу.")
+
+
+def check_legacy_path(port):
+    print("\nSETUPVPS-PANEL-READY", flush=True)
+    expected = sys.stdin.buffer.readline().decode("ascii").rstrip("\n")
+    query = "SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key = 'webBasePath'), ''), '/')"
+    lookup = ["docker", "exec", "3xui_postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+              "-U", "xui", "-d", "xui", "-c", query]
+    row = subprocess.check_output(lookup, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    path, tail = row.decode("utf8").split("\n")
+    segments = [unquote(part) for part in path.strip("/").split("/")]
+    if tail or not path or "//" in path or segments != expected.strip("/").split("/"):
+        raise ValueError("Сохранённый путь панели отличается.")
+    signal.alarm(10)
+    check_panel_token(port, expected)
+    print("SETUPVPS-PANEL-OK", flush=True)
 
 
 def check_server_port(port):
@@ -43,6 +81,12 @@ def check_server_port(port):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--legacy-path":
+        try:
+            check_legacy_path(int(sys.argv[2]))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            sys.exit(1)
+        sys.exit(0)
     try:
         check_server_port(int(sys.argv[1]))
     except (ValueError, OSError, subprocess.SubprocessError, IndexError, KeyError) as error:

@@ -2,7 +2,9 @@
 
 import http.cookiejar
 import json
-from urllib.parse import urlencode
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
@@ -21,20 +23,25 @@ def check_xray_config(compose, config, **options):
     )
 
 
-class DuplicateClientEmail(RuntimeError):
+class PanelRejected(RuntimeError):
+    """3x-ui returned a completed application-level rejection."""
+
+
+class DuplicateClientEmail(PanelRejected):
     """The panel rejected the name before creating the client or inbound."""
 
 
 class Panel:
     def __init__(self, endpoint, username, passwd):
         self.url = endpoint.rstrip("/") + "/"
-        self.http = build_opener(ProxyHandler({}), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.cookies = http.cookiejar.CookieJar()
+        self.http = build_opener(ProxyHandler({}), HTTPCookieProcessor(self.cookies))
         self.csrf = ""
         self.csrf = self.request("csrf-token")
         self.request("login", {"username": username, "password": passwd})
         self.csrf = self.request("csrf-token")
 
-    def request(self, path, body=None, *, form=False):
+    def _request(self, path, body, form=False):
         headers = {"X-Requested-With": "XMLHttpRequest", "X-CSRF-Token": self.csrf}
         data = None
         if body is not None:
@@ -42,14 +49,42 @@ class Panel:
                 "application/x-www-form-urlencoded" if form else "application/json"
             )
             data = urlencode(body).encode() if form else json.dumps(body).encode()
-        req = Request(self.url + path, data=data, headers=headers)
-        with self.http.open(req, timeout=15) as resp:
-            result = json.load(resp)
-        if not result.get("success"):
+        return Request(self.url + path, data=data, headers=headers)
+
+    @staticmethod
+    def _result(path, result):
+        if not isinstance(result, dict) or not isinstance(result.get("success"), bool):
+            raise ValueError("Некорректный ответ 3x-ui.")
+        if not result["success"]:
             message = (result.get("msg") or "").lower()
             if (path == "panel/api/inbounds/add" and "duplicate email:" in message) or (
                 path == "panel/api/clients/add" and "email already in use:" in message
             ):
                 raise DuplicateClientEmail("3x-ui: имя клиента уже занято.")
-            raise RuntimeError("3x-ui rejected " + path)
+            raise PanelRejected("3x-ui rejected " + path)
         return result.get("obj")
+
+    def request(self, path, body=None, *, form=False):
+        with self.http.open(self._request(path, body, form), timeout=15) as resp:
+            return self._result(path, json.load(resp))
+
+    @contextmanager
+    def connection(self):
+        """Keep the GET and conditional attach on the very same panel process."""
+        url = urlsplit(self.url)
+        if url.scheme != "http" or url.hostname != "127.0.0.1":
+            raise ValueError("Для привязки требуется локальная панель 3x-ui.")
+        with closing(HTTPConnection(url.hostname, url.port, timeout=15)) as conn:
+            conn.connect()
+            conn.auto_open = False  # A restarted container must never receive a pending POST.
+
+            def send(path, body=None):
+                req = self._request(path, body)
+                self.cookies.add_cookie_header(req)
+                conn.request(req.get_method(), req.selector, req.data, dict(req.header_items()))
+                with conn.getresponse() as resp:
+                    if resp.status != 200:
+                        raise OSError(f"Локальная панель вернула HTTP {resp.status}.")
+                    return self._result(path, json.load(resp))
+
+            yield send

@@ -45,14 +45,10 @@ class AptProgressTests(unittest.TestCase):
         self.assertNotIn("\r", saved)
 
     def test_redirected_wait_prints_only_start_and_duration_even_at_eof(self):
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            contextlib.redirect_stderr(io.StringIO()) as out,
-        ):
-            with (
-                patch("time.monotonic", return_value=10) as clock,
-                RunLog(Path(temp), "fixture") as log,
-            ):
+        with tempfile.TemporaryDirectory() as temp, \
+                contextlib.redirect_stderr(io.StringIO()) as out:
+            with patch("time.monotonic", return_value=10) as clock, \
+                    RunLog(Path(temp), "fixture") as log:
                 for _ in range(8):
                     log.write("SSH", LOCK, show=True)
                 clock.return_value = 75
@@ -65,12 +61,10 @@ class AptProgressTests(unittest.TestCase):
         self.assertEqual(saved.count("process 42"), 1)
 
     def test_password_prompt_starts_on_a_fresh_line_after_a_wait(self):
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            contextlib.redirect_stderr(Terminal()) as out,
-            RunLog(Path(temp), "fixture") as log,
-            log.ssh_stderr() as stream,
-        ):
+        with tempfile.TemporaryDirectory() as temp, \
+                contextlib.redirect_stderr(Terminal()) as out, \
+                RunLog(Path(temp), "fixture") as log, \
+                log.ssh_stderr() as stream:
             os.write(stream, (LOCK + "\r" + "Password: ").encode())
         self.assertIn("\nPassword: ", out.getvalue())
         self.assertIn("\r", out.getvalue())
@@ -85,14 +79,12 @@ class AptProgressTests(unittest.TestCase):
         session.stdout = io.BytesIO(
             ("SETUPVPS-ROOT-READY\r\n" + LOCK + '\rSETUPVPS {"error":"after lock"}\r\n').encode()
         )
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            contextlib.redirect_stderr(Terminal()) as out,
-            RunLog(Path(temp), "fixture") as log,
-            patch.object(subprocess, "run", side_effect=update_ssh),
-            patch.object(subprocess, "Popen") as launch,
-            self.assertRaisesRegex(ValueError, "after lock"),
-        ):
+        with tempfile.TemporaryDirectory() as temp, \
+                contextlib.redirect_stderr(Terminal()) as out, \
+                RunLog(Path(temp), "fixture") as log, \
+                patch.object(subprocess, "run", side_effect=update_ssh), \
+                patch.object(subprocess, "Popen") as launch, \
+                self.assertRaisesRegex(ValueError, "after lock"):
             launch.return_value.__enter__.return_value = session
             session.wait.return_value = 1
             setup_vps.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
@@ -111,15 +103,13 @@ class SystemUpdateTransferTests(unittest.TestCase):
         session.stdout = io.BytesIO(b'SETUPVPS-ROOT-READY\nSETUPVPS {"error":"fixture stop"}\n')
         state = {"installation": "00000000-0000-4000-8000-000000000000", "username": "fixture",
                  "ports": {"ssh": 22001}}
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            contextlib.redirect_stderr(io.StringIO()),
-            RunLog(Path(temp), "fixture") as log,
-            patch.object(setup_vps, "HERE", Path(temp)),
-            patch.object(subprocess, "run", side_effect=update_ssh) as transfer,
-            patch.object(subprocess, "Popen") as terminal,
-            self.assertRaisesRegex(ValueError, "fixture stop"),
-        ):
+        with tempfile.TemporaryDirectory() as temp, \
+                contextlib.redirect_stderr(io.StringIO()), \
+                RunLog(Path(temp), "fixture") as log, \
+                patch.object(setup_vps, "HERE", Path(temp)), \
+                patch.object(subprocess, "run", side_effect=update_ssh) as transfer, \
+                patch.object(subprocess, "Popen") as terminal, \
+                self.assertRaisesRegex(ValueError, "fixture stop"):
             source = b"#" + os.urandom(128 * 1024).hex().encode("ascii") + b"\n"
             (Path(temp) / "provision.py").write_bytes(source)
             terminal.return_value.__enter__.return_value = session
@@ -139,12 +129,10 @@ class SystemUpdateTransferTests(unittest.TestCase):
             source = f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n".encode()
             path.write_bytes(source)
             expected = hashlib.sha256(b"#" * len(source)).hexdigest()
-            with (
-                patch.object(sys, "argv", ["-c", str(path), str(len(source)), expected, "fixture"]),
-                patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True),
-                patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True),
-                self.assertRaises(SystemExit),
-            ):
+            with patch.object(sys, "argv", ["-c", str(path), str(len(source)), expected, "fixture"]), \
+                    patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True), \
+                    patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True), \
+                    self.assertRaises(SystemExit):
                 exec(setup_vps.STAGED_UPDATE_LOADER, {})
             self.assertFalse(sentinel.exists())
 
@@ -157,12 +145,10 @@ class SystemUpdateTransferTests(unittest.TestCase):
                 f"Path({str(result)!r}).write_text(' '.join(sys.argv[1:]))\n"
             ).encode()
             path.write_bytes(source)
-            with (
-                patch.object(sys, "argv", ["-c", str(path), str(len(source)),
-                                           hashlib.sha256(source).hexdigest(), "fixture"]),
-                patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True),
-                patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True),
-            ):
+            with patch.object(sys, "argv", ["-c", str(path), str(len(source)),
+                                       hashlib.sha256(source).hexdigest(), "fixture"]), \
+                    patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True), \
+                    patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True):
                 exec(setup_vps.STAGED_UPDATE_LOADER, {})
             self.assertEqual(result.read_text(), "--update-installed fixture")
             self.assertFalse(path.exists())
@@ -207,11 +193,9 @@ class SystemUpdateTransferTests(unittest.TestCase):
                 paths.append(path)
             return result
 
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            patch.object(setup_vps, "HERE", Path(temp)),
-            patch.object(subprocess, "run", side_effect=local_ssh),
-        ):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(setup_vps, "HERE", Path(temp)), \
+                patch.object(subprocess, "run", side_effect=local_ssh):
             (Path(temp) / "provision.py").write_bytes(source)
             for reject in (False, True):
                 with self.subTest(reject=reject), setup_vps.staged_system_update(

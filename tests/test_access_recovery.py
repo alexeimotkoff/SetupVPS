@@ -31,19 +31,27 @@ class AccessRecoveryTests(unittest.TestCase):
         self.ports = {"ssh": 22100, "panel": 22200, "inbound": 22300}
         stack(patch.object(provision, "DATA", self.data))
         stack(patch.object(provision, "SSH_READY", self.marker))
+        stack(patch.object(provision, "SSH_SOCKET_DROPIN", self.root / "socket.conf"))
         stack(patch.object(provision, "ACCESS_BOOT_UNIT", self.unit, create=True))
+        stack(patch.object(provision, "NFT_BOOT_ORDER", self.root / "boot-order.conf"))
         stack(patch.object(provision, "BOOTSTRAP_SOURCE", b"# recovery source"))
-        stack(patch.object(provision, "transaction_lock", lambda path: contextlib.nullcontext()))
+        stack(patch.object(provision, "transaction_lock", lambda path, **kwargs: contextlib.nullcontext()))
         stack(patch.object(provision, "command", side_effect=self.command))
         stack(patch.object(provision, "event"))
 
     def command(self, *args, **kwargs):
         args = tuple(map(str, args))
         self.commands.append(args)
+        if "--snapshot" in args:
+            (self.folder / "firewall.json").touch()
         if args[:2] == ("systemctl", "enable"):
             self.enabled.add(args[-1])
         if args[:4] == ("systemctl", "show", "-p", "ActiveState"):
             return "inactive"
+        if args[:4] == ("systemctl", "show", "-p", "UnitFileState"):
+            return "enabled" if args[-1] == "ssh.service" else ""
+        if args[:2] == ("systemctl", "list-dependencies"):
+            return "default.target\nssh.service"
         if args[:2] == ("systemctl", "list-jobs"):
             return ""
         if args[0] == "systemd-run" and "--change-access" in args:
@@ -87,6 +95,41 @@ class AccessRecoveryTests(unittest.TestCase):
         self.assertIn("systemd-sysctl.service", ordering["After"].split())
         for unit in ("ufw.service", "setup-vps-ingress.service", "ssh.socket", "ssh.service"):
             self.assertIn(unit, ordering["Before"].split())
+
+    def test_recovery_units_bound_running_and_stopping_a_failed_rollback(self):
+        self.stage_transition()
+        service = self.unit.read_text()
+        self.assertIn("TimeoutStartSec=", service)
+        self.assertIn("TimeoutStopSec=", service)
+        timer = next(cmd for cmd in self.commands if "--on-active=4min" in cmd)
+        self.assertTrue(any(v.startswith("--property=RuntimeMaxSec=") for v in timer))
+        self.assertTrue(any(v.startswith("--property=TimeoutStopSec=") for v in timer))
+
+    def test_recovery_attempts_ssh_and_firewall_even_when_a_systemd_job_or_account_fails(self):
+        for failure in ("stop", "list-jobs", "usermod"):
+            with self.subTest(failure=failure):
+                token = self.stage_transition()
+                data = json.loads(self.pending.read_bytes())
+                data["cloud_shells"] = {"debian": "/bin/bash"}
+                self.pending.write_text(json.dumps(data))
+                seen = []
+
+                def fail(*args, **kwargs):
+                    seen.append(tuple(map(str, args)))
+                    if (args[:2] == ("systemctl", failure)) or args[0] == failure:
+                        self.assertIsNotNone(kwargs.get("timeout"), f"unbounded {failure} during recovery")
+                        raise RuntimeError("operation timed out")
+                    return self.command(*args, **kwargs)
+
+                with patch.object(provision, "command", side_effect=fail):
+                    with self.assertRaisesRegex(RuntimeError, "operation timed out"):
+                        provision.restore_access(token)
+                self.assertTrue(self.pending.exists())
+                self.assertEqual(self.config.read_bytes(), b"provider ssh config\n")
+                self.assertIn(("systemctl", "restart", "ssh.service"), seen)
+                self.assertTrue(any("--restore" in cmd for cmd in seen))
+                provision.restore_access(token)
+                self.assertFalse(self.pending.exists())
 
     def test_failed_watchdog_setup_can_be_retried_without_an_old_journal(self):
         def timer_unavailable(*args, **kwargs):
@@ -160,10 +203,8 @@ class AccessRecoveryTests(unittest.TestCase):
             provision.restore_access(token)
             restored.set()
 
-        with (
-            patch.object(provision, "transaction_lock", lambda folder: guard),
-            patch.object(provision, "command", side_effect=system),
-        ):
+        with patch.object(provision, "transaction_lock", lambda folder, **kwargs: guard), \
+                patch.object(provision, "command", side_effect=system):
             installer = threading.Thread(target=install)
             timer = threading.Thread(target=watchdog)
             installer.start()
@@ -196,6 +237,23 @@ class AccessRecoveryTests(unittest.TestCase):
         self.assertLess(stops[0], restored_at)
         self.assertFalse(any("unrelated.service" in args for args in self.commands))
 
+    def test_old_destructive_ufw_job_is_cancelled_without_running_its_stop_hook(self):
+        token = self.stage_transition()
+        def system(*args, **kwargs):
+            self.command(*args, **kwargs)
+            if args[:2] == ("systemctl", "list-jobs"):
+                return "12 ufw.service start running\n15 unrelated.service start waiting"
+            if "--check-ufw" in args:
+                raise RuntimeError("MANAGE_BUILTINS=yes")
+            return 0
+        with patch.object(provision, "command", side_effect=system):
+            with self.assertRaisesRegex(RuntimeError, "MANAGE_BUILTINS"):
+                provision.restore_access(token)
+        self.assertIn(("systemctl", "cancel", "12"), self.commands)
+        self.assertFalse(any("stop" in cmd and "ufw.service" in cmd for cmd in self.commands))
+        self.assertTrue(any("--restore" in cmd for cmd in self.commands))
+        self.assertTrue(self.pending.exists())
+
     def test_worker_terminated_without_completion_cannot_confirm_the_firewall(self):
         self.stage_transition()
 
@@ -204,10 +262,8 @@ class AccessRecoveryTests(unittest.TestCase):
                 return ""  # systemd may treat a stop via SIGTERM as a clean service exit.
             return self.command(*args, **kwargs)
 
-        with (
-            patch.object(provision, "command", side_effect=system),
-            patch.object(provision, "wait_key") as confirm,
-        ):
+        with patch.object(provision, "command", side_effect=system), \
+                patch.object(provision, "wait_key") as confirm:
             with self.assertRaisesRegex(RuntimeError, "прерван"):
                 provision.secure_ingress(self.request, self.ports, "host-key", install_assets=False)
         confirm.assert_not_called()
@@ -215,6 +271,7 @@ class AccessRecoveryTests(unittest.TestCase):
 
     def test_resume_from_older_installer_upgrades_the_armed_helper_before_applying(self):
         self.stage_transition()
+        self.unit.write_text("[Service]\nType=oneshot\n")
         helper = self.folder / "recover.py"
         helper.write_bytes(b"# old helper without worker support")
         firewall = self.folder / "ingress.py"
@@ -224,10 +281,28 @@ class AccessRecoveryTests(unittest.TestCase):
             if "--change-access" in args:
                 self.assertEqual(helper.read_bytes(), b"# recovery source")
                 self.assertEqual(firewall.read_bytes(), b"# fixture")
+                self.assertIn("TimeoutStartSec=", self.unit.read_text())
             return self.command(*args, **kwargs)
 
         with patch.object(provision, "command", side_effect=system), patch.object(provision, "wait_key"):
             provision.secure_ingress(self.request, self.ports, "host-key", install_assets=False)
+        self.assertFalse(self.pending.exists())
+
+    def test_provider_retry_uses_the_current_firewall_recovery_with_the_original_journal(self):
+        token = self.stage_transition()
+        (self.folder / "ingress.py").write_bytes(b"# old unbounded firewall restore")
+        (self.folder / "recover.py").write_bytes(b"# old watchdog")
+
+        def system(*args, **kwargs):
+            if "--restore" in args:
+                self.assertEqual((self.folder / "ingress.py").read_bytes(), b"# fixture")
+                self.assertEqual((self.folder / "recover.py").read_bytes(), b"# recovery source")
+                self.assertEqual(json.loads(self.pending.read_bytes())["id"], token)
+            return self.command(*args, **kwargs)
+
+        with patch.object(provision, "command", side_effect=system):
+            provision.restore_access(request=self.request)
+        self.assertEqual(self.config.read_bytes(), b"provider ssh config\n")
         self.assertFalse(self.pending.exists())
 
     def test_firewall_only_rollback_preserves_previously_committed_ssh(self):
@@ -264,7 +339,7 @@ class AccessRecoveryTests(unittest.TestCase):
 
         def already_started(*args, **kwargs):
             if args[:4] == ("systemctl", "show", "-p", "ActiveState"):
-                return "active"
+                return "active" if args[-1] == "ssh.service" else "inactive"
             return self.command(*args, **kwargs)
 
         with patch.object(provision, "command", side_effect=already_started):
@@ -294,15 +369,13 @@ class AccessRecoveryTests(unittest.TestCase):
             self.assertTrue(self.pending.exists())
             self.assertEqual(self.config.read_bytes(), b"provider ssh config\n")
 
-        with (
-            patch.dict("sys.modules", {"pwd": SimpleNamespace(getpwall=lambda: [provider])}),
-            patch.object(provision, "Path", side_effect=local_path),
-            patch.object(provision, "command", side_effect=system),
-            patch.object(provision, "probe_new_ssh", side_effect=probe),
-            patch.object(provision, "auth_rules", return_value="PasswordAuthentication no\n"),
-            patch.object(provision, "validate_sshd"),
-            patch.object(provision, "wait_key"),
-        ):
+        with patch.dict("sys.modules", {"pwd": SimpleNamespace(getpwall=lambda: [provider])}), \
+                patch.object(provision, "Path", side_effect=local_path), \
+                patch.object(provision, "command", side_effect=system), \
+                patch.object(provision, "probe_new_ssh", side_effect=probe), \
+                patch.object(provision, "auth_rules", return_value="PasswordAuthentication no\n"), \
+                patch.object(provision, "validate_sshd"), \
+                patch.object(provision, "wait_key"):
             provision.ssh_switch(self.request, self.ports, "host-key", {"debian"})
             self.assertEqual(self.marker.read_text().strip(), "fixture")
             self.assertEqual(json.loads(self.pending.read_bytes())["root_hash"], "!")

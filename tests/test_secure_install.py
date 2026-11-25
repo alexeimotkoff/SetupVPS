@@ -19,18 +19,14 @@ class SecureInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "daily_lock"
             exclusive = fcntl.LOCK_EX | fcntl.LOCK_NB
-            with (
-                path.open("ab") as updater,
-                patch.object(provision, "command", return_value=f"StateDir='{directory}/'"),
-                patch.object(
-                    provision, "event", side_effect=lambda **_: fcntl.flock(updater, fcntl.LOCK_UN)
-                ) as busy,
-            ):
+            with path.open("ab") as updater, \
+                    patch.object(provision, "command", return_value=f"StateDir='{directory}/'"), \
+                    patch.object(
+                        provision, "event", side_effect=lambda **_: fcntl.flock(updater, fcntl.LOCK_UN)
+                    ) as busy:
                 fcntl.flock(updater, exclusive)
-                with (
-                    self.assertRaisesRegex(RuntimeError, "package failure"),
-                    provision.apt_daily_session(),
-                ):
+                with self.assertRaisesRegex(RuntimeError, "package failure"), \
+                        provision.apt_daily_session():
                     busy.assert_called_once()
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(updater, exclusive)
@@ -45,11 +41,9 @@ class SecureInstallTests(unittest.TestCase):
             "E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)",
             "E: Could not get lock /var/lib/apt/lists/lock - open (13: Permission denied)",
         ):
-            with (
-                self.subTest(message=message),
-                patch.object(provision, "command", side_effect=RuntimeError(message)) as run,
-                self.assertRaises(RuntimeError) as caught,
-            ):
+            with self.subTest(message=message), \
+                    patch.object(provision, "command", side_effect=RuntimeError(message)) as run, \
+                    self.assertRaises(RuntimeError) as caught:
                 provision.update_apt_indexes()
             self.assertEqual(str(caught.exception), message)
             run.assert_called_once()
@@ -60,18 +54,17 @@ class SecureInstallTests(unittest.TestCase):
             locked = RuntimeError(
                 "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 42 (apt-get)"
             )
-            with (
-                contextlib.redirect_stderr(io.StringIO()) as stderr,
-                patch.object(provision, "SYSTEM_UPDATE_RECORD", record),
-                patch.object(provision, "boot_id", return_value="fixture-boot"),
-                patch.object(provision, "command", side_effect=[locked, 0, 0]) as command,
-                patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext),
-                patch.object(provision, "wait_for_apt_lists") as wait,
-                patch.object(provision, "install_speedtest"),
-                patch.object(provision, "speedtest_version", return_value="fixture"),
-                patch.object(provision, "event"),
-                patch.object(provision.time, "monotonic", side_effect=[0, 601]),
-            ):
+            with contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
+                    patch.object(provision, "boot_id", return_value="fixture-boot"), \
+                    patch.object(provision, "command", side_effect=[locked, 0, 0]) as command, \
+                    patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
+                    patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \
+                    patch.object(provision, "wait_for_apt_lists") as wait, \
+                    patch.object(provision, "install_speedtest"), \
+                    patch.object(provision, "speedtest_version", return_value="fixture"), \
+                    patch.object(provision, "event"), \
+                    patch.object(provision.time, "monotonic", side_effect=[0, 601]):
                 self.assertEqual(provision.prepare_system("fixture", "amd64"), "fixture-boot")
             self.assertEqual(
                 [call.args[-1] for call in command.call_args_list], ["update", "update", "upgrade"]
@@ -86,18 +79,17 @@ class SecureInstallTests(unittest.TestCase):
     def test_failed_upgrade_can_resume_from_the_same_installation(self):
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "updated"
-            with (
-                patch.object(provision, "SYSTEM_UPDATE_RECORD", record),
-                patch.object(provision, "boot_id", return_value="fixture-boot"),
-                patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext),
-                patch.object(provision, "update_apt_indexes"),
-                patch.object(
-                    provision, "change_packages", side_effect=[RuntimeError("disk full"), None]
-                ),
-                patch.object(provision, "install_speedtest") as speedtest,
-                patch.object(provision, "speedtest_version", return_value="fixture"),
-                patch.object(provision, "event"),
-            ):
+            with patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
+                    patch.object(provision, "boot_id", return_value="fixture-boot"), \
+                    patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
+                    patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \
+                    patch.object(provision, "update_apt_indexes"), \
+                    patch.object(
+                        provision, "change_packages", side_effect=[RuntimeError("disk full"), None]
+                    ), \
+                    patch.object(provision, "install_speedtest") as speedtest, \
+                    patch.object(provision, "speedtest_version", return_value="fixture"), \
+                    patch.object(provision, "event"):
                 with self.assertRaisesRegex(RuntimeError, "disk full"):
                     provision.prepare_system("fixture", "amd64")
                 self.assertFalse(record.exists())
@@ -116,11 +108,9 @@ class SecureInstallTests(unittest.TestCase):
                 "tcp LISTEN 0 5 [fe80::12%eth0]:8888 [::]:*\n"
                 "tcp LISTEN 0 5 [::1]:5555 [::]:*"
             )
-            with (
-                patch.object(provision, "PROJECT", project),
-                patch.object(provision, "command", side_effect=[rows, ""]),
-                patch.object(provision, "event") as event,
-            ):
+            with patch.object(provision, "PROJECT", project), \
+                    patch.object(provision, "command", side_effect=[rows, ""]), \
+                    patch.object(provision, "event") as event:
                 provision.report_ingress({"ssh": 22001})
             report = event.call_args.kwargs["info"]
             self.assertIn("8888/tcp", report)
@@ -134,13 +124,11 @@ class SecureInstallTests(unittest.TestCase):
             "443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "443"}],
             "80/tcp": [{"HostIp": "::", "HostPort": "8888"}],
         }
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(provision, "PROJECT", Path(directory)),
-            patch.object(provision, "compose", side_effect=["app", "db"]),
-            patch.object(provision, "command", side_effect=[json.dumps(bindings), "{}"]),
-            self.assertRaises(RuntimeError),
-        ):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(provision, "PROJECT", Path(directory)), \
+                patch.object(provision, "compose", side_effect=["app", "db"]), \
+                patch.object(provision, "command", side_effect=[json.dumps(bindings), "{}"]), \
+                self.assertRaises(RuntimeError):
             provision.check_publications(roles)
 
     def test_completed_ssh_switch_does_not_claim_the_stack_is_installed(self):
@@ -177,18 +165,16 @@ class SecureInstallTests(unittest.TestCase):
             with patch.object(provision, "SSH_READY", marker):
                 with self.assertRaises(RuntimeError):
                     provision.prepare_ssh(dict(req, resume=True), ports, set())
-                with (
-                    patch.object(provision, "account"),
-                    patch.object(provision.shutil, "which", return_value=None),
-                    patch.object(provision.Path, "read_text", return_value="host-key"),
-                    patch.object(provision, "probe_new_ssh"),
-                    patch.object(
-                        provision,
-                        "ssh_switch",
-                        side_effect=lambda *_: marker.write_text("fixture-install"),
-                    ),
-                    patch.object(provision, "event"),
-                ):
+                with patch.object(provision, "account"), \
+                        patch.object(provision.shutil, "which", return_value=None), \
+                        patch.object(provision.Path, "read_text", return_value="host-key"), \
+                        patch.object(provision, "probe_new_ssh"), \
+                        patch.object(
+                            provision,
+                            "ssh_switch",
+                            side_effect=lambda *_: marker.write_text("fixture-install"),
+                        ), \
+                        patch.object(provision, "event"):
                     self.assertFalse(provision.prepare_ssh(req, ports, set()))
                 with self.assertRaises(RuntimeError):
                     provision.prepare_ssh(req, ports, set())
@@ -209,20 +195,18 @@ class SecureInstallTests(unittest.TestCase):
                     "root_hash": "!",
                 }
                 (root / "manifest.json").write_text(json.dumps(record))
-                with (
-                    patch.object(provision, "SSH_READY", marker),
-                    patch.object(
-                        provision, "transaction_lock", return_value=contextlib.nullcontext()
-                    ),
-                    patch.object(provision, "reload_ssh"),
-                    patch.object(provision, "command") as command,
-                ):
+                with patch.object(provision, "SSH_READY", marker), \
+                        patch.object(
+                            provision, "transaction_lock", return_value=contextlib.nullcontext()
+                        ), \
+                        patch.object(provision, "reload_ssh"), \
+                        patch.object(provision, "command") as command:
                     provision.restore_ssh(root, "transaction")
                 self.assertEqual((root / "restored").exists(), not committed)
                 if committed:
                     command.assert_not_called()
                 else:
-                    command.assert_called_once_with("chpasswd", "-e", data=b"root:!\n", quiet=True)
+                    command.assert_called_once_with("chpasswd", "-e", data=b"root:!\n", quiet=True, timeout=8)
                     self.assertNotIn("root_hash", json.loads((root / "manifest.json").read_text()))
 
 

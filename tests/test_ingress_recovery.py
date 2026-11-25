@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,163 @@ import ingress
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_resumed_snapshot_adds_original_boot_order_without_recapturing_live_firewall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            order = root / "etc/systemd/system/nftables.service.d/90-setup-vps-order.conf"
+            manifest = root / "firewall.json"
+            manifest.write_text(json.dumps({"files": {"provider-file": None}, "table": "old live rules"}))
+            with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run") as run:
+                ingress.save_firewall(root)
+                saved = json.loads(manifest.read_bytes())
+                self.assertIsNone(saved["files"][str(order)])
+                order.parent.mkdir(parents=True)
+                order.write_text("new installer order")
+                ingress.save_firewall(root)
+            run.assert_not_called()
+            self.assertEqual(json.loads(manifest.read_bytes()), saved)
+            self.assertEqual(saved["table"], "old live rules")
+
+    def test_recovery_from_older_unsafe_snapshot_never_flushes_foreign_chains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "etc/ufw/ufw.conf"
+            conf.parent.mkdir(parents=True)
+            conf.write_bytes(b"MANAGE_BUILTINS=yes\n")
+            (root / "firewall.json").write_text(json.dumps({
+                "files": {str(conf): ingress.file_record(conf)},
+                "units": dict.fromkeys(ingress.FIREWALL_UNITS, False),
+                "ufw": False, "table": "", "policies": {},
+            }))
+            calls = []
+
+            def run(*args, **kwargs):
+                calls.append(args)
+                if args[0] == "/bin/sh":
+                    return "yes\0"
+                if args[:2] == ("systemctl", "show"):
+                    return "LoadState=loaded\nActiveState=active\n"
+                return "Status: inactive" if args == ("ufw", "status") else ""
+
+            with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run", run):
+                with self.assertRaisesRegex(ValueError, "MANAGE_BUILTINS"):
+                    ingress.main("--restore", root)
+            self.assertIn(("nft", "-f", "-"), calls)
+            self.assertFalse(any(cmd[-1] == "ufw.service" and "stop" in cmd for cmd in calls))
+            self.assertFalse(any(cmd[0] == "/lib/ufw/ufw-init" for cmd in calls))
+
+    def test_hung_systemd_ufw_job_is_killed_before_replaying_kernel_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "etc/ufw/ufw.conf"
+            conf.parent.mkdir(parents=True)
+            conf.write_bytes(b"ENABLED=no\n")
+            (root / "firewall.json").write_text(json.dumps({
+                "files": {str(conf): ingress.file_record(conf)},
+                "units": dict.fromkeys(ingress.FIREWALL_UNITS, False),
+                "ufw": False, "table": "", "policies": {},
+            }))
+            calls = []
+
+            def run(*args, **kwargs):
+                calls.append(args)
+                if args[:2] == ("systemctl", "show"):
+                    return ("LoadState=loaded\nActiveState=active" if args[-1] == "ufw.service"
+                            else "LoadState=not-found\nActiveState=inactive")
+                if "stop" in args:
+                    raise subprocess.CalledProcessError(124, args)
+                if args[0] == "/bin/sh":
+                    return "no\0"
+                return "Status: inactive" if args == ("ufw", "status") else ""
+
+            with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run", run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ingress.main("--restore", root)
+            kill = next(i for i, args in enumerate(calls) if "kill" in args and args[-1] == "ufw.service")
+            self.assertLess(kill, calls.index(("nft", "-f", "-")))
+
+    def test_snapshot_uses_effective_ufw_configuration_before_any_firewall_operation(self):
+        shell = shutil.which("sh")
+        if not shell or not Path(shell).is_file():
+            self.skipTest("a POSIX shell is required for UFW configuration files")
+        for base, override, unsafe in (
+            ("no", 'choice=yes\nMANAGE_BUILTINS="$choice"', True),
+            ("yes", 'export MANAGE_BUILTINS="no"', False),
+        ):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                conf = root / "etc/ufw/ufw.conf"
+                defaults = root / "etc/default/ufw"
+                for path, content in ((defaults, "MANAGE_BUILTINS=" + base), (conf, override)):
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes((content + "\n").encode())
+                commands = []
+
+                def run(*args, **kwargs):
+                    if args[0] == "/bin/sh":
+                        return subprocess.check_output([shell, *args[1:]], text=True)
+                    commands.append(args[0])
+                    if args[:2] == ("systemctl", "show"):
+                        return "LoadState=loaded\nActiveState=inactive\n"
+                    if args[0] == "iptables":
+                        return "-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P FORWARD DROP\n"
+                    if args == ("ufw", "status"):
+                        return "Status: inactive"
+                    return ""
+
+                with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(ingress, "run", run):
+                    if unsafe:
+                        with self.assertRaisesRegex(ValueError, "MANAGE_BUILTINS"):
+                            ingress.save_firewall(root)
+                        self.assertEqual(commands, [])
+                    else:
+                        ingress.save_firewall(root)
+                self.assertEqual((root / "firewall.json").exists(), not unsafe)
+
+    def test_hanging_rollback_commands_leave_time_for_file_and_kernel_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            conf = root / "etc/ufw/ufw.conf"
+            conf.parent.mkdir(parents=True)
+            conf.write_bytes(b"ENABLED=no\n")
+            old = ingress.file_record(conf)
+            conf.write_bytes(b"ENABLED=yes\n")
+            (root / "firewall.json").write_text(json.dumps({
+                "files": {str(conf): old}, "units": dict.fromkeys(ingress.FIREWALL_UNITS, False),
+                "ufw": False, "table": "table inet setup_vps { }",
+                "policies": {"iptables": {"INPUT": "ACCEPT"}}, "ufw_filter": {},
+            }))
+            for busy in ("systemctl", "/lib/ufw/ufw-init", "iptables"):
+                with self.subTest(busy=busy):
+                    conf.write_bytes(b"ENABLED=yes\n")
+                    seen = []
+
+                    def execute(argv, **kwargs):
+                        args = list(argv)
+                        bounded = any(Path(str(v)).name == "timeout" for v in args[:1])
+                        if bounded:
+                            # A hook child may ignore TERM after its parent exits.
+                            self.assertIn("--signal=KILL", args)
+                            args = args[3:]
+                        seen.append(args[0])
+                        if args[0] == busy:
+                            self.assertTrue(bounded, f"{busy} would block the rollback indefinitely")
+                            raise subprocess.CalledProcessError(124, args)
+                        if args[:2] == ["systemctl", "show"]:
+                            out = "LoadState=loaded\nActiveState=inactive\n"
+                        elif args[0] == "/bin/sh":
+                            out = "no\0"
+                        else:
+                            out = "Status: inactive" if args == ["ufw", "status"] else ""
+                        return subprocess.CompletedProcess(args, 0, out)
+
+                    with patch.object(ingress, "RECOVERY_ROOT", root), patch.object(subprocess, "run", execute):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            ingress.main("--restore", root)
+                    self.assertEqual(conf.read_bytes(), b"ENABLED=no\n")
+                    self.assertIn("nft", seen)
+                    self.assertIn("iptables", seen)
+
     def test_ufw_failure_still_restores_the_ssh_firewall_and_can_be_retried(self):
         for active in (True, False):
             with self.subTest(active=active), tempfile.TemporaryDirectory() as directory:
@@ -25,6 +184,8 @@ class RecoveryTests(unittest.TestCase):
                 state = {"table": "new port only", "input": "DROP", "fail": True}
 
                 def run(*args, data=None):
+                    if args[0] == "/bin/sh":
+                        return "no\0"
                     if args[:2] == ("systemctl", "show"):
                         return "LoadState=not-found\nActiveState=inactive\n"
                     if args == ("ufw", "--force", "enable"):
@@ -68,6 +229,8 @@ class RecoveryTests(unittest.TestCase):
             transactions = []
 
             def run(*args, data=None):
+                if args[0] == "/bin/sh":
+                    return "no\0"
                 if args == ("iptables", "-w", "-S"):
                     return live
                 if args[:2] == ("systemctl", "show"):
@@ -125,7 +288,7 @@ class RecoveryTests(unittest.TestCase):
 
             def run(*args, data=None):
                 if args[0] in ("sh", "/bin/sh"):
-                    return "/etc/ufw/network.conf"
+                    return "no\0/etc/ufw/network.conf"
                 if args[:2] == ("systemctl", "show"):
                     return "LoadState=not-found\nActiveState=inactive\n"
                 if args == ("iptables", "-w", "-S"):
@@ -162,6 +325,8 @@ class RecoveryTests(unittest.TestCase):
 
             def run(*args, data=None):
                 calls.append(args)
+                if args[0] == "/bin/sh":
+                    return "no\0"
                 if args == ("iptables", "-w", "-S"):
                     return "-P INPUT ACCEPT\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n"
                 if args[:3] == ("iptables", "-w", "-P"):
@@ -217,6 +382,8 @@ class RecoveryTests(unittest.TestCase):
             live = {"ufw": True, "unit": True}
 
             def run(*args, data=None):
+                if args[0] == "/bin/sh":
+                    return "no\0"
                 if args == ("iptables", "-w", "-S"):
                     return "-P INPUT ACCEPT\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n"
                 if args[:3] == ("iptables", "-w", "-P"):
@@ -261,15 +428,14 @@ class RecoveryTests(unittest.TestCase):
             defaults = Path(directory) / "default-ufw"
             defaults.write_text("IPV6=no\n")
             calls = []
-            with (
-                patch.object(ingress, "Path", return_value=defaults),
-                patch.object(ingress, "ufw_files", return_value=[]),
-                patch.object(ingress, "replace", side_effect=lambda p, c, *rest: p.write_text(c)),
-                patch.object(ingress, "CONFIG", Path(directory) / "rules"),
-                patch.object(ingress, "SNAPSHOT", Path(directory) / "active"),
-                patch.object(ingress, "run", side_effect=lambda *args, **kw: calls.append((args, defaults.read_text())) or ""),
-                patch.object(ingress, "verify"),
-            ):
+            with patch.object(ingress, "Path", return_value=defaults), \
+                    patch.object(ingress, "ufw_files", return_value=[]), \
+                    patch.object(ingress, "ufw_settings"), \
+                    patch.object(ingress, "replace", side_effect=lambda p, c, *rest: p.write_text(c)), \
+                    patch.object(ingress, "CONFIG", Path(directory) / "rules"), \
+                    patch.object(ingress, "SNAPSHOT", Path(directory) / "active"), \
+                    patch.object(ingress, "run", side_effect=lambda *args, **kw: calls.append((args, defaults.read_text())) or ""), \
+                    patch.object(ingress, "verify"):
                 ingress.apply(22001, set(), True)
             sequence = [args for args, _ in calls]
             allow = ("ufw", "prepend", "allow", "22001/tcp")

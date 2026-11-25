@@ -8,16 +8,19 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from urllib.parse import quote, urlencode
 
 from panel_api import DuplicateClientEmail, Panel, check_xray_config
-from vps_ports import DATA, PROJECT, Stack, atomic, manage, parse_port, reserved
+from vps_ports import DATA, PROJECT, Stack, atomic, finish, manage, parse_port, reserved
 
 NAME = "trojan-connection"
+ROUTE_JOURNAL = "trojan-routes-transaction.json"
 STANDARD_OUTBOUNDS = (("direct", "freedom"), ("blocked", "blackhole"))
 RULE_METADATA = {"type", "outboundTag", "enabled", "comment", "ruleTag", "domainMatcher"}
 BLOCK_VALUES = {
@@ -163,6 +166,14 @@ def client_link(row, owner):
     return f"trojan://{password}@{host}:{row['port']}?{urlencode(params)}#{name}"
 
 
+class RoutingConflict(RuntimeError):
+    """The guarded template update matched no row."""
+
+
+class InboundRollbackError(RuntimeError):
+    """The enabled state of the inbound is uncertain."""
+
+
 class Server:
     def __init__(self, stack):
         self.stack = stack
@@ -232,6 +243,24 @@ class Server:
             raise ValueError("3x-ui не подтвердила название созданного подключения.")
         return result
 
+    def disable_owned(self, row, owner):
+        # setEnable takes only a numeric ID. Guard the compensating write in PostgreSQL
+        # so deletion, ID reuse or a changed client binding cannot disable another inbound.
+        result = self.sql(
+            """
+            UPDATE inbounds SET enable = FALSE
+            WHERE id = :id AND port = :port AND tag = :'tag' AND protocol = 'trojan'
+              AND COALESCE(node_id, 0) = 0
+              AND EXISTS (SELECT 1 FROM client_inbounds ci JOIN clients c ON c.id = ci.client_id
+                          WHERE ci.inbound_id = inbounds.id AND c.email = :'email')
+            RETURNING 1;
+            """,
+            "-v", f"id={int(row['id'])}", "-v", f"port={int(row['port'])}",
+            "-v", "tag=" + owner["tag"], "-v", "email=" + owner["email"],
+        )
+        if result != "1":
+            raise ValueError("Изменился вход Trojan или привязка его клиента.")
+
     def connection(self, port, owner):
         # Read just this client from the panel's authoritative PostgreSQL records.
         raw = self.sql(
@@ -284,7 +313,7 @@ class Server:
             RETURNING 1;
         """)
         if result != "1":
-            raise RuntimeError(
+            raise RoutingConflict(
                 "Шаблон Xray изменился. Проверьте маршруты в панели и повторите команду."
             )
 
@@ -319,27 +348,89 @@ class Server:
             time.sleep(0.5)
 
 
-def apply_routes(panel, server, original, desired):
-    changed = original["routing"]["rules"] != desired["routing"]["rules"]
-    if changed:
-        server.replace_rules(original, desired["routing"]["rules"])
-    elif server.routes_active():
+def panel_template(panel):
+    settings = panel.request("panel/api/xray/", {})
+    return (json.loads(settings) if isinstance(settings, str) else settings)["xraySetting"]
+
+
+def restore_rules(panel, server, applied, before):
+    try:
+        server.replace_rules(applied, before)
         return
+    except RoutingConflict:
+        current = panel_template(panel)
+
+    rules = list(current["routing"]["rules"])
+    if rules == before:
+        return
+    # required_rules only extends an existing row or appends a new one. Preserve
+    # other edits and the current order; an edited or ambiguous row needs review.
+    for index, rule in enumerate(applied["routing"]["rules"]):
+        if index < len(before) and before[index] == rule:
+            continue
+        if rules.count(rule) != 1:
+            raise RoutingConflict("Изменённое правило Xray нельзя однозначно восстановить.")
+        position = rules.index(rule)
+        if index < len(before):
+            rules[position] = before[index]
+        else:
+            del rules[position]
+    server.replace_rules(current, rules)
+
+
+@contextmanager
+def apply_routes(panel, server, original, desired, row, already_published):
+    before, after = original["routing"]["rules"], desired["routing"]["rules"]
+    changed = before != after
+    path = DATA / ROUTE_JOURNAL
+    pending = json.loads(path.read_bytes()) if path.exists() else None
+    inbound = [row["id"], row["port"], row["tag"]]
+    disable_on_failure = not row["enable"]
+    undo = None
+    if changed:
+        record = {
+            "inbound": inbound, "disable_on_failure": disable_on_failure,
+            "before": before, "after": after,
+        }
+        atomic(path, json.dumps(record).encode())
+        try:
+            server.replace_rules(original, after)
+        except RoutingConflict:
+            finish(path)
+            raise
+        undo = before
+    elif (
+        pending and pending["inbound"] == inbound and pending["after"] == after
+        and not (already_published and row["enable"])
+    ):
+        # Resume the same uncommitted change. A live, published row may already have committed.
+        undo = pending["before"]
+        disable_on_failure = disable_on_failure or pending["disable_on_failure"]
     restart = "panel/api/server/restartXrayService"
     try:
-        panel.request(restart, {})
-        if not server.routes_active():
-            raise RuntimeError("Xray не применил базовые правила маршрутизации.")
+        if changed or not server.routes_active():
+            panel.request(restart, {})
+            if not server.routes_active():
+                raise RuntimeError("Xray не применил базовые правила маршрутизации.")
+        yield disable_on_failure
+    except InboundRollbackError:
+        # The inbound may still accept traffic under this policy. Keep the journal for retry.
+        raise
     except (Exception, KeyboardInterrupt) as failure:
-        if changed:
+        if undo is not None:
             try:
-                server.replace_rules(desired, original["routing"]["rules"])
+                restore_rules(panel, server, desired, undo)
                 panel.request(restart, {})
+                finish(path)
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as rollback:
                 raise RuntimeError(
                     f"{failure}. Проверьте маршруты в 3x-ui: не удалось подтвердить откат ({rollback})."
                 ) from failure
         raise
+    else:
+        # A successful create on any port now relies on the shared routing policy.
+        if path.exists():
+            finish(path)
 
 
 def available_name(base, occupied):
@@ -371,7 +462,7 @@ def add_named_inbound(panel, server, spec, owner):
                 raise
 
 
-def create(port, owner, panel, server, publish, *, allow_resume=True):
+def create(port, owner, panel, server, publish, *, allow_resume=True, already_published=False):
     rows = panel.request("panel/api/inbounds/list/slim") or []
     local = [r for r in rows if not r.get("nodeId")]
     collision = [r for r in local if r["port"] == port or r["tag"] == owner["tag"]]
@@ -383,8 +474,7 @@ def create(port, owner, panel, server, publish, *, allow_resume=True):
         or collision[0]["protocol"] != "trojan"
     ):
         raise ValueError(f"Порт {port}/tcp или тег подключения уже занят в 3x-ui.")
-    settings = panel.request("panel/api/xray/", {})
-    template = (json.loads(settings) if isinstance(settings, str) else settings)["xraySetting"]
+    template = panel_template(panel)
     if any(
         r.get("tag") == owner["tag"] or str(r.get("port")) == str(port)
         for r in template.get("inbounds", [])
@@ -406,7 +496,6 @@ def create(port, owner, panel, server, publish, *, allow_resume=True):
         server.check_config({**desired, "inbounds": [*desired.get("inbounds", []), inbound]})
     elif desired != template:
         server.check_config(desired)
-    apply_routes(panel, server, template, desired)
     if collision:
         row = collision[0]
     else:
@@ -418,26 +507,27 @@ def create(port, owner, panel, server, publish, *, allow_resume=True):
         row["remark"] = server.claim_remark(row, name)
     enable_path = f"panel/api/inbounds/setEnable/{int(row['id'])}"
     was_disabled = not row["enable"]
-    try:
-        if was_disabled:
-            panel.request(enable_path, {"enable": True})
-        if not server.listening(port):
-            panel.request("panel/api/server/restartXrayService", {})
-        server.wait_listening(port)
-        link = client_link(server.connection(port, owner), owner)
-        publish()
-        server.wait_listening(port)
-        return link
-    except (Exception, KeyboardInterrupt) as failure:
-        if was_disabled:
-            try:
-                panel.request(enable_path, {"enable": False})
-            except (OSError, RuntimeError, ValueError, KeyboardInterrupt):
-                raise RuntimeError(
-                    f"{failure}. Не удалось подтвердить отключение входа {port}/tcp. "
-                    "Проверьте его в 3x-ui и повторите создание."
-                ) from failure
-        raise
+    with apply_routes(panel, server, template, desired, row, already_published) as disable_on_failure:
+        try:
+            if was_disabled:
+                panel.request(enable_path, {"enable": True})
+            if not server.listening(port):
+                panel.request("panel/api/server/restartXrayService", {})
+            server.wait_listening(port)
+            link = client_link(server.connection(port, owner), owner)
+            publish()
+            return link
+        except (Exception, KeyboardInterrupt) as failure:
+            if disable_on_failure:
+                try:
+                    server.disable_owned(row, owner)
+                    panel.request("panel/api/server/restartXrayService", {})
+                except (OSError, RuntimeError, ValueError, KeyboardInterrupt):
+                    raise InboundRollbackError(
+                        f"{failure}. Не удалось подтвердить отключение входа {port}/tcp. "
+                        f"Проверьте его в 3x-ui и повторите vps-trojan create {port}."
+                    ) from failure
+            raise
 
 
 def saved_owner(data, port, creating, address=None):
@@ -517,7 +607,8 @@ def main(argv=None):
             if port in reserved(roles):
                 raise ValueError("Порт занят SSH, веб-панелью или подписками.")
             published = manage(PROJECT, DATA, stack, "list")
-            if (port, "tcp") not in published:
+            already_published = (port, "tcp") in published
+            if not already_published:
                 stack.free((port, "tcp"))
             login = (DATA / "username").read_text().strip()
             panel = Panel(
@@ -531,13 +622,23 @@ def main(argv=None):
                 owner,
                 panel,
                 server,
-                lambda: manage(PROJECT, DATA, stack, "add", (port, "tcp")),
+                lambda: manage(
+                    PROJECT, DATA, stack, "add", (port, "tcp"),
+                    verify_ready=lambda: server.wait_listening(port),
+                ),
                 allow_resume=args.port is not None,
+                already_published=already_published,
             )
     display(link)
 
 
 if __name__ == "__main__":
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, interrupted)
     try:
         main()
     except KeyboardInterrupt:

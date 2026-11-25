@@ -3,9 +3,12 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from http.client import NotConnected
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
@@ -25,6 +28,10 @@ class PanelFixture:
         self.records = {}
         self.links = {}
         self.posts = []
+
+    @contextmanager
+    def connection(self):
+        yield self.request
 
     def request(self, path, body=None):
         if path == "panel/api/inbounds/options":
@@ -57,9 +64,35 @@ class PanelFixture:
             self.records[unquote(encoded)][1].extend(body["inboundIds"])
 
 
+class PinFixture:
+    def __init__(self, panel):
+        self.panel = panel
+        self.held = {}
+        self.acquire_count = 0
+
+    def generation(self):
+        return "a" * 64, "current"
+
+    def recover(self):
+        pass
+
+    def acquire(self, client, generation):
+        name = client["email"]
+        if self.panel.records[name][0]["id"] != client["id"]:
+            raise RuntimeError("Запись изменилась.")
+        self.acquire_count += 1
+        token = self.acquire_count
+        self.held[token] = name
+        return token
+
+    def release(self, token):
+        self.held.pop(token, None)
+
+
 class ClientCommands(unittest.TestCase):
     def setUp(self):
         self.panel = PanelFixture()
+        self.pins = PinFixture(self.panel)
         self.output = io.StringIO()
         display = patch.object(cli, "display")
         self.display = display.start()
@@ -67,7 +100,7 @@ class ClientCommands(unittest.TestCase):
 
     def run_cli(self, action, name=None, ports=None, answers=()):
         with redirect_stdout(self.output), patch("builtins.input", side_effect=answers):
-            return cli.run(self.panel, "192.0.2.10", action, name, ports)
+            return cli.run(self.panel, "192.0.2.10", action, name, ports, pins=self.pins)
 
     def test_add_selects_manual_mixed_inbounds_and_unique_name(self):
         self.panel.records["PHONE"] = ({"email": "PHONE", "id": 1, "enable": False}, [])
@@ -111,6 +144,92 @@ class ClientCommands(unittest.TestCase):
         self.run_cli("attach", name, "25443")
         self.assertEqual(self.panel.posts, [("work%2Bphone%231/attach", {"inboundIds": [9]})])
         self.assertEqual(self.panel.records[name], (original, [5, 9]))
+
+    def test_attach_never_grants_the_target_inbound_to_a_reused_name(self):
+        original = {"email": "phone", "id": 1, "subId": "original"}
+        self.panel.records["phone"] = (original, [5])
+        native = self.panel.request
+
+        def reuse_name(path, body=None):
+            result = native(path, body)
+            if path.endswith("/get/phone") and self.panel.records["phone"][0]["id"] == 1:
+                self.panel.records["renamed"] = (dict(original, email="renamed"), [5])
+                self.panel.records["phone"] = ({"email": "phone", "id": 8, "subId": "other"}, [])
+            return result
+
+        self.panel.request = reuse_name
+        with self.assertRaisesRegex(RuntimeError, "изменилась"):
+            self.run_cli("attach", "phone", "25443")
+        self.assertEqual(self.panel.records["phone"][1], [])
+        self.display.assert_not_called()
+
+    def test_name_reassigned_after_socket_check_is_refused_before_post(self):
+        self.panel.records["phone"] = ({"email": "phone", "id": 7}, [])
+        acquire = self.pins.acquire
+
+        def raced(client, generation):
+            self.panel.records["phone"] = ({"email": "phone", "id": 8}, [])
+            return acquire(client, generation)
+
+        with patch.object(self.pins, "acquire", side_effect=raced):
+            with self.assertRaisesRegex(RuntimeError, "изменилась"):
+                self.run_cli("attach", "phone", "24443")
+        self.assertEqual(self.panel.posts, [])
+        self.assertEqual(self.panel.records["phone"][1], [])
+
+    def test_attach_holds_identity_until_every_write_is_acknowledged(self):
+        self.panel.records["phone"] = ({"email": "phone", "id": 7}, [])
+        native = self.panel.request
+
+        def write(path, body=None):
+            if body is not None:
+                self.assertEqual(list(self.pins.held.values()), ["phone"])
+            return native(path, body)
+
+        self.panel.request = write
+        self.run_cli("attach", "phone", "24443,25443")
+        self.assertEqual(self.panel.records["phone"][1], [5, 9])
+        self.assertEqual(self.pins.held, {})
+
+    def test_lost_attach_reply_keeps_pin_even_after_readback_and_successful_retry(self):
+        self.panel.records["phone"] = ({"email": "phone", "id": 7}, [])
+        native = self.panel.request
+
+        def lose_reply(path, body=None):
+            result = native(path, body)
+            if body is not None:
+                raise TimeoutError()
+            return result
+
+        self.panel.request = lose_reply
+        self.run_cli("attach", "phone", "24443")
+        self.panel.request = native
+        self.run_cli("attach", "phone", "24443,25443")
+        self.assertEqual(self.panel.records["phone"][1], [5, 9])
+        self.assertEqual(list(self.pins.held.values()), ["phone"])
+
+    def test_completed_rejection_releases_pin_and_reports_partial_result(self):
+        self.panel.records["phone"] = ({"email": "phone", "id": 7}, [])
+        native = self.panel.request
+
+        def reject(path, body=None):
+            if body and body["inboundIds"] == [9]:
+                raise cli.PanelRejected("3x-ui rejected attach")
+            return native(path, body)
+
+        self.panel.request = reject
+        with self.assertRaisesRegex(RuntimeError, "Подтверждённые порты: 24443"):
+            self.run_cli("attach", "phone", "24443,25443")
+        self.assertEqual(self.panel.records["phone"][1], [5])
+        self.assertEqual(self.pins.held, {})
+
+    def test_restarted_panel_before_identity_pin_receives_no_write(self):
+        self.panel.records["phone"] = ({"email": "phone", "id": 7}, [])
+        with patch.object(self.pins, "generation", side_effect=[("a", "1"), ("a", "2")]):
+            with self.assertRaisesRegex(RuntimeError, "перезапустился"):
+                self.run_cli("attach", "phone", "24443")
+        self.assertEqual(self.panel.posts, [])
+        self.assertEqual(self.pins.held, {})
 
     def test_partial_create_reports_confirmed_and_missing_ports_then_attach_resumes(self):
         native = self.panel.request
@@ -179,6 +298,7 @@ class ClientCommands(unittest.TestCase):
             stack.return_value.settings.return_value = "/local/"
             ctx.enter_context(patch.object(cli.getpass, "getpass", return_value="fixture-password"))
             panel = ctx.enter_context(patch.object(cli, "Panel", return_value=self.panel))
+            ctx.enter_context(patch.object(cli, "ClientAttachPins", return_value=self.pins))
             ctx.enter_context(redirect_stdout(self.output))
             cli.main(["add", "24443", "phone"])
             cli.main(["attach", "phone", "--ports", "25443"])
@@ -300,6 +420,83 @@ class ClientCommands(unittest.TestCase):
         self.run_cli("show", "phone", "30443")
         self.display.assert_not_called()
         self.assertIn("vps-client show phone", self.output.getvalue())
+
+
+class GuardedPanelConnection(unittest.TestCase):
+    def test_authenticated_socket_never_follows_redirects_or_reconnects_to_a_new_process(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def handle_request(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                requests.append((self.path, self.client_address, self.headers))
+                data = b"" if self.path == "/redirect" else json.dumps({"success": True, "obj": "token"}).encode()
+                self.send_response(307 if self.path == "/redirect" else 200)
+                if self.path == "/redirect":
+                    self.send_header("Location", "/elsewhere")
+                if self.path == "/login":
+                    self.send_header("Set-Cookie", "session=fixture; Path=/")
+                if self.path in {"/close", "/redirect"}:
+                    self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_GET = handle_request
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            worker.start()
+            try:
+                panel = cli.Panel(f"http://127.0.0.1:{server.server_port}", "fixture", "pass")
+                with panel.connection() as send:
+                    send("get")
+                    send("attach", {"inboundIds": [9]})
+                    self.assertEqual(requests[-2][1], requests[-1][1])
+                    self.assertEqual(requests[-1][2]["Cookie"], "session=fixture")
+                    self.assertEqual(requests[-1][2]["X-CSRF-Token"], "token")
+                    with self.assertRaises(OSError):
+                        send("redirect", {})
+                with panel.connection() as send:
+                    send("close")
+                    with self.assertRaises(NotConnected):
+                        send("retry", {})
+                self.assertNotIn("/elsewhere", [path for path, _, _ in requests])
+                self.assertNotIn("/retry", [path for path, _, _ in requests])
+            finally:
+                server.shutdown()
+                worker.join()
+
+
+class AttachPinRecovery(unittest.TestCase):
+    def test_removes_only_pins_of_exited_panel_processes(self):
+        current, restarted, removed = (letter * 64 for letter in "abc")
+        generations = {current: "first", restarted: "second"}
+        released = []
+        stack = Mock()
+        pins = cli.ClientAttachPins(stack)
+
+        def sql(query, **values):
+            if not values:
+                return "\n".join(f"{container}|first" for container in (current, restarted, removed))
+            released.append((values["container"], values["started"]))
+
+        def docker(args):
+            if args[1] == "ps":
+                container = args[-1].split("=")[1]
+                return container if container in generations else ""
+            self.assertEqual(args[1], "inspect")
+            return generations[args[-1]]
+
+        stack.run.side_effect = docker
+        with patch.object(pins, "sql", side_effect=sql), redirect_stdout(io.StringIO()):
+            pins.recover()
+        self.assertEqual(released, [(restarted, "first"), (removed, "first")])
 
 
 class ShareLinks(unittest.TestCase):

@@ -40,11 +40,9 @@ class ReceiptTests(unittest.TestCase):
 
     def run_wizard(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        with (
-            patch.object(sys, "argv", ["setup_vps.py", *args]),
-            redirect_stdout(out),
-            redirect_stderr(err),
-        ):
+        with patch.object(sys, "argv", ["setup_vps.py", *args]), \
+                redirect_stdout(out), \
+                redirect_stderr(err):
             code = setup_vps.main()
         self.assertEqual(code, 0, err.getvalue())
         return out.getvalue()
@@ -65,13 +63,11 @@ class ReceiptTests(unittest.TestCase):
             "port": ["27481"],
             "localforward": ["18240 127.0.0.1:23170"],
         }
-        with (
-            patch.object(setup_vps, "ssh_config", return_value=effective),
-            patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"),
-            patch.object(setup_vps, "check_key", return_value=True),
-            patch.object(setup_vps, "check_private_panel", return_value=None),
-            patch.object(setup_vps, "verify_tunnel"),
-        ):
+        with patch.object(setup_vps, "ssh_config", return_value=effective), \
+                patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(setup_vps, "check_key", return_value=True), \
+                patch.object(setup_vps, "check_private_panel", return_value=None), \
+                patch.object(setup_vps, "verify_tunnel"):
             installed = self.run_wizard("203.0.113.10", "--alias", "my-vps")
 
         report = self.run_wizard("--credentials-by-alias", "MY-VPS")
@@ -109,6 +105,67 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("http://127.0.0.1:18240/team/desk/", report)
         self.assertIn("vpsuser@203.0.113.10", report)
         self.assertNotIn("1. Подключитесь", report)
+
+    def test_install_accepts_mixed_case_and_internal_lock_names(self):
+        self.state.update(ports=self.ports, cutover=True, os_update_boot="updated-boot")
+        effective = {"hostname": [self.state["host"]], "user": ["vpsuser"], "port": ["27481"],
+                     "localforward": ["18240 127.0.0.1:23170"]}
+        for alias in ("Test-VPS", "ssh-config", "known-hosts"):
+            statepath = self.state_path.with_name(alias + ".state")
+            setup_vps.save_state(statepath, self.state)
+            def key(*_args, **_kwargs):
+                with setup_vps.lock_file(statepath.parent / "known-hosts.lock"):
+                    return "ssh-ed25519 AAAA"
+            with self.subTest(alias=alias), \
+                    patch.object(setup_vps, "ssh_config", side_effect=[{"hostname": [alias.lower()]}, effective]), \
+                    patch.object(setup_vps, "public_key", side_effect=key), \
+                    patch.object(setup_vps, "check_key", return_value=True), \
+                    patch.object(setup_vps, "check_private_panel", return_value=None), \
+                    patch.object(setup_vps, "verify_tunnel"):
+                self.run_wizard(self.state["host"], "--alias", alias)
+                self.assertTrue(setup_vps.read_state(statepath)["verified"])
+                self.run_wizard("--rollback-local", "--alias", alias)
+                self.assertFalse(statepath.exists())
+
+    def test_tunnel_requires_a_token_directly_at_the_saved_path(self):
+        paths = []
+        responses = {}
+        class Panel(BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                status, body = responses[self.path]
+                self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", "/other")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Panel) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+            worker.start()
+            try:
+                valid = b'{"success":true,"obj":"fixture-token"}'
+                responses["/other"] = (200, valid)
+                for status, body, accepted in ((302, b"", False), (200, b'{"success":"false"}', False),
+                        (200, b'{"success":true}', False), (200, b'{"success":true,"obj":false}', False),
+                        (200, valid + b" " * 8192, False), (200, valid, True)):
+                    route = "/team/csrf-token"
+                    responses[route] = (status, body)
+                    paths.clear()
+                    process = MagicMock(stdin=io.BytesIO(), stdout=io.BytesIO(b"SETUPVPS_TUNNEL_READY\n"))
+                    with self.subTest(status=status, size=len(body)), patch.object(setup_vps.subprocess, "Popen", return_value=process):
+                        if accepted:
+                            setup_vps.verify_tunnel("sample", {"local": server.server_port}, "/team/")
+                        else:
+                            with self.assertRaises(ValueError):
+                                setup_vps.verify_tunnel("sample", {"local": server.server_port}, "/team/")
+                        self.assertEqual(paths, [route])
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_interrupted_before_ports_can_show_passwords_without_a_registered_key(self):
         self.state["layout"] = 3
@@ -179,7 +236,8 @@ class ReceiptTests(unittest.TestCase):
         def run_probe(expected):
             self.assertEqual(session.stdin.getvalue(), (self.state["root"] + "\n").encode())
             root_command = shlex.split(ssh.call_args.args[0][-1])[-1]
-            source, port = shlex.split(root_command)[-2:]
+            source, action, port = shlex.split(root_command)[-3:]
+            self.assertEqual(action, "--legacy-path")
             self.assertEqual(int(port), self.ports["panel"])
             output = io.StringIO()
 
@@ -188,16 +246,14 @@ class ReceiptTests(unittest.TestCase):
                     raise FileNotFoundError(command[0])
                 return (remote_path + "\n").encode()
 
-            with (
-                patch.object(sys, "argv", ["-c", port]),
-                patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(expected))),
-                patch.object(subprocess, "check_output", side_effect=lookup),
-                patch.object(signal, "alarm", create=True),
-                patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}),
-                redirect_stdout(output),
-            ):
+            with patch.object(sys, "argv", ["-c", action, port]), \
+                    patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(expected))), \
+                    patch.object(subprocess, "check_output", side_effect=lookup), \
+                    patch.object(signal, "alarm", create=True), \
+                    patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}), \
+                    redirect_stdout(output):
                 try:
-                    exec(source, {})
+                    exec(source, {"__name__": "__main__"})
                 except SystemExit as exc:
                     session.returncode = exc.code
             self.probe_output = output.getvalue()
@@ -212,19 +268,18 @@ class ReceiptTests(unittest.TestCase):
         if supplied is not None:
             argv.extend(["--panel-path", supplied])
         out, err = io.StringIO(), io.StringIO()
-        with (
-            patch.object(sys, "argv", argv),
-            patch.object(setup_vps, "ssh_config", return_value=effective),
-            patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"),
-            patch.object(setup_vps.subprocess, "Popen", return_value=session) as ssh,
-            patch.object(setup_vps, "check_key", return_value=True),
-            patch.object(setup_vps, "provision") as provision,
-            patch.object(setup_vps, "update_configured_system",
-                         side_effect=lambda h, i, t, s, p, log: s.update(os_update_boot="boot")) as update,
-            patch.object(setup_vps, "check_private_panel", return_value=None),
-            patch.object(setup_vps, "verify_tunnel", side_effect=tunnel_error),
-            redirect_stdout(out), redirect_stderr(err),
-        ):
+        with patch.object(sys, "argv", argv), \
+                patch.object(setup_vps, "ssh_config", return_value=effective), \
+                patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(setup_vps.subprocess, "Popen", return_value=session) as ssh, \
+                patch.object(setup_vps, "check_key", return_value=True), \
+                patch.object(setup_vps, "provision") as provision, \
+                patch.object(setup_vps, "update_configured_system",
+                             side_effect=lambda h, i, t, s, p, log: s.update(os_update_boot="boot")) as update, \
+                patch.object(setup_vps, "check_private_panel", return_value=None), \
+                patch.object(setup_vps, "verify_tunnel", side_effect=tunnel_error), \
+                redirect_stdout(out), \
+                redirect_stderr(err):
             self.code = setup_vps.main()
         self.sent = session.communicate
         self.ssh = ssh
@@ -321,11 +376,9 @@ class ReceiptTests(unittest.TestCase):
         def silent_ssh(*_args, **kwargs):
             return popen([sys.executable, "-c", "import time; time.sleep(1)"], **kwargs)
 
-        with (
-            patch.object(setup_vps.subprocess, "Popen", side_effect=silent_ssh),
-            patch.object(threading, "Timer", side_effect=lambda _, callback: timer(0.1, callback)),
-            self.assertRaises((TimeoutError, ValueError)) as caught,
-        ):
+        with patch.object(setup_vps.subprocess, "Popen", side_effect=silent_ssh), \
+                patch.object(threading, "Timer", side_effect=lambda _, callback: timer(0.1, callback)), \
+                self.assertRaises((TimeoutError, ValueError)) as caught:
             setup_vps.verify_legacy_panel("203.0.113.10", "fixture-key", None, self.state,
                                           "/team/desk/", subprocess.DEVNULL)
         self.assertIsInstance(caught.exception, TimeoutError)

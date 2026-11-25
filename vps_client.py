@@ -16,7 +16,7 @@ from collections import Counter
 from http.client import HTTPException
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from panel_api import DuplicateClientEmail, Panel
+from panel_api import DuplicateClientEmail, Panel, PanelRejected
 from vps_ports import DATA, PROJECT, Stack
 from vps_trojan import available_name, display
 
@@ -243,6 +243,97 @@ def saved_credentials(client):
     return {key: client[key] for key in fields if client.get(key)}
 
 
+class ClientAttachPins:
+    """Prevent the panel's email-based write from resolving to a different client."""
+
+    def __init__(self, stack):
+        self.stack = stack
+
+    def sql(self, query, **values):
+        variables = []
+        for key, value in values.items():
+            variables.extend(("-v", f"{key}={value}"))
+        return self.stack.compose(
+            "exec", "-T", "postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+            "-U", "xui", "-d", "xui", *variables, data=query.encode(),
+        )
+
+    def generation(self):
+        info = self.stack.inspect("3xui")
+        if not re.fullmatch("[a-f0-9]{64}", info["id"]) or not info["started"]:
+            raise RuntimeError("Docker не подтвердил запущенный экземпляр панели 3xui.")
+        return info["id"], info["started"]
+
+    def recover(self):
+        rows = self.sql(r"""
+            SELECT to_regclass('setup_vps.client_attach_pins') IS NOT NULL AS installed \gset
+            \if :installed
+            SELECT DISTINCT container, started FROM setup_vps.client_attach_pins;
+            \endif
+        """)
+        for row in rows.splitlines():
+            container, started = row.split("|")
+            if not re.fullmatch("[a-f0-9]{64}", container):
+                raise ValueError("Некорректный идентификатор контейнера в защите привязки.")
+            # Inspect the recorded container even if Compose now points at a replacement.
+            running = self.stack.run(
+                ["docker", "ps", "--no-trunc", "-q", "--filter", "id=" + container]
+            )
+            if running and running != container:
+                raise RuntimeError("Docker не подтвердил состояние контейнера 3xui.")
+            if running and self.stack.run(
+                ["docker", "inspect", "--format", "{{.State.StartedAt}}", container]
+            ) == started:
+                print(
+                    "После обрыва привязки имя клиента защищено до перезапуска контейнера 3xui. "
+                    "После перезапуска выполните vps-client show."
+                )
+                continue
+            self.sql(
+                "DELETE FROM setup_vps.client_attach_pins "
+                "WHERE container = :'container' AND started = :'started';",
+                container=container, started=started,
+            )
+
+    def acquire(self, client, generation):
+        if type(client.get("id")) is not int or client["id"] <= 0:
+            raise ValueError("Панель не вернула числовой идентификатор клиента.")
+        token = str(uuid.uuid4())
+        # The two referenced columns are independently unique in 3x-ui 3.11.0.
+        # Take the key lock before inserting either FK and commit it before HTTP.
+        result = self.sql(r"""
+            BEGIN;
+            SET LOCAL lock_timeout = '5s';
+            SELECT to_regclass('setup_vps.client_attach_pins') IS NULL AS initialize \gset
+            \if :initialize
+            CREATE SCHEMA IF NOT EXISTS setup_vps;
+            CREATE TABLE setup_vps.client_attach_pins (
+                token uuid PRIMARY KEY,
+                client_id bigint NOT NULL REFERENCES public.clients(id),
+                email text NOT NULL REFERENCES public.clients(email),
+                container text NOT NULL, started text NOT NULL
+            );
+            REVOKE ALL ON SCHEMA setup_vps FROM PUBLIC;
+            REVOKE ALL ON setup_vps.client_attach_pins FROM PUBLIC;
+            \endif
+            INSERT INTO setup_vps.client_attach_pins (token, client_id, email, container, started)
+            SELECT :'token'::uuid, id, email, :'container', :'started' FROM public.clients
+            WHERE id = :'id'::bigint AND email = :'email' FOR KEY SHARE RETURNING 1;
+            COMMIT;
+        """, token=token, id=client["id"], email=client["email"],
+            container=generation[0], started=generation[1],
+        )
+        if result != "1":
+            raise RuntimeError(f"Запись {client['email']} изменилась во время операции.")
+        return token
+
+    def release(self, token):
+        # A retry never releases the pin of an earlier request whose reply was lost.
+        self.sql(
+            "DELETE FROM setup_vps.client_attach_pins WHERE token = :'token'::uuid;", token=token,
+        )
+
+
 def show_links(panel, record, rows, public_address, selected=None):
     name = record["client"]["email"]
     attached = [row for row in rows if row["id"] in (record.get("inboundIds") or [])]
@@ -376,7 +467,7 @@ def add_client(panel, targets, base, occupied):
     return verified(panel, name, {"subId": client["subId"]}, targets, failed)
 
 
-def attach_client(panel, record, targets):
+def attach_client(panel, record, targets, pins):
     client = record["client"]
     name = client["email"]
     attached = set(record.get("inboundIds") or [])
@@ -389,20 +480,42 @@ def attach_client(panel, record, targets):
     if not password:
         # Let the inbound with the strictest key requirement generate the shared password first.
         pending.sort(key=lambda row: ss_key_size(row) is None)
+    path = CLIENTS + client_path(name) + "/attach"
     failed = False
-    try:
-        for row in pending:
-            panel.request(CLIENTS + client_path(name) + "/attach", {"inboundIds": [row["id"]]})
-    except API_ERRORS:
-        failed = True
+    generation = pins.generation()
+    with panel.connection() as request:
+        # The authenticated GET identifies the process on this already-open socket.
+        current = request(CLIENTS + "get/" + client_path(name))["client"]
+        if current.get("email") != name or any(
+            current.get(k) != v for k, v in saved_credentials(client).items()
+        ):
+            raise RuntimeError(f"Запись {name} изменилась во время операции. Проверьте клиента в панели.")
+        if generation != pins.generation():
+            raise RuntimeError("Контейнер 3xui перезапустился. Повторите привязку.")
+        token = pins.acquire(client, generation)
+        try:
+            for row in pending:
+                request(path, {"inboundIds": [row["id"]]})
+        except PanelRejected:
+            failed = True
+        except API_ERRORS:
+            failed = True
+            token = None
+            print(
+                f"Ответ панели потерян. Имя {name} защищено от замены до перезапуска "
+                "контейнера 3xui. После перезапуска выполните vps-client show."
+            )
+        if token is not None:
+            pins.release(token)
     return verified(panel, name, saved_credentials(client), targets, failed)
 
 
-def run(panel, public_address, action, name=None, ports=None):
+def run(panel, public_address, action, name=None, ports=None, *, pins=None):
     options = panel.request("panel/api/inbounds/options") or []
     rows = sorted(options, key=lambda row: (row["port"], row["id"]))
     clients = panel.request(CLIENTS + "list") or []
-    names = {c["email"] for c in clients}
+    listed = {c["email"]: c["id"] for c in clients}
+    names = set(listed)
     counts = Counter(i for c in clients for i in (c.get("inboundIds") or []))
     eligible = [row for row in rows if compatible(row)]
     if action == "add":
@@ -413,6 +526,8 @@ def run(panel, public_address, action, name=None, ports=None):
     else:
         name = choose_client(names, name)
         record = panel.request(CLIENTS + "get/" + client_path(name))
+        if record["client"]["email"] != name or record["client"].get("id") != listed[name]:
+            raise RuntimeError(f"Запись {name} изменилась во время выбора. Проверьте клиента в панели.")
         attached = set(record.get("inboundIds") or [])
         if action == "show":
             targets = None
@@ -427,7 +542,8 @@ def run(panel, public_address, action, name=None, ports=None):
         if not choices and attached and ports is None:
             print("Других включённых совместимых подключений нет.")
         else:
-            record = attach_client(panel, record, select_inbounds(choices, ports, counts))
+            targets = select_inbounds(choices, ports, counts)
+            record = attach_client(panel, record, targets, pins or ClientAttachPins(Stack(PROJECT)))
     show_links(panel, record, rows, public_address)
 
 
@@ -470,7 +586,8 @@ def main(argv=None):
         except BlockingIOError:
             raise ValueError("Сейчас работает установщик или другая команда VPS.") from None
         roles = json.loads((DATA / "ports.json").read_bytes())
-        base = Stack(PROJECT).settings(roles)
+        stack = Stack(PROJECT)
+        base = stack.settings(roles)
         address = (DATA / "public-ip").read_text().strip()
         login = (DATA / "username").read_text().strip()
         panel = Panel(
@@ -478,7 +595,9 @@ def main(argv=None):
             login,
             getpass.getpass(f"Пароль 3x-ui для {login}: "),
         )
-        run(panel, address, args.action, name, ports)
+        pins = ClientAttachPins(stack)
+        pins.recover()
+        run(panel, address, args.action, name, ports, pins=pins)
 
 
 if __name__ == "__main__":

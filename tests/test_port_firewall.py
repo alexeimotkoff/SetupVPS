@@ -91,6 +91,57 @@ class PortFirewallTests(unittest.TestCase):
         self.assertEqual(self.stack.recreates, [{"443/tcp"}, {"5300/udp"}])
         self.assertEqual(self.stack.allowed, {"5300/udp"})
 
+    def test_failed_listener_check_rolls_back_only_the_new_publication(self):
+        self.manage("add", (5300, "udp"))
+        before = {"443/tcp", "5300/udp"}
+        checked = []
+
+        def listener():
+            checked.append((self.stack.active.copy(), self.stack.allowed.copy()))
+            raise ValueError("Xray не открыл 5300/tcp")
+
+        with self.assertRaisesRegex(RuntimeError, "Xray не открыл"):
+            vps_ports.manage(
+                self.project, self.project, self.stack, "add", (5300, "tcp"), verify_ready=listener
+            )
+        self.assertEqual(checked, [(before | {"5300/tcp"}, before)])
+        self.assertEqual(self.stack.active, before)
+        self.assertEqual(self.stack.allowed, before)
+        self.assertEqual(self.stack.published(), before)
+        self.assertFalse((self.project / vps_ports.JOURNAL).exists())
+
+    def test_listener_failure_on_an_existing_publication_preserves_it(self):
+        def listener():
+            raise ValueError("Xray не открыл 443/tcp")
+
+        with self.assertRaisesRegex(ValueError, "Xray не открыл"):
+            vps_ports.manage(
+                self.project, self.project, self.stack, "add", (443, "tcp"), verify_ready=listener
+            )
+        self.assertEqual(self.stack.recreates, [])
+        self.assertEqual(self.stack.active, {"443/tcp"})
+        self.assertEqual(self.stack.allowed, {"443/tcp"})
+        self.assertEqual(self.stack.published(), {"443/tcp"})
+
+    def test_failure_after_journal_unlink_recovers_the_new_publication(self):
+        finish = vps_ports.finish
+        calls = []
+
+        def fail_once(journal):
+            finish(journal)
+            calls.append(journal)
+            if len(calls) == 1:
+                raise OSError("journal directory sync failed")
+
+        with patch.object(vps_ports, "finish", fail_once), self.assertRaisesRegex(
+            RuntimeError, "Прежние публикации восстановлены"
+        ):
+            self.manage("add", (5300, "tcp"))
+        self.assertEqual(self.stack.active, {"443/tcp"})
+        self.assertEqual(self.stack.allowed, {"443/tcp"})
+        self.assertEqual(self.stack.published(), {"443/tcp"})
+        self.assertFalse((self.project / vps_ports.JOURNAL).exists())
+
     def test_interrupted_add_and_remove_recover_on_list(self):
         for action, item, during in [
             ("add", (5300, "udp"), {"443/tcp"}),

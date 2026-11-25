@@ -5,12 +5,14 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import mmap
 import os
 import re
 import secrets
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from functools import partial
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import unquote
@@ -42,6 +45,8 @@ SYSTEM_UPDATE_RECORD = Path("/etc/setup-vps-os-update-v1")
 SSH_READY = Path("/etc/setup-vps-ssh-id")
 ACCESS_BOOT_UNIT = Path("/etc/systemd/system/setup-vps-access-rollback.service")
 SSH_SOCKET_DROPIN = Path("/etc/systemd/system/ssh.socket.d/zz-setup-vps.conf")
+NFT_BOOT_ORDER = Path("/etc/systemd/system/nftables.service.d/90-setup-vps-order.conf")
+NFT_PACKAGE_GUARD = Path("/run/systemd/system/nftables.service.d/90-setup-vps-apt.conf")
 INGRESS = "/usr/local/libexec/setup-vps/ingress.py"
 SPEEDTEST_HASH = {
     "amd64": "35e084567a6388631fb10cf01e5e0d6b57a67d34ede2b72ba111b3d9164c8b94",
@@ -62,6 +67,7 @@ SERVER_ASSETS = {
     "vps_trojan.py": "/usr/local/libexec/setup-vps/vps_trojan.py",
     "vps_client.py": "/usr/local/libexec/setup-vps/vps_client.py",
     "panel_api.py": "/usr/local/libexec/setup-vps/panel_api.py",
+    "vpn_security/sshd.conf": "/etc/fail2ban/filter.d/setup-vps-sshd.conf",
     "vpn_security/filter.conf": "vpn_security/filter.conf",
     "vpn_security/fail2ban.local": "vpn_security/fail2ban.local",
     "vpn_security/action.conf": "vpn_security/action.conf",
@@ -82,11 +88,15 @@ def event(**fields):
     print("SETUPVPS " + json.dumps(fields, ensure_ascii=True), flush=True)
 
 
-def command(*args, data=None, capture=False, quiet=False, check=True, label=None):
+def command(*args, data=None, capture=False, quiet=False, check=True, label=None, timeout=None, kill_after=None):
     # Command arguments can contain the panel password. Never interpolate argv into errors.
     stream = subprocess.PIPE if capture else (subprocess.DEVNULL if quiet else sys.stderr)
+    argv = [str(v) for v in args]
+    if timeout is not None:
+        stop = "--signal=KILL" if kill_after is None else f"--kill-after={kill_after}"
+        argv = ["/usr/bin/timeout", stop, str(timeout), *argv]
     p = subprocess.run(
-        [str(v) for v in args],
+        argv,
         input=data,
         stdin=subprocess.DEVNULL if data is None else None,
         stdout=stream,
@@ -496,92 +506,363 @@ def configure_access_log(panel):
     )
 
 
-def swap_active():
-    return (
-        "/swapfile"
-        in command("swapon", "--show=NAME", "--noheadings", "--raw", capture=True).splitlines()
-    )
-
-
-SWAP_LINE = "/swapfile none swap sw 0 0"
 SWAP_SIZE = 2 * 1024**3
+BUILD_RAM_WITHOUT_SWAP = 4 * 1024**3
+SWAP_PATHS = ("/swapfile", "/swapfile.setup-vps")
+PROJECT_SPACE = 1024**3
+IMAGE_BUILD_SPACE = 6 * 1024**3
+
+
+def physical_memory():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        match = re.fullmatch(r"MemTotal:\s+(\d+)\s+kB", line)
+        if match:
+            return int(match[1]) * 1024
+    raise RuntimeError("Не удалось определить объём ОЗУ по /proc/meminfo.")
+
+
+def cgroup_memory_limits():
+    ram = swap = combined = sys.maxsize
+    membership = Path("/proc/self/cgroup")
+    if not membership.is_file():
+        return ram, swap, combined
+    mounts = {}
+    mountinfo = Path("/proc/self/mountinfo")
+    if mountinfo.is_file():
+        for line in mountinfo.read_text().splitlines():
+            fields, _, fs = line.partition(" - ")
+            kind, _, options = fs.split()[:3]
+            if kind == "cgroup2" or kind == "cgroup" and "memory" in options.split(","):
+                # The kernel encodes spaces, tabs and backslashes as octal escapes.
+                base, target = (re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+                                for value in fields.split()[3:5])
+                mounts.setdefault(kind, (base, target))
+    for line in membership.read_text().splitlines():
+        hierarchy, controllers, group = line.split(":", 2)
+        unified = hierarchy == "0" and not controllers
+        if not unified and "memory" not in controllers.split(","):
+            continue
+        default = "/sys/fs/cgroup" if unified else "/sys/fs/cgroup/memory"
+        base, target = mounts.get("cgroup2" if unified else "cgroup", ("/", default))
+        root = Path(target)
+        if base != "/" and (group == base or group.startswith(base + "/")):
+            group = group[len(base):]
+        # A cgroup namespace can expose only the subtree rooted at the mount.
+        parts = group.strip("/").split("/")
+        folder = root if ".." in parts else root.joinpath(*parts)
+        while True:
+            memory_file = folder / ("memory.max" if unified else "memory.limit_in_bytes")
+            swap_file = folder / ("memory.swap.max" if unified else "memory.memsw.limit_in_bytes")
+            mem_text = memory_file.read_text().strip() if memory_file.is_file() else ""
+            swap_text = swap_file.read_text().strip() if swap_file.is_file() else ""
+            if mem_text.isdecimal():
+                ram = min(ram, int(mem_text))
+            if swap_text.isdecimal():
+                if unified:
+                    swap = min(swap, int(swap_text))
+                elif int(swap_text) < 1 << 60:
+                    # v1 reports RAM + swap and represents infinity as LONG_MAX rounded down.
+                    combined = min(combined, int(swap_text))
+            if folder == root:
+                break
+            folder = folder.parent
+    return ram, swap, combined
+
+
+def active_swaps():
+    rows = command("swapon", "--show=NAME,SIZE", "--bytes", "--noheadings", "--raw", capture=True)
+    return {name: int(size) for name, size in (line.rsplit(None, 1) for line in rows.splitlines())}
+
+
+def owned_swap_name(record):
+    name = record.get("path", "/swapfile")  # Older journals only stored the inode.
+    if name not in SWAP_PATHS:
+        raise RuntimeError("Неизвестный путь в журнале временного swap.")
+    return name
+
+
+def swap_anchor(record, path):
+    token = record.get("anchor")
+    if token is None:
+        return None
+    if not re.fullmatch("[0-9a-f]{32}", token):
+        raise RuntimeError("Повреждён журнал временного swap.")
+    anchor = path.parent / (".setup-vps-swap-" + token)
+    if anchor.is_symlink() or (anchor.exists() and
+            (not anchor.is_file() or ("inode" in record and record["inode"] != anchor.stat().st_ino))):
+        raise RuntimeError(f"Изменена контрольная ссылка временного swap: {anchor}.")
+    return anchor
+
+
+def check_swap_owner(record, path):
+    anchor = swap_anchor(record, path)
+    if path.is_file() and not path.is_symlink():
+        if anchor is not None and anchor.exists():
+            if path.samefile(anchor):
+                return
+        else:
+            st = path.stat()
+            if record.get("id") == [st.st_dev, st.st_ino]:
+                return  # A journal from before the persistent hard link was introduced.
+    raise RuntimeError(f"Изменён временный swap-файл {path}. Проверьте его владельца.")
+
+
+def planned_swap():
+    marker = DATA / "swap-owned.json"
+    minimum = SWAP_SIZE - mmap.PAGESIZE  # The swap header occupies one kernel page.
+    allocated = 0
+    own = json.loads(marker.read_text()) if marker.exists() else None
+    if own is not None:
+        name = owned_swap_name(own)
+        path = Path(name)
+        if own.get("cleanup") and not path.exists() and not path.is_symlink():
+            own = None
+    ram_limit, swap_limit, combined_limit = cgroup_memory_limits()
+    ram = min(physical_memory(), ram_limit)
+    if own is None and ram >= BUILD_RAM_WITHOUT_SWAP:
+        return
+    if ram < BUILD_RAM_WITHOUT_SWAP and min(swap_limit, combined_limit - ram) < minimum:
+        raise RuntimeError("Для сборки с ОЗУ меньше 4 ГиБ лимит swap в cgroup должен быть не меньше 2 ГиБ.")
+    active = active_swaps()
+    if own is not None:
+        if path.exists() or path.is_symlink() or not own.get("anchor"):
+            check_swap_owner(own, path)
+        if active.get(name, 0) >= minimum:
+            return name
+    if ram >= BUILD_RAM_WITHOUT_SWAP or any(size >= minimum for size in active.values()):
+        return
+    if own is not None:
+        if path.exists():
+            allocated = min(getattr(path.stat(), "st_blocks", 0) * 512, SWAP_SIZE)
+    else:
+        reserved = {fields[0] for fields in map(str.split, Path("/etc/fstab").read_text().splitlines()) if fields}
+        for name in SWAP_PATHS:
+            path = Path(name)
+            if name not in active and name not in reserved and not path.exists() and not path.is_symlink():
+                break
+        else:
+            raise RuntimeError("Пути временного swap заняты. Предоставьте не менее 2 ГиБ активного swap.")
+    if shutil.disk_usage(path.parent).free + allocated < SWAP_SIZE:
+        raise RuntimeError(f"Недостаточно места на {path.parent} для временного swap размером 2 ГиБ.")
+    return name
+
+
+def ensure_swap_names(marker, owned, path):
+    if "anchor" not in owned:
+        # Journal first. Both names are on the same subvolume and remain comparable
+        # across reboots, even when Btrfs assigns a different anonymous st_dev.
+        owned["anchor"] = uuid.uuid4().hex
+        atomic(marker, json.dumps(owned))
+    anchor = swap_anchor(owned, path)
+    if not anchor.exists():
+        if "inode" in owned:
+            raise RuntimeError(f"Пропала контрольная ссылка временного swap: {anchor}.")
+        if "id" in owned:
+            check_swap_owner(owned, path)
+            os.link(path, anchor)
+        else:
+            fd = os.open(anchor, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+    if "inode" not in owned:
+        owned["inode"] = anchor.stat().st_ino
+        sync_directory(path.parent)
+        atomic(marker, json.dumps(owned))
+    if not path.exists() and not path.is_symlink():
+        os.link(anchor, path)
+    check_swap_owner(owned, path)
+    sync_directory(path.parent)
+    if "id" in owned:
+        del owned["id"]
+        atomic(marker, json.dumps(owned))
+    return anchor
 
 
 def create_swap():
     marker = DATA / "swap-owned.json"
-    path = Path("/swapfile")
-    fstab = Path("/etc/fstab")
-    if marker.exists():
-        own = json.loads(marker.read_text())
-        if path.is_symlink() or not path.is_file():
-            raise RuntimeError("Temporary swap file changed; inspect /swapfile")
-        st = path.stat()
-        if [st.st_dev, st.st_ino] != own["id"]:
-            raise RuntimeError("Temporary swap file changed; inspect /swapfile")
-    else:
-        # swapon reports usable bytes, excluding the header page (up to 64 KiB on arm64).
-        sizes = command("swapon", "--show=SIZE", "--bytes", "--noheadings", "--raw", capture=True)
-        if sum(int(size) for size in sizes.split()) >= SWAP_SIZE - 65536:
-            return
-        if path.exists() or path.is_symlink():
-            if not swap_active():
-                raise RuntimeError(
-                    "/swapfile already exists and is not active; inspect it before building"
+    if marker.exists() and json.loads(marker.read_text()).get("cleanup"):
+        remove_swap()
+    name = planned_swap()
+    if name is None:
+        if marker.exists():
+            remove_swap()
+        return
+    path = Path(name)
+    owned = json.loads(marker.read_text()) if marker.exists() else {"path": name, "fstab": False}
+    try:
+        anchor = ensure_swap_names(marker, owned, path)
+        size = active_swaps().get(name)
+        if size is not None and size < SWAP_SIZE - mmap.PAGESIZE:
+            command("swapoff", path)
+            check_swap_owner(owned, path)
+            size = None
+        if size is None:
+            with anchor.open("r+b") as f:
+                if command("findmnt", "-n", "-o", "FSTYPE", "-T", anchor, capture=True) == "btrfs":
+                    # Btrfs only accepts NOCOW on an empty file, including after interruption.
+                    f.truncate(0)
+                    command("chattr", "+C", anchor)
+                subprocess.run(
+                    ["dd", "if=/dev/zero", "bs=1M", f"count={SWAP_SIZE // 1024**2}", "status=none"],
+                    stdout=f,
+                    check=True,
                 )
-            return
-        if any(x.split() and x.split()[0] == "/swapfile" for x in fstab.read_text().splitlines()):
-            raise RuntimeError("Existing /swapfile entry in fstab")
-        if shutil.disk_usage("/").free < 3 * 1024**3:
-            raise RuntimeError("Insufficient disk space for the 2 GiB swap file and build")
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            st = os.fstat(f.fileno())
-            atomic(marker, json.dumps({"id": [st.st_dev, st.st_ino]}))
-    if not swap_active():
-        with path.open("r+b") as f:
-            if command("findmnt", "-n", "-o", "FSTYPE", "-T", path, capture=True) == "btrfs":
-                # Btrfs only accepts the NOCOW attribute before data is allocated.
-                # This file may still contain data from an interrupted earlier build.
-                f.truncate(0)
-                command("chattr", "+C", path)
-            subprocess.run(
-                ["dd", "if=/dev/zero", "bs=1M", "count=2048", "status=none"],
-                stdout=f,
-                check=True,
-            )
-            f.truncate(SWAP_SIZE)
-        command("mkswap", path, quiet=True)
-        command("swapon", path)
-    content = fstab.read_text()
-    if SWAP_LINE not in content.splitlines():
-        atomic(fstab, content.rstrip("\n") + "\n" + SWAP_LINE + "\n", fstab.stat().st_mode & 0o777)
+                f.truncate(SWAP_SIZE)
+            command("mkswap", anchor, quiet=True)
+            check_swap_owner(owned, path)
+            command("swapon", path)
+        if active_swaps().get(name, 0) < SWAP_SIZE - mmap.PAGESIZE:
+            raise RuntimeError(f"Ядро не подтвердило 2 ГиБ активного swap в {name}.")
+        fstab = Path("/etc/fstab")
+        swap_line = f"{name} none swap sw 0 0"
+        content = fstab.read_text()
+        if swap_line not in content.splitlines():
+            if not owned.get("fstab", True):
+                owned["fstab"] = True
+                atomic(marker, json.dumps(owned))
+            newline = "\n" if content and not content.endswith("\n") else ""
+            atomic(fstab, content + newline + swap_line + "\n", fstab.stat().st_mode & 0o777)
+    except Exception:
+        remove_swap()
+        raise
 
 
 def remove_swap():
     marker = DATA / "swap-owned.json"
     if not marker.exists():
         return
-    path = Path("/swapfile")
     owned = json.loads(marker.read_text())
-    if not path.exists() and owned.get("cleanup"):
+    name = owned_swap_name(owned)
+    path = Path(name)
+    anchor = swap_anchor(owned, path)
+    exists = path.exists() or path.is_symlink()
+    if not exists and anchor is None and owned.get("cleanup"):
         marker.unlink()
         return
-    st = path.lstat()
-    if owned["id"] != [st.st_dev, st.st_ino]:
-        raise RuntimeError("Swap ownership changed; cleanup stopped")
+    if exists or anchor is None:
+        check_swap_owner(owned, path)
     owned["cleanup"] = True
     atomic(marker, json.dumps(owned))
-    if swap_active():
+    if exists and name in active_swaps():
         command("swapoff", path)
+        check_swap_owner(owned, path)
     fstab = Path("/etc/fstab")
-    original = fstab.read_text().splitlines(keepends=True)
-    atomic(
-        fstab,
-        "".join(x for x in original if x.rstrip("\r\n") != SWAP_LINE),
-        fstab.stat().st_mode & 0o777,
-    )
-    path.unlink()
+    if owned.get("fstab", True):
+        original = fstab.read_text()
+        lines = [x for x in original.splitlines(keepends=True) if x.rstrip("\r\n") != f"{name} none swap sw 0 0"]
+        if "".join(lines) != original:
+            atomic(fstab, "".join(lines), fstab.stat().st_mode & 0o777)
+    if exists:
+        check_swap_owner(owned, path)
+        path.unlink()
+    if anchor is not None:
+        anchor.unlink(missing_ok=True)
+    sync_directory(path.parent)
     marker.unlink()
+
+
+def daemon_storage_options(service, binary):
+    if not shutil.which(binary):
+        return {}
+    definition = command("systemctl", "show", "-p", "ExecStart", "--value", service,
+                         capture=True, quiet=True, check=False)
+    match = re.search(r"argv\[\]=(.*?) ;", definition)
+    if not match:
+        return {}
+    args = iter(shlex.split(match[1]))
+    options = {}
+    for arg in args:
+        key, equals, value = arg.partition("=")
+        if key in ("--data-root", "--root", "--config", "-c", "--config-file", "--storage-driver", "-s"):
+            options[key] = value if equals else next(args)
+    return options
+
+
+def image_storage_dirs(default_snapshotter=None):
+    if shutil.which("docker") and command("systemctl", "is-active", "--quiet", "docker.service",
+                                         quiet=True, check=False) == 0:
+        # The workstation environment and an idle docker.socket must not select the daemon.
+        template = '{"DockerRootDir":{{json .DockerRootDir}},"DriverStatus":{{json .DriverStatus}}}'
+        info = json.loads(command("docker", "--host=unix:///var/run/docker.sock", "info",
+                                  "--format", template, capture=True, quiet=True))
+        docker_root = info["DockerRootDir"]
+        snapshotter = ["driver-type", "io.containerd.snapshotter.v1"] in (info["DriverStatus"] or [])
+    else:
+        flags = daemon_storage_options("docker.service", "dockerd")
+        config = Path(flags.get("--config-file", "/etc/docker/daemon.json"))
+        daemon = json.loads(config.read_text()) if config.is_file() else {}
+        docker_root = flags.get("--data-root", daemon.get("data-root", "/var/lib/docker"))
+        # A fresh Engine 29+ uses the system containerd store by default.
+        if default_snapshotter is None and shutil.which("dockerd"):
+            version = command("dockerd", "--version", capture=True, quiet=True, check=False)
+            match = re.match(r"Docker version (\d+)\.", version)
+            if match:
+                default_snapshotter = int(match[1]) >= 29
+        classic = "--storage-driver" in flags or "-s" in flags or daemon.get("storage-driver")
+        snapshotter = daemon.get("features", {}).get("containerd-snapshotter", default_snapshotter is not False and not classic)
+    paths = [docker_root]
+    if snapshotter:
+        root = "/var/lib/containerd"
+        flags = daemon_storage_options("containerd.service", "containerd")
+        config = Path(flags.get("--config", flags.get("-c", "/etc/containerd/config.toml")))
+        if "--root" in flags:
+            root = flags["--root"]
+        elif config.is_file():
+            # The installed binary resolves imports using its own TOML parser.
+            content = (command("containerd", "--config", config, "config", "dump", capture=True, quiet=True)
+                       if shutil.which("containerd") else config.read_text())
+            top = re.split(r"^\s*\[", content, maxsplit=1, flags=re.MULTILINE)[0]
+            match = re.search(r"""^\s*root\s*=\s*("[^"\n]+"|'[^'\n]+')""", top, re.MULTILINE)
+            if match:
+                value = match[1]
+                root = json.loads(value) if value.startswith('"') else value[1:-1]
+        paths.append(root)
+    if not all(isinstance(p, str) and p.startswith("/") for p in paths):
+        raise RuntimeError("Не удалось определить каталог данных Docker/containerd.")
+    return [Path(p) for p in paths]
+
+
+def build_space_requirements(default_snapshotter=None):
+    # Docker and containerd may share layer storage. Count its budget once per
+    # filesystem, then add the separate project budget for sources and bind mounts.
+    targets = [(PROJECT, "project", PROJECT_SPACE)]
+    targets.extend((p, "images", IMAGE_BUILD_SPACE) for p in image_storage_dirs(default_snapshotter))
+    locations = []
+    budgets = {}
+    for target, purpose, size in targets:
+        folder = target
+        while not folder.exists():
+            if folder == folder.parent:
+                raise RuntimeError(f"Не удалось определить файловую систему для {target}.")
+            folder = folder.parent
+        # Subvolumes of one Btrfs filesystem can have different st_dev values.
+        # Pseudo filesystems (e.g. overlay) may have no UUID.
+        device = command("findmnt", "-n", "-o", "UUID", "-T", folder,
+                         capture=True, quiet=True, check=False) or folder.stat().st_dev
+        budgets.setdefault(device, {})[purpose] = size
+        locations.append((target, folder, device))
+    return [(target, folder, sum(budgets[device].values())) for target, folder, device in locations]
+
+
+def check_build_space(requirements):
+    for target, folder, required in requirements:
+        free = shutil.disk_usage(folder).free
+        if free < required:
+            raise RuntimeError(f"Недостаточно места для сборки на файловой системе {target}. "
+                               f"Требуется {required / 1024**3:g} ГиБ, свободно {free / 1024**3:.2f} ГиБ.")
+
+
+def preflight_build_resources(default_snapshotter=None):
+    event(progress="Проверка места для проекта и Docker, ОЗУ и активного swap")
+    requirements = build_space_requirements(default_snapshotter)
+    check_build_space(requirements)
+    create_swap()
+    if (DATA / "swap-owned.json").exists():
+        try:
+            # Count the real remaining space after the kernel accepted the temporary file.
+            check_build_space(requirements)
+        except Exception:
+            remove_swap()
+            raise
 
 
 def read_release(text):
@@ -733,27 +1014,41 @@ for archive in sys.stdin:
     )
 
 
+def speedtest_package(arch):
+    filename = f"speedtest_1.2.0.84-1.ea6b6773cf_{arch}.deb"
+    cache = DATA / filename
+    limit = 4 * 1024 * 1024 + 1
+    if cache.is_file():
+        with cache.open("rb") as existing:
+            package = existing.read(limit)
+        if len(package) < limit and hashlib.sha256(package).hexdigest() == SPEEDTEST_HASH[arch]:
+            return cache, package
+    url = f"https://packagecloud.io/ookla/speedtest-cli/packages/ubuntu/jammy/{filename}/download.deb"
+    try:
+        with urlopen(url, timeout=60) as response:
+            package = response.read(limit)
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось загрузить пакет Ookla Speedtest с packagecloud.io для {arch}: {exc}") from exc
+    if len(package) >= limit or hashlib.sha256(package).hexdigest() != SPEEDTEST_HASH[arch]:
+        raise RuntimeError("SHA-256 пакета Ookla Speedtest не совпадает с опубликованным издателем")
+    atomic(cache, package)
+    return cache, package
+
+
 def install_speedtest(arch):
     if installed("speedtest"):
         return
     if not installed("ca-certificates"):
         change_packages("-y", "--no-remove", "install", "ca-certificates")
-    # Ookla publishes these .deb files with ca-certificates as their only dependency.
-    filename = f"speedtest_1.2.0.84-1.ea6b6773cf_{arch}.deb"
-    url = (
-        f"https://packagecloud.io/ookla/speedtest-cli/packages/ubuntu/jammy/{filename}/download.deb"
-    )
-    with urlopen(url, timeout=60) as response:
-        package = response.read(4 * 1024 * 1024 + 1)
-    if hashlib.sha256(package).hexdigest() != SPEEDTEST_HASH[arch]:
-        raise RuntimeError("SHA-256 пакета Ookla Speedtest не совпадает с опубликованным издателем")
+    cache, package = speedtest_package(arch)
     with tempfile.TemporaryDirectory(prefix="setup-vps-speedtest-") as temp:
         folder = Path(temp)
         folder.chmod(0o755)  # APT's _apt user must be able to read the public .deb.
-        deb = folder / filename
+        deb = folder / cache.name
         deb.write_bytes(package)
         deb.chmod(0o644)
         change_packages("-y", "--no-remove", "install", str(deb))
+    cache.unlink()
 
 
 def wait_for_apt_lists(path):
@@ -783,6 +1078,160 @@ def update_apt_indexes(*options):
             wait_for_apt_lists(lock[1])
 
 
+# perl-base is Essential on Debian, including cloud images without Python. The
+# bootstrap and the Python preflight use the same signed-archive recovery.
+BULLSEYE_MIRROR_404 = (
+    r"https?://(deb[.]debian[.]org/debian-security|security[.]debian[.]org(/debian-security)?)"
+    r"(/| ).*(404|does not have a Release file)"
+)
+BULLSEYE_ARCHIVE = r'''use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(basename dirname);
+use File::Temp qw(tempdir tempfile);
+
+my ($main, $parts, @download) = @ARGV;
+my $official = qr{(?:deb[.]debian[.]org/debian-security|security[.]debian[.]org(?:/debian-security)?)/?}i;
+my $field = qr{[^\r\n]*(?:\r?\n[ \t][^\r\n]*)*};
+
+sub security_stanza {
+    my ($text) = @_;
+    return $text if $text =~ /^Enabled:\s*(?:no|false|0)\s*$/im;
+    my ($suites) = $text =~ /^Suites:($field)/im;
+    return $text unless defined $suites && grep { $_ eq 'bullseye-security' } split ' ', $suites;
+    my $archive = $text;
+    $archive =~ s{^(URIs:)($field)}{
+        my ($key, $uris) = ($1, $2);
+        $uris =~ s{(?<!\S)(https?)://$official(?=\s|$)}{$1://archive.debian.org/debian-security}ig;
+        $key . $uris
+    }eim;
+    return $text if $archive eq $text;
+    my @others = grep { $_ ne 'bullseye-security' } split ' ', $suites;
+    return $archive unless @others;
+    $text =~ s{^(Suites:)$field}{$1 . ' ' . join(' ', @others)}eim;
+    $archive =~ s{^(Suites:)$field}{$1 bullseye-security}im;
+    return "$text\n\n$archive";
+}
+
+sub read_source {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "$path: $!";
+    local $/;
+    return <$fh> // '';
+}
+
+my $stage = tempdir(CLEANUP => 1);
+mkdir "$stage/parts" or die $!;
+my @sources = ($main);
+if (-d $parts) {
+    opendir my $dir, $parts or die "$parts: $!";
+    push @sources, map { "$parts/$_" } sort grep { /^[a-zA-Z0-9_.-]+\.(?:list|sources)$/ } readdir $dir;
+}
+my $staged_main = "$stage/" . basename($main);
+my @changes;
+for my $path (@sources) {
+    next unless -f $path;
+    my $original = read_source($path);
+    my $new = $original;
+    if ($path =~ /\.sources$/) {
+        my @paragraphs = split /(\r?\n[ \t]*\r?\n)/, $new, -1;
+        for (my $i = 0; $i < @paragraphs; $i += 2) {
+            $paragraphs[$i] = security_stanza($paragraphs[$i]);
+        }
+        $new = join '', @paragraphs;
+    } else {
+        $new =~ s{^([ \t]*deb(?:-src)?[ \t]+(?:\[[^\]\n]*\][ \t]+)?)(https?)://$official(?=[ \t]+bullseye-security(?:\s|$))}
+                 {$1$2://archive.debian.org/debian-security}img;
+    }
+    my $staged = $path eq $main ? $staged_main : "$stage/parts/" . basename($path);
+    open my $out, '>:raw', $staged or die "$staged: $!";
+    print {$out} $new or die $!;
+    close $out or die $!;
+    push @changes, [abs_path($path), $original, $new] if $new ne $original;
+}
+die "No active official bullseye-security source to recover\n" unless @changes;
+my @apt = ('apt-get', '-o', "Dir::Etc::sourcelist=$staged_main", '-o', "Dir::Etc::sourceparts=$stage/parts");
+system(@apt, '-o', 'APT::Get::List-Cleanup=0', '-o', 'APT::Update::Error-Mode=any', 'update') == 0
+    or die "Debian archive index check failed\n";
+if (@download) {
+    system(@apt, @download) == 0 or die "Debian archive package download failed\n";
+}
+for my $change (@changes) {
+    my ($path, $original, $new) = @$change;
+    die "APT source changed during verification: $path\n" unless read_source($path) eq $original;
+    my ($fh, $tmp) = tempfile('.setup-vps-XXXXXXXX', DIR => dirname($path), UNLINK => 1);
+    my @st = stat($path);
+    print {$fh} $new or die $!;
+    close $fh or die $!;
+    chown $st[4], $st[5], $tmp or die "$tmp: $!";
+    chmod $st[2] & 07777, $tmp or die "$tmp: $!";
+    rename $tmp, $path or die "$path: $!";
+    print STDERR "Using the verified Debian archive for bullseye-security in $path\n";
+}
+'''
+BULLSEYE_ARCHIVE_SH = (
+    'eval "$(apt-config shell Main Dir::Etc::sourcelist/f Parts Dir::Etc::sourceparts/d)"\n'
+    + "perl -e " + shlex.quote(BULLSEYE_ARCHIVE) + ' -- "$Main" "$Parts" "$@"'
+)
+
+
+def preflight_apt(distro, suite, *packages):
+    args = ("-o", "DPkg::Lock::Timeout=-1", "-y", "--download-only", *packages) if packages else ()
+    try:
+        if args:
+            command("apt-get", *args, quiet=True)
+        else:
+            update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+    except RuntimeError as exc:
+        if (distro, suite) != ("debian", "bullseye") or not re.search(BULLSEYE_MIRROR_404, str(exc)):
+            raise
+        event(progress="Проверка подписанного архива Debian для bullseye-security")
+        command("sh", "-ec", BULLSEYE_ARCHIVE_SH, "setup-vps", *args, label="Проверка архива Debian bullseye-security")
+
+
+def write_firewall_dropin(path, content):
+    if path.is_symlink() or (path.exists() and path.read_bytes() != content.encode()):
+        raise RuntimeError(f"Проверьте существующие настройки systemd в {path}")
+    if not path.exists():
+        atomic(path, content, 0o644)
+
+
+def order_firewall_boot():
+    # Stock nftables may flush all tables on start. UFW and our policy must load afterwards.
+    write_firewall_dropin(NFT_BOOT_ORDER, "[Unit]\nBefore=ufw.service setup-vps-ingress.service\n")
+
+
+@contextlib.contextmanager
+def protect_package_firewall():
+    order_firewall_boot()
+    # Keep PID 1 from stopping or starting the stock flush-all service during dpkg.
+    # Clearing ExecReload makes reload-or-restart follow the refused restart path.
+    # /run disappears on reboot. A retry also reuses a guard left by an interrupted installer.
+    guard = "[Unit]\nRefuseManualStart=yes\nRefuseManualStop=yes\n[Service]\nExecReload=\n"
+    write_firewall_dropin(NFT_PACKAGE_GUARD, guard)
+    try:
+        command("systemctl", "daemon-reload")
+        result = command(
+            "systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "Job",
+            "-p", "RefuseManualStart", "-p", "RefuseManualStop", "-p", "CanReload",
+            "nftables.service", capture=True, check=False,
+        )
+        state = dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+        unavailable = state.get("LoadState") in ("masked", "not-found") and state.get("ActiveState") == "inactive"
+        guarded = (state.get("LoadState") == "loaded" and state.get("RefuseManualStart") == "yes"
+                   and state.get("RefuseManualStop") == "yes" and state.get("CanReload") == "no")
+        if not (unavailable or guarded) or state.get("Job") or state.get("ActiveState") in (
+            "activating", "deactivating", "reloading",
+        ):
+            raise RuntimeError("Не удалось защитить правила активной nftables.service перед обновлением пакетов")
+        yield
+    finally:
+        if (not NFT_PACKAGE_GUARD.is_symlink() and NFT_PACKAGE_GUARD.is_file()
+                and NFT_PACKAGE_GUARD.read_bytes() == guard.encode()):
+            NFT_PACKAGE_GUARD.unlink()
+        command("systemctl", "daemon-reload")
+
+
 def prepare_system(installation, arch):
     """Return the boot that must end, or None after a verified reboot."""
     current = boot_id()
@@ -795,6 +1244,7 @@ def prepare_system(installation, arch):
             event(info=speedtest_version())
             event(system_ready=current)
             return None
+        order_firewall_boot()
         return current
     os.environ.update(
         DEBIAN_FRONTEND="noninteractive",
@@ -803,7 +1253,7 @@ def prepare_system(installation, arch):
         APT_LISTCHANGES_FRONTEND="none",
     )
     event(progress="Обновление индексов APT")
-    with apt_daily_session():
+    with apt_daily_session(), protect_package_firewall():
         update_apt_indexes("-o", "APT::Update::Error-Mode=any")
         event(progress="Обновление установленных пакетов ОС (apt upgrade)")
         change_packages(
@@ -822,6 +1272,12 @@ def prepare_system(installation, arch):
 
 
 def reboot_system(before, confirm):
+    port = json.loads((DATA / "ports.json").read_bytes())["ssh"]
+    effective = command("/usr/sbin/sshd", "-T", capture=True)
+    if {line for line in effective.splitlines() if line.startswith("port ")} != {f"port {port}"}:
+        raise RuntimeError(f"Порт sshd перед перезагрузкой не соответствует сохранённому порту {port}")
+    command("systemctl", "daemon-reload")
+    validate_ssh_boot(port)
     event(progress="Перезагрузка VPS после обновления ОС")
     event(reboot=before)
     if confirm and sys.stdin.buffer.readline().strip() != b"REBOOT OK":
@@ -860,6 +1316,7 @@ def add_docker_repository(distro, suite, arch):
     if f"{base} {suite}" in indexes.splitlines():
         return
     if not installed("ca-certificates"):
+        preflight_apt(distro, suite, "--no-upgrade", "--no-remove", "--no-install-recommends", "install", "ca-certificates")
         install_before_ssh("ca-certificates")
     try:
         with urlopen(Request(f"{base}/dists/{suite}/InRelease", method="HEAD"), timeout=20):
@@ -1036,9 +1493,9 @@ HOST_PACKAGES = (
 
 
 def preflight_os_packages(distro, suite, arch=None, template=None):
-    """Check the installation plan while the provider's SSH login still works."""
+    """Download the OS upgrade and install plan while the provider's SSH login still works."""
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-    update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+    preflight_apt(distro, suite)
     if distro == "ubuntu" and not all(apt_candidate(p) for p in ("fail2ban", "qrencode")):
         event(progress="Подключение компонента universe в настроенных источниках Ubuntu")
         if not shutil.which("add-apt-repository"):
@@ -1055,7 +1512,14 @@ def preflight_os_packages(distro, suite, arch=None, template=None):
     if distro == "ubuntu" and suite == "focal" and "docker-ce" in selected:
         event(info=f"Ubuntu 20.04 использует архивный Docker CE {apt_candidate('docker-ce')} для focal.")
     plan = command("apt-get", "-s", "install", *HOST_PACKAGES, *selected, capture=True)
-    check_docker_replacements(plan, selected, engine)
+    removed = check_docker_replacements(plan, selected, engine)
+    event(progress="Загрузка пакетов для обновления ОС до изменения SSH")
+    preflight_apt(distro, suite, "--with-new-pkgs", "--no-remove", "upgrade")
+    event(progress="Загрузка пакетов для установки Docker и служб VPS")
+    preflight_apt(distro, suite, *([] if removed else ["--no-remove"]), "install", *HOST_PACKAGES, *selected)
+    for package in selected:
+        if package in ("docker-ce", "docker.io"):
+            return major_version(apt_candidate(package)) >= 29
 
 
 def packages(distro, suite, arch, template):
@@ -1095,37 +1559,200 @@ def packages(distro, suite, arch, template):
     )
 
 
-def build_stack(compose_yaml, state, ports):
-    event(progress=f"Получение исходников и проверка тега 3x-ui {TAG}")
+BRIDGE_OPTION = "com.docker.network.bridge.name"
+INGRESS_BRIDGE = "svps3xui0"
+MIGRATED_NETWORK = "3x-ui_ingress"
+
+
+def stack_bridge():
+    model = json.loads(compose("config", "--format", "json", capture=True))
+    services = model["services"]
+    networks = set(services["3xui"].get("networks") or ())
+    if len(networks) != 1 or set(services["postgres"].get("networks") or ()) != networks:
+        raise RuntimeError(f"Для панели и PostgreSQL требуется общая сеть моста {INGRESS_BRIDGE}.")
+    key = networks.pop()
+    return key, model["networks"][key]
+
+
+def prepare_stack_bridge(path):
+    key, network = stack_bridge()
+    interface = (network.get("driver_opts") or {}).get(BRIDGE_OPTION)
+    if network.get("driver", "bridge") == "bridge" and interface == INGRESS_BRIDGE:
+        return network.get("name") == MIGRATED_NETWORK
+    original = path.read_text()
+    if (key != "default" or network.get("name") != "3x-ui_default" or network.get("ipam")
+            or set(network) - {"name", "driver", "ipam"}
+            or network.get("driver", "bridge") != "bridge" or "# END SetupVPS VPN ports" not in original
+            or re.search(r"(?m)^(?:['\"]?networks['\"]?\s*:|\.\.\.)", original)):
+        raise RuntimeError(f"Для VPN нужен Docker bridge {INGRESS_BRIDGE}. Проверьте networks в {path}.")
+    # The first installer used Docker's implicit default network. Network driver options
+    # are immutable. Migrate services to a separate network without deleting the old one.
+    updated = (original.rstrip("\n") + "\n\nnetworks:\n  default:\n"
+               f"    name: {MIGRATED_NETWORK}\n    driver: bridge\n    driver_opts:\n"
+               f"      {BRIDGE_OPTION}: {INGRESS_BRIDGE}\n")
+    atomic(path, updated, path.stat().st_mode & 0o777)
+    try:
+        _, network = stack_bridge()
+        if (network.get("name") != MIGRATED_NETWORK
+                or network.get("driver_opts", {}).get(BRIDGE_OPTION) != INGRESS_BRIDGE):
+            raise RuntimeError(f"Docker Compose не подтвердил мост {INGRESS_BRIDGE}.")
+    except BaseException:
+        if path.read_text() == updated:
+            atomic(path, original, path.stat().st_mode & 0o777)
+        raise
+    return True
+
+
+def uses_ingress_bridge(container):
+    networks = json.loads(command("docker", "inspect", "--format",
+                                  "{{json .NetworkSettings.Networks}}", container, capture=True)) or {}
+    if len(networks) != 1:
+        return False
+    name, details = next(iter(networks.items()))
+    network = json.loads(command("docker", "network", "inspect", "--format",
+                                 '{"Driver":{{json .Driver}},"Options":{{json .Options}}}',
+                                 details.get("NetworkID") or name, capture=True))
+    return network.get("Driver") == "bridge" and (network.get("Options") or {}).get(BRIDGE_OPTION) == INGRESS_BRIDGE
+
+
+GITHUB_EGRESS = (
+    "Для VPS только с IPv6 проверьте исходящий IPv4, DNS64/NAT64 или HTTPS-прокси. "
+    "Для сборки доступ к GitHub потребуется также из Docker."
+)
+
+
+def panel_source():
     PROJECT.mkdir(mode=0o700, parents=True, exist_ok=True)
     src = PROJECT / "src"
+
+    def verify(path):
+        if command("git", "-C", path, "rev-parse", "HEAD", capture=True) != COMMIT:
+            raise RuntimeError(f"Исходники в {path} отличаются от релиза {TAG}. Проверьте версию установки")
+        if command("git", "-C", path, "diff", "--quiet", "HEAD", check=False):
+            raise RuntimeError("Tracked 3x-ui source files were modified")
+
     if not src.exists():
         with tempfile.TemporaryDirectory(dir=PROJECT) as tmp:
             checkout = Path(tmp) / "source"
-            command(
-                "git",
-                "clone",
-                "--quiet",
-                "--branch",
-                TAG,
-                "--depth",
-                "1",
-                "https://github.com/MHSanaei/3x-ui.git",
-                checkout,
-            )
+            try:
+                command("git", "clone", "--quiet", "--branch", TAG, "--depth", "1",
+                        "https://github.com/MHSanaei/3x-ui.git", checkout)
+            except RuntimeError as exc:
+                raise RuntimeError(f"Не удалось клонировать 3x-ui с github.com. {GITHUB_EGRESS}") from exc
+            verify(checkout)
             checkout.rename(src)
-    if command("git", "-C", src, "rev-parse", "HEAD", capture=True) != COMMIT:
-        raise RuntimeError(
-            f"Исходники в {src} отличаются от релиза {TAG}. Проверьте версию установки"
-        )
-    if command("git", "-C", src, "diff", "--quiet", "HEAD", check=False):
-        raise RuntimeError("Tracked 3x-ui source files were modified")
-    # Only the Go build subprocess uses HTTP/1.1 for fetching its modules.
-    upstream = (src / "Dockerfile").read_bytes()
-    if upstream.count(b"RUN go build ") != 1:
+    else:
+        verify(src)
+    return src
+
+
+def preflight_external_sources(arch):
+    missing = [name for name in ("ca-certificates", "git") if not installed(name)]
+    if missing:
+        with apt_daily_session():
+            install_before_ssh(*missing)
+    if not installed("speedtest"):
+        event(progress="Загрузка и проверка SHA-256 пакета Ookla Speedtest до изменения SSH")
+        speedtest_package(arch)
+    event(progress=f"Загрузка и проверка исходников 3x-ui {TAG} до изменения SSH")
+    panel_source()
+    platform = {"amd64": "64", "arm64": "arm64-v8a"}[arch]
+    url = f"https://github.com/XTLS/Xray-core/releases/download/v{XRAY_VERSION}/Xray-linux-{platform}.zip"
+    try:
+        with urlopen(Request(url, headers={"Range": "bytes=0-0"}), timeout=30) as response:
+            if not response.read(1):
+                raise OSError("пустой ответ при загрузке Xray")
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось скачать Xray с github.com для {arch}: {exc}. {GITHUB_EGRESS}") from exc
+
+
+def panel_dockerfile(upstream):
+    upstream = upstream.replace(b"\r\n", b"\n")
+    npm = b"\nRUN npm ci\n"
+    go = b"RUN go build "
+    if upstream.count(npm) != 1 or upstream.count(go) != 1:
         raise RuntimeError("Unexpected build recipe in the pinned tag")
-    recipe = upstream.replace(b"RUN go build ", b"RUN GODEBUG=http2client=0 go build -v ")
-    atomic(PROJECT / "Dockerfile.setup", recipe)
+    # A cache mount keeps verified downloads when npm or another parallel stage fails.
+    install = rb"""
+RUN --mount=type=cache,target=/root/.npm \
+    set -o pipefail; \
+    log=$(mktemp) || exit 1; \
+    npm ci --prefer-offline 2>&1 | tee "$log" || { \
+        status=$?; \
+        grep -Eq '^npm (error|ERR!) code (EIDLETIMEOUT|ETIMEDOUT|ECONNRESET|EAI_AGAIN)( |$)' "$log" || exit "$status"; \
+        echo 'Retrying npm ci after a registry connection error' >&2; \
+        npm ci --prefer-offline || exit $?; \
+    }; \
+    rm -f "$log"
+"""
+    return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")
+
+
+def stalled_build_layer(output, idle_seconds):
+    # BuildKit includes elapsed time even when the byte counter stops moving.
+    progress = re.compile(r"^(#\d+ sha256:[0-9a-f]{64})\s+([\d.]+[a-zA-Z]+) / ([\d.]+[a-zA-Z]+) (\d+(?:\.\d+)?)s\b")
+    last_change = {}
+    for line in output:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        match = progress.match(line)
+        if not match:
+            continue
+        layer, received, total, elapsed = match.groups()
+        if received == "0B" or received == total or line.rstrip().endswith(" done"):
+            last_change.pop(layer, None)
+            continue
+        seconds = float(elapsed)
+        previous, changed_at = last_change.get(layer, (None, seconds))
+        if received != previous or seconds < changed_at:
+            last_change[layer] = received, seconds
+        elif seconds - changed_at >= idle_seconds:
+            return layer
+    return None
+
+
+def stop_image_build(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def build_panel_image(*, no_cache):
+    args = (*compose_project(COMPOSE_CLI, PROJECT, "3x-ui"), "build", *(["--no-cache"] if no_cache else []), "3xui")
+    for idle_seconds in (180, 600):
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding="utf-8", errors="replace", start_new_session=True,
+                              env=dict(os.environ, BUILDKIT_PROGRESS="plain")) as process:
+            try:
+                layer = stalled_build_layer(process.stdout, idle_seconds)
+            except BaseException:
+                stop_image_build(process)
+                raise
+            if layer is None:
+                code = process.wait()
+                if code:
+                    raise RuntimeError(f"Docker Compose не собрал 3x-ui (код {code})")
+                return
+            stop_image_build(process)
+        if idle_seconds == 180:
+            event(progress=f"Docker перестал получать данные слоя {layer}. Повтор сборки")
+    raise RuntimeError(f"Docker повторно остановился при загрузке слоя {layer}. Проверьте доступ VPS к реестру образов.")
+
+
+def build_stack(compose_yaml, state, ports):
+    built = DATA / "built"
+    needs_build = (not built.exists() or built.read_text() != COMMIT
+                   or command("docker", "image", "inspect", IMAGE, quiet=True, check=False))
+    if needs_build:
+        preflight_build_resources()
+    event(progress=f"Проверка исходников 3x-ui {TAG}")
+    src = panel_source()
+    atomic(PROJECT / "Dockerfile.setup", panel_dockerfile((src / "Dockerfile").read_bytes()))
     compose_file = PROJECT / "compose.yaml"
     if not compose_file.exists() or compose_file.read_text() == "name: 3x-ui\n" + compose_yaml:
         atomic(compose_file, compose_yaml)
@@ -1136,18 +1763,11 @@ def build_stack(compose_yaml, state, ports):
     if credentials.read_text() != env:
         raise RuntimeError("Deployment environment differs from the saved installation")
     event(progress="Проверка конфигурации Docker Compose")
-    compose("config", "--quiet")
-    built = DATA / "built"
-    if (
-        not built.exists()
-        or built.read_text() != COMMIT
-        or command("docker", "image", "inspect", IMAGE, quiet=True, check=False)
-    ):
-        event(progress="Подготовка временного swap на 2 ГиБ")
-        create_swap()
+    migrating = prepare_stack_bridge(compose_file)
+    if needs_build:
         incomplete = DATA / "incomplete-image"
         event(progress=f"Сборка Docker-образа 3x-ui {TAG}")
-        compose("build", *(["--no-cache"] if incomplete.exists() else []), "3xui")
+        build_panel_image(no_cache=incomplete.exists())
         event(progress="Проверка версий в собранном образе")
         pattern = XRAY_VERSION.replace(".", "[.]")
         verify = f'test "$(/app/x-ui -v)" = "{VERSION}" && /app/bin/xray-linux-* version | grep -q "^Xray {pattern} "'
@@ -1173,7 +1793,7 @@ def build_stack(compose_yaml, state, ports):
         atomic(built, COMMIT)
     event(progress="Удаление временного swap после сборки")
     remove_swap()
-    start_panel(state, ports)
+    start_panel(state, ports, migrating=migrating)
 
 
 def wait_database():
@@ -1197,12 +1817,30 @@ def wait_database():
         time.sleep(2)
 
 
-def start_panel(state, ports):
+def start_database(*, recreate):
+    args = ("up", "-d", *(["--force-recreate"] if recreate else []), "postgres")
+    for attempt, minutes in enumerate((10, 60), 1):
+        event(progress=f"Загрузка образа и запуск PostgreSQL, попытка {attempt}/2 (до {minutes} мин)")
+        code = compose(*args, timeout=minutes * 60, kill_after=15, check=False)
+        if code == 0:
+            wait_database()
+            return
+        # GNU timeout returns 124 on TERM, or SIGKILL if Compose ignored TERM.
+        if code not in (124, 137, -9):
+            raise RuntimeError(f"Docker Compose не запустил PostgreSQL (код {code})")
+    raise RuntimeError("Истекло время запуска PostgreSQL. Проверьте доступ VPS к реестру Docker и повторите установку.")
+
+
+def start_panel(state, ports, *, migrating=False):
     username = state["username"]
     base_path = saved_panel_path(state)
-    event(progress="Запуск PostgreSQL и ожидание готовности")
-    compose("up", "-d", "postgres")
-    wait_database()
+    recreate = set()
+    if migrating:
+        for service in ("postgres", "3xui"):
+            container = compose("ps", "-a", "-q", service, capture=True)
+            if container and not uses_ingress_bridge(container):
+                recreate.add(service)
+    start_database(recreate="postgres" in recreate)
     first = not (DATA / "panel-configured").exists()
     if first:
         event(progress="Создание администратора 3x-ui в PostgreSQL")
@@ -1229,6 +1867,8 @@ def start_panel(state, ports):
             quiet=True,
         )
     event(progress="Запуск контейнера 3x-ui и проверка версий")
+    if "3xui" in recreate:
+        compose("up", "-d", "--no-deps", "--force-recreate", "3xui")
     compose("up", "-d")
     if first:
         compose("restart", "3xui", quiet=True)
@@ -1360,8 +2000,8 @@ def check_database(username):
 
 def check_publications(ports):
     bindings = {}
-    for service in ("3xui", "postgres"):
-        container = compose("ps", "-q", service, capture=True)
+    containers = {name: compose("ps", "-q", name, capture=True) for name in ("3xui", "postgres")}
+    for service, container in containers.items():
         raw = command(
             "docker",
             "inspect",
@@ -1389,6 +2029,8 @@ def check_publications(ports):
             row["HostIp"] in ("0.0.0.0", "::") and row["HostPort"] == port for row in listeners
         ):
             raise RuntimeError(f"Docker не подтвердил публикацию VPN-порта {key}")
+    if not uses_ingress_bridge(containers["3xui"]):
+        raise RuntimeError(f"Работающий контейнер панели не подключён к мосту {INGRESS_BRIDGE}.")
 
 
 def report_ingress(ports):
@@ -1440,10 +2082,15 @@ def wait_key(port, hostkey, final):
 
 def configure_fail2ban(ports):
     body = (
-        "[sshd]\nenabled = true\nbackend = systemd\n"
+        "[sshd]\nenabled = true\nbackend = systemd\nfilter = setup-vps-sshd\n"
+        # Debian also supplies a jail-level match. Include the per-connection OpenSSH processes.
+        "journalmatch = _UID=0 _COMM=sshd + _UID=0 _COMM=sshd-session + _UID=0 _COMM=sshd-auth\n"
+        "               _UID=0 SYSLOG_IDENTIFIER=sshd + _UID=0 SYSLOG_IDENTIFIER=sshd-session"
+        " + _UID=0 SYSLOG_IDENTIFIER=sshd-auth\n"
         + f"port = {ports['ssh']}\nmaxretry = 3\nfindtime = 600\nbantime = 36000\n"
     )
     atomic(Path("/etc/fail2ban/jail.d/setup-vps.local"), body, 0o644)
+    command("fail2ban-client", "-t", quiet=True)
     command("systemctl", "enable", "--now", "fail2ban")
     command("systemctl", "restart", "fail2ban")
 
@@ -1454,9 +2101,10 @@ def validate_sshd(conf, ssh_port, username):
     for user in (username, "root"):
         spec = f"user={user},host={source[0]},addr={source[0]},laddr={source[2]},lport={ssh_port}"
         output = command("/usr/sbin/sshd", "-T", "-f", conf, "-C", spec, capture=True)
-        lines = set(output.splitlines())
+        lines = set(output.lower().splitlines())
         expected = {
             f"port {ssh_port}",
+            "loglevel verbose",
             "permitrootlogin no",
             "passwordauthentication no",
             "pubkeyauthentication yes",
@@ -1476,7 +2124,7 @@ def validate_sshd(conf, ssh_port, username):
 
 def ssh_config_text(auth_file, ssh_port, username):
     return (
-        f"Port {ssh_port}\nInclude {auth_file}\nPermitRootLogin no\nPubkeyAuthentication yes\n"
+        f"LogLevel VERBOSE\nPort {ssh_port}\nInclude {auth_file}\nPermitRootLogin no\nPubkeyAuthentication yes\n"
         f"AuthenticationMethods publickey\nAllowUsers {username}\nAuthorizedKeysFile .ssh/authorized_keys\n"
         "UsePAM yes\nAllowTcpForwarding local\nX11Forwarding no\nSubsystem sftp internal-sftp\n"
     )
@@ -1537,45 +2185,86 @@ def probe_new_ssh(ports, hostkey, username):
 
 
 @contextlib.contextmanager
-def transaction_lock(folder):
+def transaction_lock(folder, *, timeout=None):
     import fcntl
 
     with (folder / "guard.lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Не удалось остановить предыдущее переключение доступа")
+                    time.sleep(0.1)
         yield
 
 
-def reload_ssh(socket_active, *, boot=False):
-    command("systemctl", "daemon-reload")
+def ssh_socket_addresses(port):
+    addresses = [f"0.0.0.0:{port}"]
+    inet6 = Path("/proc/net/if_inet6")
+    if inet6.exists() and inet6.read_text().strip():
+        addresses.append(f"[::]:{port}")
+    return addresses
+
+
+def validate_ssh_boot(port):
+    # An active standalone daemon can coexist with a socket enabled only for the next boot.
+    boot_units = set(command("systemctl", "list-dependencies", "--all", "--plain", "--no-pager",
+                             "default.target", capture=True).split())
+    states = {unit: command("systemctl", "show", "-p", "UnitFileState", "--value", unit,
+                            capture=True, check=False) for unit in ("ssh.service", "ssh.socket")}
+    if not any(unit in boot_units and state in ("enabled", "static", "generated", "indirect")
+               for unit, state in states.items()):
+        raise RuntimeError("Не подтверждён постоянный автозапуск ssh.service или ssh.socket")
+    if "ssh.socket" in boot_units and states["ssh.socket"] not in ("", "masked", "masked-runtime", "bad", "not-found"):
+        listen = command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket", capture=True)
+        if set(listen.splitlines()) != {address + " (Stream)" for address in ssh_socket_addresses(port)}:
+            raise RuntimeError(f"Настройки ListenStream для ssh.socket не соответствуют SSH-порту {port}")
+
+
+def reload_ssh(socket_active, *, boot=False, timeout=None, verify_port=None):
+    execute = partial(command, timeout=timeout) if timeout is not None else command
+    execute("systemctl", "daemon-reload")
+    if verify_port is not None:
+        validate_ssh_boot(verify_port)
     ctl = ("systemctl",)
     if boot:
-        units = ("ssh.socket", "ssh.service") if socket_active else ("ssh.service",)
-        if all(
-            command("systemctl", "show", "-p", "ActiveState", "--value", unit, capture=True) == "inactive"
-            for unit in units
-        ):
+        # A reboot can select a different listener than the one saved before the cutover.
+        socket_state = execute("systemctl", "show", "-p", "ActiveState", "--value", "ssh.socket",
+                               capture=True, check=False)
+        socket_active = socket_state in ("active", "activating", "reloading")
+        service_state = execute("systemctl", "show", "-p", "ActiveState", "--value", "ssh.service",
+                                capture=True)
+        if not socket_active and service_state == "inactive" and socket_state != "failed":
             return  # The normal boot jobs will use the restored configuration.
+        if socket_state == "failed" and service_state == "inactive":
+            socket_active = True
         # On a retry SSH may have already started. Its units are ordered after this recovery job.
         ctl = ("systemctl", "--job-mode=ignore-dependencies")
     if not socket_active:
-        command(*ctl, "restart", "ssh.service")
+        execute(*ctl, "restart", "ssh.service")
         return
     # Read the loaded unit even when a failed cutover left the socket inactive.
-    accept = command("systemctl", "show", "-p", "Accept", "--value", "ssh.socket", capture=True)
+    accept = execute("systemctl", "show", "-p", "Accept", "--value", "ssh.socket", capture=True)
     if accept == "yes":
         # Per-connection ssh@.service units coexist with the socket; ssh.service conflicts.
-        command(*ctl, "restart", "ssh.socket")
+        execute(*ctl, "restart", "ssh.socket")
         return
     if accept != "no":
         raise RuntimeError("Не удалось определить параметр Accept для ssh.socket")
     service_active = (
-        command("systemctl", "is-active", "--quiet", "ssh.service", quiet=True, check=False) == 0
+        execute("systemctl", "is-active", "--quiet", "ssh.service", quiet=True, check=False) == 0
     )
     # Release both copies of the listener even if a connection just activated ssh.service.
-    command(*ctl, "stop", "ssh.socket", "ssh.service")
-    command(*ctl, "start", "ssh.socket")
+    execute(*ctl, "stop", "ssh.socket", "ssh.service")
+    execute(*ctl, "start", "ssh.socket")
     if service_active:
-        command(*ctl, "start", "ssh.service")
+        execute(*ctl, "start", "ssh.service")
 
 
 def cloud_shells(manifest):
@@ -1593,16 +2282,18 @@ def ssh_secured(installation):
 
 
 def restore_ssh_settings(record):
-    for name, original in record["files"].items():
-        path = Path(name)
-        if original is None:
-            path.unlink(missing_ok=True)
-        else:
-            atomic(path, base64.b64decode(original[0]), original[1])
-    for user, shell in cloud_shells(record).items():
-        command("usermod", "--shell", shell, user)
-    if "root_hash" in record:
-        command("chpasswd", "-e", data=("root:" + record["root_hash"] + "\n").encode(), quiet=True)
+    with contextlib.ExitStack() as restore:
+        if "root_hash" in record:
+            restore.callback(command, "chpasswd", "-e", data=("root:" + record["root_hash"] + "\n").encode(),
+                             quiet=True, timeout=8)
+        for user, shell in cloud_shells(record).items():
+            restore.callback(command, "usermod", "--shell", shell, user, timeout=8)
+        for name, original in record["files"].items():
+            path = Path(name)
+            if original is None:
+                restore.callback(path.unlink, missing_ok=True)
+            else:
+                restore.callback(atomic, path, base64.b64decode(original[0]), original[1])
 
 
 def restore_ssh(folder, token):
@@ -1617,10 +2308,46 @@ def restore_ssh(folder, token):
         ):
             return
         restore_ssh_settings(manifest)
-        reload_ssh(manifest["socket"])
+        reload_ssh(manifest["socket"], timeout=8)
         atomic(folder / "restored", token)
         if manifest.pop("root_hash", None) is not None:
             atomic(folder / "manifest.json", json.dumps(manifest))
+
+
+def install_access_boot_unit(journal):
+    unit = (
+        "[Unit]\nDescription=Restore unconfirmed SetupVPS SSH and firewall settings\n"
+        "DefaultDependencies=no\nAfter=local-fs.target nftables.service systemd-sysctl.service\n"
+        "Before=sysinit.target network-pre.target ufw.service "
+        "setup-vps-ingress.service ssh.socket ssh.service\n"
+        f"ConditionPathExists={journal}\n\n"
+        "[Service]\nType=oneshot\nTimeoutStartSec=4min\nTimeoutStopSec=5s\n"
+        f"ExecStart=/usr/bin/python3 -IB {journal.with_name('recover.py')} --restore-access-boot\n"
+        "Restart=on-failure\nRestartSec=10s\n\n[Install]\nWantedBy=sysinit.target\n"
+    )
+    if not ACCESS_BOOT_UNIT.is_file() or ACCESS_BOOT_UNIT.read_text() != unit:
+        atomic(ACCESS_BOOT_UNIT, unit, 0o644)
+    command("systemctl", "daemon-reload", timeout=8)
+    command("systemctl", "enable", ACCESS_BOOT_UNIT.name, timeout=8)
+
+
+def install_recovery_helpers(folder, request):
+    for name, source in (("ingress.py", request["server_assets"]["ingress.py"].encode("utf-8")),
+                         ("recover.py", BOOTSTRAP_SOURCE)):
+        helper = folder / name
+        if not helper.is_file() or helper.read_bytes() != source:
+            atomic(helper, source)
+
+
+def snapshot_ssh_files(originals, paths):
+    for path in paths:
+        if path.is_symlink():
+            raise RuntimeError("Unexpected symlink at " + str(path))
+        if str(path) not in originals:
+            originals[str(path)] = (
+                [base64.b64encode(path.read_bytes()).decode(), path.stat().st_mode & 0o777]
+                if path.exists() else None
+            )
 
 
 def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
@@ -1635,31 +2362,11 @@ def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
         if socket_active is None and not ssh_secured(request["state"]["installation"]):
             raise RuntimeError("SSH уже был возвращён к исходной конфигурации")
         originals = {}
-        for path in paths:
-            if path.is_symlink():
-                raise RuntimeError("Unexpected symlink at " + str(path))
-            originals[str(path)] = (
-                [base64.b64encode(path.read_bytes()).decode(), path.stat().st_mode & 0o777]
-                if path.exists() else None
-            )
-        atomic(recovery, BOOTSTRAP_SOURCE)
-        atomic(folder / "ingress.py", request["server_assets"]["ingress.py"])
+        snapshot_ssh_files(originals, paths)
+        install_recovery_helpers(folder, request)
         (folder / "firewall.json").unlink(missing_ok=True)
         command("/usr/bin/python3", "-IB", folder / "ingress.py", "--snapshot", folder)
-        unit = (
-            "[Unit]\nDescription=Restore unconfirmed SetupVPS SSH and firewall settings\n"
-            "DefaultDependencies=no\nAfter=local-fs.target nftables.service systemd-sysctl.service\n"
-            "Before=sysinit.target network-pre.target ufw.service "
-            "setup-vps-ingress.service ssh.socket ssh.service\n"
-            f"ConditionPathExists={journal}\n\n"
-            "[Service]\nType=oneshot\n"
-            f"ExecStart=/usr/bin/python3 -IB {recovery} --restore-access-boot\n"
-            "Restart=on-failure\nRestartSec=10s\n\n[Install]\nWantedBy=sysinit.target\n"
-        )
-        if not ACCESS_BOOT_UNIT.is_file() or ACCESS_BOOT_UNIT.read_text() != unit:
-            atomic(ACCESS_BOOT_UNIT, unit, 0o644)
-            command("systemctl", "daemon-reload")
-        command("systemctl", "enable", ACCESS_BOOT_UNIT.name)
+        install_access_boot_unit(journal)
         command("sync")  # Persist the boot unit, its wants link, the helper and the snapshot.
         record = {
             "id": token,
@@ -1674,6 +2381,7 @@ def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
                 "systemd-run", "--quiet", "--collect", "--unit", "setup-vps-rollback-" + token,
                 "--on-active=4min", "--timer-property=AccuracySec=1s",
                 "--property=Restart=on-failure", "--property=RestartSec=10s",
+                "--property=RuntimeMaxSec=4min", "--property=TimeoutStopSec=5s",
                 "/usr/bin/python3", "-IB", recovery, "--restore-access", token,
             )
         except BaseException:
@@ -1694,55 +2402,92 @@ def access_step(token):
         yield journal, record
 
 
-def finish_access_journal(journal):
+def finish_access_journal(journal, *, timeout=None):
     # A reboot must see either a replayable journal or all of the confirmed/restored settings.
-    command("sync")
+    command("sync", timeout=timeout)
     journal.unlink()
     sync_directory(journal.parent)
 
 
-def restore_access(token=None, *, boot=False):
+def stop_access_jobs(folder, socket_active):
+    units = {"ufw.service", "setup-vps-ingress.service"}
+    if socket_active is not None:
+        units.update(("ssh.service", "ssh.socket"))
+
+    def current_jobs():
+        jobs = command("systemctl", "list-jobs", "--no-legend", "--full", "--plain", capture=True, timeout=8)
+        return {f[1]: f[0] for f in map(str.split, jobs.splitlines()) if len(f) >= 2 and f[1] in units}
+
+    pending = current_jobs()
+    if not pending:
+        return
+    try:
+        if "ufw.service" in pending:
+            command("/usr/bin/python3", "-IB", folder / "ingress.py", "--check-ufw", timeout=8)
+        command("systemctl", "--job-mode=ignore-dependencies", "stop", *sorted(pending), timeout=8)
+    except (OSError, RuntimeError):
+        # Cancel the current job IDs: submitting stop may have replaced a start job.
+        # A running oneshot can survive cancellation. Preserve the main sshd process.
+        try:
+            jobs = current_jobs()
+            if jobs:
+                command("systemctl", "cancel", *jobs.values(), check=False, timeout=5)
+        finally:
+            for unit in pending:
+                scope = ("--kill-who=control",) if unit.startswith("ssh.") else ()
+                command("systemctl", "kill", *scope, "--signal=SIGKILL", unit, check=False, timeout=5)
+        raise
+
+
+def restore_access(token=None, *, boot=False, request=None):
     folder = DATA / "access-rollback"
     journal = folder / "pending.json"
     try:
-        current = json.loads(journal.read_bytes())["id"]
+        pending = json.loads(journal.read_bytes())
     except FileNotFoundError:
         return
+    current = pending["id"]
     if token is not None and token != current:
         return
+    if request is not None and pending["installation"] != request["state"]["installation"]:
+        raise RuntimeError("Журнал доступа принадлежит другой установке")
     # Fence late launches before trying the lock held by a potentially stuck worker.
     # A delayed watchdog can only stop workers belonging to its own transaction.
     stopping = folder / ("stopping-" + current)
     stopping.touch(mode=0o600)
+    stop_error = None
     if not boot:
-        command("systemctl", "stop", f"setup-vps-change-{current}-*.service")
-    with transaction_lock(folder):
+        workers = f"setup-vps-change-{current}-*.service"
+        try:
+            command("systemctl", "stop", workers, timeout=10)
+        except (OSError, RuntimeError) as exc:
+            stop_error = exc
+            with contextlib.suppress(OSError, RuntimeError):
+                command("systemctl", "kill", "--signal=SIGKILL", workers, check=False, timeout=5)
+    with transaction_lock(folder, timeout=12):
         record = json.loads(journal.read_bytes()) if journal.exists() else {}
         if record.get("id") != current:
             stopping.unlink(missing_ok=True)
             return
-        if not boot:
-            # Killing systemctl in the worker does not cancel jobs it sent to PID 1.
-            units = {"ufw.service", "setup-vps-ingress.service"}
-            if record["socket"] is not None:
-                units.update(("ssh.service", "ssh.socket"))
-            jobs = command("systemctl", "list-jobs", "--no-legend", "--full", "--plain", capture=True)
-            pending = {
-                fields[1] for fields in map(str.split, jobs.splitlines())
-                if len(fields) >= 2 and fields[1] in units
-            }
-            if pending:
-                command("systemctl", "--job-mode=ignore-dependencies", "stop", *sorted(pending))
-        restore_ssh_settings(record)
-        try:
-            command(
-                "/usr/bin/python3", "-IB", folder / "ingress.py",
-                "--restore-boot" if boot else "--restore", folder,
+        with contextlib.ExitStack() as restore:
+            # Each part gets an attempt even if an earlier part fails. Restore the
+            # SSH listener before UFW hooks and the independent kernel snapshot replay.
+            restore.callback(
+                command, "/usr/bin/python3", "-IB", folder / "ingress.py",
+                "--restore-boot" if boot else "--restore", folder, timeout=120,
             )
-        finally:
             if record["socket"] is not None:
-                reload_ssh(record["socket"], boot=boot)
-        finish_access_journal(journal)
+                restore.callback(reload_ssh, record["socket"], boot=boot, timeout=8)
+            restore.callback(restore_ssh_settings, record)
+            if request is not None:
+                install_recovery_helpers(folder, request)
+                install_access_boot_unit(journal)
+            if not boot:
+                # Killing the worker does not cancel jobs it already sent to PID 1.
+                stop_access_jobs(folder, record["socket"])
+            if stop_error is not None:
+                raise stop_error
+        finish_access_journal(journal, timeout=10)
         stopping.unlink(missing_ok=True)
 
 
@@ -1762,24 +2507,49 @@ def run_access_change(token, action, **options):
         raise RuntimeError("Этап переключения доступа прерван")
 
 
+def apply_ssh_policy(journal, record, port, username, *, resume):
+    main = Path("/etc/ssh/sshd_config")
+    auth = Path("/etc/ssh/sshd_config.d/40-cloud-init.conf")
+    addresses = ssh_socket_addresses(port)
+    binds = "[Socket]\nListenStream=\n" + "".join(f"ListenStream={a}\n" for a in addresses)
+    if len(addresses) > 1:
+        binds += "BindIPv6Only=ipv6-only\n"
+    files = {SSH_SOCKET_DROPIN: binds.encode()}
+    if resume:
+        # Preserve other sshd settings of an installation sealed by an older installer.
+        content = main.read_bytes()
+        if not content.startswith(b"LogLevel VERBOSE\n"):
+            files[main] = b"LogLevel VERBOSE\n" + content
+    else:
+        files[main] = ssh_config_text(auth, port, username).encode()
+        files[auth] = auth_rules().encode()
+    changes = {path: content for path, content in files.items()
+               if not path.is_file() or path.read_bytes() != content}
+    if changes:
+        # Older pending journals may cover only the firewall, or only an active socket.
+        snapshot_ssh_files(record["files"], changes)
+        if record["socket"] is None:
+            record["socket"] = command("systemctl", "is-active", "--quiet", "ssh.socket",
+                                       quiet=True, check=False) == 0
+        atomic(journal, json.dumps(record))
+        for path, content in changes.items():
+            atomic(path, content, 0o644)
+    validate_sshd(main, port, username)
+    if changes or not resume:
+        reload_ssh(record["socket"], verify_port=port)
+    else:
+        command("systemctl", "daemon-reload")
+        validate_ssh_boot(port)
+
+
 def change_access(token, action, options):
     with access_step(token) as (journal, record):
+        if action in ("allow-ssh", "firewall"):
+            command("/usr/bin/python3", "-IB", journal.with_name("ingress.py"), "--check-ufw")
         if action == "allow-ssh":
             command("ufw", "prepend", "allow", f"{options['port']}/tcp")
-        elif action == "switch-ssh":
-            port, username = options["port"], options["username"]
-            main = Path("/etc/ssh/sshd_config")
-            auth = Path("/etc/ssh/sshd_config.d/40-cloud-init.conf")
-            atomic(auth, auth_rules(), 0o644)
-            atomic(main, ssh_config_text(auth, port, username), 0o644)
-            if record["socket"]:
-                binds = f"[Socket]\nListenStream=\nListenStream=0.0.0.0:{port}\n"
-                inet6 = Path("/proc/net/if_inet6")
-                if inet6.exists() and inet6.read_text().strip():
-                    binds += f"ListenStream=[::]:{port}\nBindIPv6Only=ipv6-only\n"
-                atomic(SSH_SOCKET_DROPIN, binds, 0o644)
-            validate_sshd(main, port, username)
-            reload_ssh(record["socket"])
+        elif action in ("switch-ssh", "resume-ssh"):
+            apply_ssh_policy(journal, record, options["port"], options["username"], resume=action == "resume-ssh")
         elif action == "handoff":
             shadow = command("getent", "shadow", "root", capture=True, quiet=True).split(":")
             if len(shadow) != 9 or shadow[0] != "root":
@@ -1793,7 +2563,8 @@ def change_access(token, action, options):
             ports = options["ports"]
             if options["assets"] is not None:
                 install_server_assets(options["assets"], ports)
-                command("systemctl", "daemon-reload")
+            order_firewall_boot()
+            command("systemctl", "daemon-reload")
             command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
             command("/usr/bin/python3", "-IB", INGRESS, "--install")
         else:
@@ -1809,14 +2580,12 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
         token = record["id"]
         with access_step(token):
             # A resumed transition must use the current rollback code with its original snapshot.
-            helpers = {
-                "ingress.py": request["server_assets"]["ingress.py"].encode("utf-8"),
-                "recover.py": BOOTSTRAP_SOURCE,
-            }
-            for name, content in helpers.items():
-                helper = journal.with_name(name)
-                if not helper.is_file() or helper.read_bytes() != content:
-                    atomic(helper, content)
+            install_recovery_helpers(journal.parent, request)
+            if not journal.with_name("firewall.json").is_file():
+                raise RuntimeError("Отсутствует исходный снимок firewall для незавершённого переключения SSH")
+            command("/usr/bin/python3", "-IB", journal.with_name("ingress.py"), "--snapshot", journal.parent,
+                    timeout=10)
+            install_access_boot_unit(journal)
     else:
         # Covers existing installations, the first run after reboot, and repairs after Docker starts.
         token = arm_access_rollback(request)
@@ -1824,6 +2593,8 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
     try:
         command("systemctl", "restart", timer)
         assets = request["server_assets"] if install_assets else None
+        if install_assets:
+            run_access_change(token, "resume-ssh", port=ports["ssh"], username=request["state"]["username"])
         run_access_change(token, "firewall", ports=ports, assets=assets)
         event(progress="Проверка нового входа по SSH с включённым firewall")
         wait_key(ports["ssh"], hostkey, final=True)
@@ -1834,7 +2605,7 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
         raise
     finally:
         if not journal.exists():
-            command("systemctl", "stop", timer, quiet=True, check=False)
+            command("systemctl", "stop", timer, quiet=True, check=False, timeout=8)
     event(secured=True)
 
 
@@ -1846,7 +2617,7 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
     main = Path("/etc/ssh/sshd_config")
     auth = Path("/etc/ssh/sshd_config.d/40-cloud-init.conf")
     # Finish a previous attempt before taking a new baseline via the provider's login.
-    restore_access()
+    restore_access(request=request)
     legacy = DATA / "ssh-rollback"
     manifest = legacy / "manifest.json"
     if manifest.exists() and not (legacy / "committed").exists():
@@ -1859,7 +2630,7 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
         and 1000 <= row.pw_uid < 60000
         and row.pw_shell.rsplit("/", 1)[-1] not in ("false", "nologin", "")
     }
-    paths = [main, auth, SSH_READY] + ([SSH_SOCKET_DROPIN] if active else [])
+    paths = (main, auth, SSH_READY, SSH_SOCKET_DROPIN)
     token = arm_access_rollback(request, paths, active, shells)
     timer = "setup-vps-rollback-" + token + ".timer"
     try:
@@ -1986,7 +2757,7 @@ def deploy(req):
             with apt_daily_session():
                 if not req.get("resume"):
                     event(progress="Проверка доступности пакетов ОС до изменения SSH")
-                    preflight_os_packages(distro, suite, arch, req["compose_yaml"])
+                    default_snapshotter = preflight_os_packages(distro, suite, arch, req["compose_yaml"])
                 else:
                     update_apt_indexes()
                 if missing_firewall:
@@ -1994,6 +2765,9 @@ def deploy(req):
                     missing = [tool for tool in missing_firewall if not shutil.which(tool)]
                     if missing:
                         raise RuntimeError("После установки APT отсутствуют команды firewall: " + ", ".join(missing))
+        if not req.get("resume"):
+            preflight_build_resources(default_snapshotter)
+            preflight_external_sources(arch)
         if not prepare_ssh(req, ports, provider_accounts):
             return
         event(progress="Включение UFW и фильтра IPv4/IPv6 до публикаций Docker")
@@ -2010,7 +2784,7 @@ def deploy(req):
             reboot_system(before, confirm=True)
             return
         event(progress="Установка пакетов, Docker и Docker Compose")
-        with apt_daily_session():
+        with apt_daily_session(), protect_package_firewall():
             packages(distro, suite, arch, req["compose_yaml"])
         event(progress="Настройка Fail2ban и ротации журналов")
         configure_fail2ban(ports)

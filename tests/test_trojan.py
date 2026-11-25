@@ -13,7 +13,10 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import provision
+import vps_ports
 import vps_trojan as trojan
+from tests.test_port_firewall import StackFixture
+from vps_trojan import Server
 
 
 def default_template():
@@ -31,6 +34,37 @@ def default_template():
             ],
         },
     }
+
+
+def disable_in_database(stored, expected, owner):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE inbounds (id INTEGER PRIMARY KEY, tag, port INTEGER, protocol, node_id, enable)")
+        db.execute("CREATE TABLE clients (id INTEGER PRIMARY KEY, email)")
+        db.execute("CREATE TABLE client_inbounds (inbound_id INTEGER, client_id INTEGER)")
+        db.execute(
+            "INSERT INTO inbounds VALUES (?, ?, ?, ?, ?, ?)",
+            (stored["id"], stored["tag"], stored["port"], stored["protocol"],
+             stored.get("nodeId"), stored["enable"]),
+        )
+        for index, client in enumerate(stored["settings"]["clients"]):
+            db.execute("INSERT INTO clients VALUES (?, ?)", (index, client["email"]))
+            db.execute("INSERT INTO client_inbounds VALUES (?, ?)", (stored["id"], index))
+
+        def sql(statement, *args):
+            params = dict(pair.split("=", 1) for pair in args[1::2])
+            query = statement.replace(":'tag'", ":tag").replace(":'email'", ":email")
+            if sqlite3.sqlite_version_info < (3, 35) and query.rstrip().endswith("RETURNING 1;"):
+                # Focal and Bullseye SQLite can report the same guarded UPDATE via rowcount.
+                update, _ = query.rsplit("RETURNING 1;", 1)
+                matched = db.execute(update, params).rowcount
+            else:
+                matched = db.execute(query, params).fetchone() is not None
+            stored["enable"] = bool(db.execute("SELECT enable FROM inbounds").fetchone()[0])
+            return "1" if matched else ""
+
+        server = Server(None)
+        server.sql = sql
+        server.disable_owned(expected, owner)
 
 
 class TrojanRoutingTests(unittest.TestCase):
@@ -152,23 +186,20 @@ class TrojanRoutingTests(unittest.TestCase):
         self.assertEqual(result[3]["domains"].count("geosite:category-ru"), 1)
         self.assertIn(r"regexp:.*\.ru$", result[3]["domains"])
 
-    def test_failed_core_check_or_stale_edit_precedes_add_and_publication(self):
-        for stage in ("check_config", "replace_rules"):
-            with self.subTest(stage=stage):
-                panel, server, publish = Mock(), Mock(spec=trojan.Server), Mock()
-                panel.request.side_effect = [[], {"xraySetting": default_template()}]
-                server.listening.return_value = False
-                getattr(server, stage).side_effect = RuntimeError(stage)
-                owner = {"tag": "test", "email": "test", "address": "1.1.1.1"}
-                with self.assertRaisesRegex(RuntimeError, stage):
-                    trojan.create(32145, owner, panel, server, publish)
-                self.assertEqual(
-                    [c.args[0] for c in panel.request.call_args_list],
-                    ["panel/api/inbounds/list/slim", "panel/api/xray/"],
-                )
-                if stage == "check_config":
-                    server.replace_rules.assert_not_called()
-                publish.assert_not_called()
+    def test_failed_core_check_precedes_add_and_publication(self):
+        panel, server, publish = Mock(), Mock(spec=trojan.Server), Mock()
+        panel.request.side_effect = [[], {"xraySetting": default_template()}]
+        server.listening.return_value = False
+        server.check_config.side_effect = RuntimeError("check_config")
+        owner = {"tag": "test", "email": "test", "address": "1.1.1.1"}
+        with self.assertRaisesRegex(RuntimeError, "check_config"):
+            trojan.create(32145, owner, panel, server, publish)
+        self.assertEqual(
+            [c.args[0] for c in panel.request.call_args_list],
+            ["panel/api/inbounds/list/slim", "panel/api/xray/"],
+        )
+        server.replace_rules.assert_not_called()
+        publish.assert_not_called()
 
     def test_failed_activation_restores_previous_rules_and_stale_runtime_can_recover(self):
         original = default_template()
@@ -176,8 +207,11 @@ class TrojanRoutingTests(unittest.TestCase):
         desired["routing"]["rules"] = trojan.required_rules(original)
         panel, server = Mock(), Mock(spec=trojan.Server)
         server.routes_active.return_value = False
-        with self.assertRaisesRegex(RuntimeError, "не применил"):
-            trojan.apply_routes(panel, server, original, desired)
+        row = {"id": 7, "port": 24443, "tag": "test", "enable": False}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trojan, "DATA", Path(tmp)):
+            with self.assertRaisesRegex(RuntimeError, "не применил"):
+                with trojan.apply_routes(panel, server, original, desired, row, False):
+                    self.fail("unverified routing reached the inbound")
         self.assertEqual(
             [c.args for c in server.replace_rules.call_args_list],
             [(original, desired["routing"]["rules"]), (desired, original["routing"]["rules"])],
@@ -186,13 +220,20 @@ class TrojanRoutingTests(unittest.TestCase):
         server.reset_mock()
         panel.reset_mock()
         server.routes_active.side_effect = [False, True]
-        trojan.apply_routes(panel, server, desired, desired)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trojan, "DATA", Path(tmp)):
+            with trojan.apply_routes(panel, server, desired, desired, row, False):
+                pass
         server.replace_rules.assert_not_called()
         panel.request.assert_called_once_with("panel/api/server/restartXrayService", {})
 
 
 class ConnectionTests(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        data = patch.object(trojan, "DATA", Path(temp.name))
+        data.start()
+        self.addCleanup(data.stop)
         self.owner = {"tag": "owned", "email": "client-one", "address": "2001:4860::1"}
 
     def test_removed_inbound_points_to_client_and_port_cleanup(self):
@@ -283,10 +324,8 @@ class ConnectionTests(unittest.TestCase):
 
     def test_qr_encodes_exactly_the_displayed_uri_without_secret_in_arguments(self):
         link = "trojan://test-only@1.1.1.1:24443?type=tcp&security=none#Подключение"
-        with (
-            patch("sys.stdout", new_callable=io.StringIO) as output,
-            patch("subprocess.run") as run,
-        ):
+        with patch("sys.stdout", new_callable=io.StringIO) as output, \
+                patch("subprocess.run") as run:
             trojan.display(link)
         self.assertEqual(output.getvalue(), link + "\n")
         self.assertEqual(run.call_args.kwargs["input"], link.encode("utf-8"))
@@ -331,22 +370,20 @@ class ConnectionTests(unittest.TestCase):
         publish.assert_not_called()
 
     def test_create_without_port_uses_the_installers_port_only_while_empty(self):
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            closing(sqlite3.connect(":memory:")) as db,
-            patch.object(trojan, "DATA", Path(temp)),
-            patch.dict(sys.modules, {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4)}),
-            patch.dict(os.environ),
-            patch.object(os, "umask"),
-            patch.object(os, "geteuid", create=True, return_value=0),
-            patch.object(trojan.shutil, "which", return_value="/usr/bin/qrencode"),
-            patch.object(trojan, "Stack") as stack,
-            patch.object(trojan, "manage", return_value=[(31567, "tcp")]) as manage,
-            patch.object(trojan.getpass, "getpass") as password,
-            patch.object(trojan, "Panel"),
-            patch.object(trojan, "create", return_value="test URI") as create,
-            patch.object(trojan, "display") as display,
-        ):
+        with tempfile.TemporaryDirectory() as temp, \
+                closing(sqlite3.connect(":memory:")) as db, \
+                patch.object(trojan, "DATA", Path(temp)), \
+                patch.dict(sys.modules, {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4)}), \
+                patch.dict(os.environ), \
+                patch.object(os, "umask"), \
+                patch.object(os, "geteuid", create=True, return_value=0), \
+                patch.object(trojan.shutil, "which", return_value="/usr/bin/qrencode"), \
+                patch.object(trojan, "Stack") as stack, \
+                patch.object(trojan, "manage", return_value=[(31567, "tcp")]) as manage, \
+                patch.object(trojan.getpass, "getpass") as password, \
+                patch.object(trojan, "Panel"), \
+                patch.object(trojan, "create", return_value="test URI") as create, \
+                patch.object(trojan, "display") as display:
             data = Path(temp)
             (data / "ports.json").write_text(
                 json.dumps({"ssh": 31100, "panel": 31200, "inbound": 31567})
@@ -472,7 +509,7 @@ class ConnectionTests(unittest.TestCase):
     def test_failed_publication_leaves_newly_enabled_inbound_disabled_for_retry(self):
         template = default_template()
         template["routing"]["rules"] = trojan.required_rules(template)
-        row = trojan.inbound_spec(32145, self.owner)
+        row = dict(trojan.inbound_spec(32145, self.owner), id=9)
         panel, server = Mock(), Mock()
         calls = []
 
@@ -490,6 +527,7 @@ class ConnectionTests(unittest.TestCase):
         panel.request.side_effect = request
         server.listening.return_value = True
         server.connection.return_value = row
+        server.disable_owned.side_effect = lambda expected, owner: disable_in_database(row, expected, owner)
         with self.assertRaisesRegex(RuntimeError, "publication failed"):
             trojan.create(
                 32145,
@@ -500,7 +538,7 @@ class ConnectionTests(unittest.TestCase):
             )
         self.assertFalse(row["enable"])
         self.assertEqual(
-            [body["enable"] for path, body in calls if path.endswith("/setEnable/9")], [True, False]
+            [body["enable"] for path, body in calls if path.endswith("/setEnable/9")], [True]
         )
 
     def test_resume_retries_a_name_taken_while_the_inbound_was_disabled(self):
@@ -523,3 +561,227 @@ class ConnectionTests(unittest.TestCase):
             ["trojan-connection2", "trojan-connection3"],
         )
         self.assertEqual((link.fragment, link.username), ("trojan-connection3", password))
+
+
+class CreateRollbackTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        data = patch.object(trojan, "DATA", self.data)
+        data.start()
+        self.addCleanup(data.stop)
+        self.port = 24443
+        self.owner = trojan.saved_owner(self.data, self.port, True, "1.1.1.1")
+        self.template = default_template()
+        self.template["routing"]["rules"].insert(1, {"domain": ["example.net"], "outboundTag": "direct"})
+        self.original = copy.deepcopy(self.template)
+        self.active = copy.deepcopy(self.template)
+        self.row = None
+        self.panel = Mock()
+        self.panel.request.side_effect = self.request
+        self.server = Mock(spec=trojan.Server)
+        self.server.listening.side_effect = lambda port: bool(self.row and self.row["enable"])
+        self.server.routes_active.side_effect = lambda: (
+            trojan.required_rules(self.active) == self.active["routing"]["rules"]
+        )
+        self.server.replace_rules.side_effect = self.replace_rules
+        self.server.occupied_names.return_value = []
+        self.server.claim_remark.side_effect = self.rename
+        self.server.connection.side_effect = lambda port, owner: copy.deepcopy(self.row)
+        self.server.disable_owned.side_effect = lambda expected, owner: disable_in_database(self.row, expected, owner)
+
+    def rename(self, row, name):
+        self.row["remark"] = name
+        return name
+
+    def replace_rules(self, before, rules):
+        if before["routing"]["rules"] != self.template["routing"]["rules"]:
+            raise trojan.RoutingConflict("Шаблон Xray изменился")
+        self.template["routing"]["rules"] = copy.deepcopy(rules)
+
+    def request(self, path, body=None):
+        if path.endswith("/list/slim"):
+            return [copy.deepcopy(self.row)] if self.row else []
+        if path.endswith("/xray/"):
+            return {"xraySetting": copy.deepcopy(self.template)}
+        if path.endswith("/add"):
+            self.row = dict(copy.deepcopy(body), id=7)
+            return copy.deepcopy(self.row)
+        if path.endswith("/setEnable/7"):
+            self.row["enable"] = body["enable"]
+        elif path.endswith("/restartXrayService"):
+            self.active = copy.deepcopy(self.template)
+        else:
+            self.fail(path)
+
+    def create(self, publish=lambda: None):
+        return trojan.create(self.port, self.owner, self.panel, self.server, publish)
+
+    def test_rejected_add_preserves_saved_and_running_global_rules(self):
+        def reject(path, body=None):
+            if path.endswith("/inbounds/add"):
+                raise RuntimeError("add rejected")
+            return self.request(path, body)
+
+        self.panel.request.side_effect = reject
+        with self.assertRaisesRegex(RuntimeError, "add rejected"):
+            self.create()
+        self.assertEqual(self.template, self.original)
+        self.assertEqual(self.active, self.original)
+        self.assertIsNone(self.row)
+
+    def test_stale_route_write_leaves_disabled_inbound_and_preserves_admin_settings(self):
+        edited = copy.deepcopy(self.original)
+        edited["routing"]["rules"].insert(0, {"ip": ["192.0.2.1"], "outboundTag": "direct"})
+
+        def race(before, rules):
+            self.template = copy.deepcopy(edited)
+            self.replace_rules(before, rules)
+
+        self.server.replace_rules.side_effect = race
+        with self.assertRaisesRegex(trojan.RoutingConflict, "Шаблон"):
+            self.create(lambda: self.fail("port was published"))
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, edited)
+
+    def test_lost_add_response_leaves_a_disabled_row_resumable_with_the_same_client(self):
+        def lose_response(path, body=None):
+            result = self.request(path, body)
+            if path.endswith("/inbounds/add"):
+                raise OSError("connection lost")
+            return result
+
+        self.panel.request.side_effect = lose_response
+        with self.assertRaisesRegex(OSError, "connection lost"):
+            self.create()
+        self.assertEqual(self.active, self.original)
+        self.assertEqual(self.template, self.original)
+        self.assertFalse(self.row["enable"])
+        client = copy.deepcopy(self.row["settings"]["clients"][0])
+        self.panel.request.side_effect = self.request
+        self.assertEqual(urlsplit(self.create()).username, client["password"])
+        self.assertEqual(self.row["settings"]["clients"], [client])
+
+    def test_publication_failure_restores_rules_and_leaves_disabled_row_for_retry(self):
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(Mock(side_effect=RuntimeError("publication failed")))
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, self.original)
+        self.assertEqual(self.active, self.original)
+
+    def test_rollback_cannot_disable_a_replacement_inbound_with_the_same_numeric_id(self):
+        def replace_and_fail():
+            replacement = {**self.owner, "email": "manual-client", "tag": "manual-tag"}
+            self.row = dict(trojan.inbound_spec(self.port, replacement), id=7, enable=True)
+            raise RuntimeError("publication failed")
+
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(replace_and_fail)
+        self.assertTrue(self.row["enable"])
+        self.assertEqual(self.row["tag"], "manual-tag")
+
+    def test_failed_retry_of_an_interrupted_creation_restores_its_routing_changes(self):
+        def interrupt(path, body=None):
+            if path.endswith("/setEnable/7"):
+                raise SystemExit("power lost")
+            return self.request(path, body)
+
+        self.panel.request.side_effect = interrupt
+        with self.assertRaisesRegex(SystemExit, "power lost"):
+            self.create()
+        self.assertFalse(self.row["enable"])
+        self.assertNotEqual(self.active, self.original)
+        self.panel.request.side_effect = self.request
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(Mock(side_effect=RuntimeError("publication failed")))
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, self.original)
+        self.assertEqual(self.active, self.original)
+
+    def test_failed_retry_restores_an_enabled_unpublished_inbound_after_power_loss(self):
+        with self.assertRaises(SystemExit):
+            self.create(Mock(side_effect=SystemExit("power lost before publishing")))
+        self.assertTrue(self.row["enable"])
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(Mock(side_effect=RuntimeError("publication failed")))
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, self.original)
+
+    def test_failed_retry_preserves_a_previously_committed_publication_after_power_loss(self):
+        with self.assertRaises(SystemExit):
+            self.create(Mock(side_effect=SystemExit("power lost after publishing")))
+        saved = copy.deepcopy(self.template)
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            trojan.create(
+                self.port, self.owner, self.panel, self.server,
+                Mock(side_effect=RuntimeError("verification failed")), already_published=True,
+            )
+        self.assertTrue(self.row["enable"])
+        self.assertEqual(self.template, saved)
+
+    def test_failure_keeps_enabled_inbound_and_preexisting_global_rules(self):
+        link = self.create()
+        before = copy.deepcopy(self.template)
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(Mock(side_effect=RuntimeError("publication failed")))
+        self.assertTrue(self.row["enable"])
+        self.assertEqual(self.template, before)
+        self.assertEqual(self.active, before)
+        self.assertEqual(trojan.client_link(self.row, self.owner), link)
+
+    def test_route_rollback_preserves_a_concurrent_panel_edit(self):
+        manual = {"domain": ["admin.example"], "outboundTag": "direct"}
+
+        def fail():
+            self.template["routing"]["rules"].insert(0, manual)
+            raise RuntimeError("publication failed")
+
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(fail)
+        self.assertEqual(self.template["routing"]["rules"], [manual, *self.original["routing"]["rules"]])
+        self.assertEqual(self.active, self.template)
+        self.assertFalse(self.row["enable"])
+
+    def test_route_rollback_reports_conflict_if_an_administrator_changed_an_affected_rule(self):
+        def fail():
+            self.template["routing"]["rules"][-1]["domain"].append("domain:admin.example")
+            raise RuntimeError("publication failed")
+
+        with self.assertRaisesRegex(RuntimeError, "не удалось подтвердить откат"):
+            self.create(fail)
+        self.assertIn("domain:admin.example", self.template["routing"]["rules"][-1]["domain"])
+        self.assertFalse(self.row["enable"])
+
+    def test_command_checks_recreated_listener_before_opening_the_firewall(self):
+        (self.data / "ports.json").write_text(json.dumps({"ssh": 22001, "panel": 22002, "inbound": 443}))
+        (self.data / "username").write_text("tester")
+        (self.data / "compose.yaml").write_bytes(Path(trojan.__file__).with_name("compose.yaml").read_bytes())
+        (self.data / vps_ports.PUBLISHED).parent.mkdir(parents=True)
+        vps_ports.write_list(self.data, {(443, "tcp")})
+        stack = StackFixture(self.data)
+        checked = []
+
+        def listener(port):
+            checked.append(stack.allowed.copy())
+            if stack.recreates:
+                raise ValueError("Xray не открыл 24443/tcp")
+
+        self.server.wait_listening.side_effect = listener
+        with patch.object(trojan, "PROJECT", self.data), \
+                patch.dict(sys.modules, {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4)}), \
+                patch.dict(os.environ), \
+                patch.object(os, "umask"), \
+                patch.object(os, "geteuid", create=True, return_value=0), \
+                patch.object(trojan.shutil, "which", return_value="/usr/bin/qrencode"), \
+                patch.object(trojan, "Stack", return_value=stack), \
+                patch.object(trojan, "Server", return_value=self.server), \
+                patch.object(trojan, "Panel", return_value=self.panel), \
+                patch.object(trojan.getpass, "getpass", return_value="example"), \
+                self.assertRaisesRegex((RuntimeError, ValueError), "Xray не открыл"):
+            trojan.main(["create", str(self.port)])
+        self.assertEqual(checked, [{"443/tcp"}, {"443/tcp"}])
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, self.original)
+        self.assertEqual(stack.published(), {"443/tcp"})
+        self.assertEqual(stack.allowed, {"443/tcp"})

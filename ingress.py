@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
+from contextvars import ContextVar
 from pathlib import Path
 
 CONFIG = Path("/etc/setup-vps/ingress.nft")
@@ -23,6 +24,8 @@ RECOVERY_ROOT = Path("/")
 FIREWALL_UNITS = ("ufw.service", "setup-vps-ingress.service")
 BUILTIN_CHAINS = ("INPUT", "FORWARD", "OUTPUT")
 UFW_PREFIXES = ("ufw-", "ufw6-")
+RECOVERING = ContextVar("recovering", default=False)
+NFT_BOOT_ORDER = "etc/systemd/system/nftables.service.d/90-setup-vps-order.conf"
 RECOVERY_FILES = (
     "etc/default/ufw", "etc/ufw/ufw.conf", "etc/ufw/user.rules", "etc/ufw/user6.rules",
     "etc/ufw/after.rules", "etc/ufw/after6.rules",
@@ -30,10 +33,15 @@ RECOVERY_FILES = (
     "etc/systemd/system/setup-vps-ingress.service",
     "run/systemd/system/setup-vps-ingress.service",
     "etc/systemd/system/ufw.service", "run/systemd/system/ufw.service",
+    NFT_BOOT_ORDER,
 )
 
 
 def run(*args, data=None):
+    if RECOVERING.get():
+        # Kill the entire command group before replaying rules. A hook child can
+        # ignore TERM after its parent exits, outliving timeout's kill-after grace.
+        args = ("/usr/bin/timeout", "--signal=KILL", "5s", *args)
     return subprocess.run(args, input=data, text=True, stdout=subprocess.PIPE, check=True).stdout
 
 
@@ -143,17 +151,25 @@ def ufw_active():
     raise RuntimeError("UFW не сообщил состояние сетевого экрана")
 
 
-def ufw_sysctls():
+def ufw_settings():
     defaults = RECOVERY_ROOT / "etc/default/ufw"
     conf = RECOVERY_ROOT / "etc/ufw/ufw.conf"
-    if not defaults.is_file() or not conf.is_file():
-        return {}
-    # ufw-init sources these files in this order. Respect an empty IPT_SYSCTL,
-    # quotes and administrator overrides without interpreting them as Python.
-    filename = run(
-        "/bin/sh", "-ec", '. "$1" >/dev/null; . "$2" >/dev/null; printf "%s" "${IPT_SYSCTL:-}"',
+    # Match ufw-init's shell expansion, assignment order and exact "yes" comparison.
+    values = run(
+        "/bin/sh", "-ec", 'PATH=/sbin:/bin:/usr/sbin:/usr/bin; '
+        'for file in "$1" "$2"; do test -s "$file"; . "$file" >/dev/null; done; '
+        'printf "%s\\0%s" "${MANAGE_BUILTINS:-}" "${IPT_SYSCTL:-}"',
         "ufw", str(defaults), str(conf),
     )
+    builtins, separator, filename = values.partition("\0")
+    if not separator:
+        raise ValueError("Не удалось прочитать настройки UFW")
+    if builtins == "yes":
+        raise ValueError("MANAGE_BUILTINS=yes может удалить сторонние правила при включении UFW")
+    return filename
+
+
+def ufw_sysctls(filename):
     if not filename:
         return {}
     config = RECOVERY_ROOT / filename.lstrip("/") if filename.startswith("/") else Path(filename)
@@ -271,13 +287,14 @@ def restore_ufw_filter(tool, saved):
 def save_firewall(folder):
     manifest = folder / "firewall.json"
     if manifest.exists():
-        json.loads(manifest.read_bytes())
+        saved = json.loads(manifest.read_bytes())
+        order = RECOVERY_ROOT / NFT_BOOT_ORDER
+        if str(order) not in saved["files"]:
+            # An older installer never changed this drop-in. Capture it before resuming.
+            saved["files"][str(order)] = file_record(order)
+            replace(manifest, json.dumps(saved))
         return
-    defaults = RECOVERY_ROOT / "etc/default/ufw"
-    if defaults.exists() and re.search(
-        r"""(?im)^\s*(?:export\s+)?MANAGE_BUILTINS\s*=\s*["']?yes\b""", defaults.read_text()
-    ):
-        raise ValueError("MANAGE_BUILTINS=yes может удалить сторонние правила при включении UFW")
+    sysctl_file = ufw_settings()
     paths = {RECOVERY_ROOT / name for name in RECOVERY_FILES}
     # Some images link their UFW rules into another configuration directory.
     # UFW may write through such a link whereas our atomic writer replaces it.
@@ -307,23 +324,46 @@ def save_firewall(folder):
         filters[tool] = ufw_filter(rules)
     record = {
         "files": files, "units": services, "ufw": ufw_active(),
-        "table": table, "policies": policies, "ufw_filter": filters, "sysctls": ufw_sysctls(),
+        "table": table, "policies": policies, "ufw_filter": filters, "sysctls": ufw_sysctls(sysctl_file),
     }
     replace(manifest, json.dumps(record))
 
 
-def restore_ufw(saved, files, boot):
+def restore_firewall_unit(action, unit):
     # Ignore dependencies for these rescue jobs during early boot. Waiting
     # for network-pre.target (ordered after the recovery unit) would deadlock.
-    ctl = ("systemctl", "--job-mode=ignore-dependencies")
-    for unit in reversed(FIREWALL_UNITS):
-        load, state = unit_state(unit)
-        if not saved["units"][unit] and (state != "inactive" or (boot and load == "loaded")):
-            run(*ctl, "stop", unit)
-    for path in unit_links() - files.keys():
-        put_record(path, None)
-    for path, record in files.items():
-        put_record(path, record)
+    try:
+        run("systemctl", "--job-mode=ignore-dependencies", action, unit)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in (124, 137, -9):
+            # Timing out the D-Bus client leaves its job and UFW hooks in PID 1.
+            try:
+                jobs = run("systemctl", "list-jobs", "--no-legend", "--full", "--plain")
+                ids = [f[0] for f in map(str.split, jobs.splitlines()) if len(f) >= 2 and f[1] == unit]
+                if ids:
+                    run("systemctl", "cancel", *ids)
+            finally:
+                run("systemctl", "kill", "--signal=SIGKILL", unit)
+        raise
+
+
+def restore_ufw(saved, files, boot):
+    with ExitStack() as disk:
+        # Restore persistent settings even when PID 1 or a service stop job times out.
+        for path, record in files.items():
+            disk.callback(put_record, path, record)
+        for path in unit_links() - files.keys():
+            disk.callback(put_record, path, None)
+        for unit in reversed(FIREWALL_UNITS):
+            if not saved["units"][unit]:
+                load, state = unit_state(unit)
+                if state != "inactive" or (boot and load == "loaded"):
+                    if unit == "ufw.service":
+                        ufw_settings()
+                    restore_firewall_unit("stop", unit)
+    # An older journal may contain a destructive ufw.conf override. Leave its
+    # chains to the saved kernel rules instead of executing a flush-all hook.
+    ufw_settings()
     run("systemctl", "daemon-reload")
     for unit in FIREWALL_UNITS:
         if not saved["units"][unit]:
@@ -344,7 +384,7 @@ def restore_ufw(saved, files, boot):
                 put_record(path, None)
             if masks:
                 run("systemctl", "daemon-reload")
-            run(*ctl, "start", unit)
+            restore_firewall_unit("start", unit)
         finally:
             for path in masks:
                 put_record(path, files[path])
@@ -371,8 +411,9 @@ def restore_firewall(folder, boot):
     # UFW can change kernel settings even on failure. Attempt every independent
     # restore, including our SSH filter, and propagate errors so systemd retries.
     with ExitStack() as cleanup:
+        cleanup.callback(RECOVERING.reset, RECOVERING.set(True))
+        cleanup.callback(verify_ufw_state, saved["ufw"])
         nft = "add table inet setup_vps\ndelete table inet setup_vps\n" + saved["table"]
-        cleanup.callback(run, "nft", "-f", "-", data=nft)
         for tool, chains in saved["policies"].items():
             for chain, policy in chains.items():
                 cleanup.callback(run, tool, "-w", "-P", chain, policy)
@@ -380,8 +421,12 @@ def restore_firewall(folder, boot):
             cleanup.callback(restore_ufw_filter, tool, chains)
         for name, value in reversed(list(saved.get("sysctls", {}).items())):
             cleanup.callback(restore_sysctl, name, value)
+        cleanup.callback(run, "nft", "-f", "-", data=nft)
         restore_ufw(saved, files, boot)
-    if ufw_active() != saved["ufw"]:
+
+
+def verify_ufw_state(expected):
+    if ufw_active() != expected:
         raise RuntimeError("Не восстановлено исходное состояние UFW")
 
 
@@ -512,6 +557,7 @@ def verify(ssh, ports):
 
 
 def apply(ssh, ports, install):
+    ufw_settings()
     contents = nft_rules(ssh, ports)
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.
@@ -545,6 +591,9 @@ def apply(ssh, ports, install):
 
 def main(action, folder=None):
     os.environ["LC_ALL"] = "C"
+    if action == "--check-ufw" and folder is None:
+        ufw_settings()
+        return
     if action in ("--snapshot", "--restore", "--restore-boot"):
         if folder is None:
             raise ValueError("Не указан каталог отката firewall")

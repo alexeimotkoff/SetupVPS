@@ -200,8 +200,8 @@ class ToolUpdateTests(unittest.TestCase):
         old_command = self.standalone_port()
         journal = self.public_ip.parent / "vps-port-transaction.json"
         journal.write_bytes(b'{"before":"old","after":"new"}')
-        with (patch.object(provision, "event") as event,
-              patch.object(provision, "command", side_effect=AssertionError("external command"))):
+        with patch.object(provision, "event") as event, \
+                patch.object(provision, "command", side_effect=AssertionError("external command")):
             self.apply()
         before = event.call_args_list[0].kwargs["tools_before"]
         self.assertEqual(before["vps_ports.py"], hashlib.sha256(old_command).hexdigest())
@@ -222,11 +222,11 @@ class ToolUpdateTests(unittest.TestCase):
         private.mkdir(parents=True)
         path = private / "demo.state"
         path.touch()
-        with (patch.object(Path, "home", return_value=self.root),
-              patch.object(setup_vps, "read_state", return_value={"verified": False}),
-              patch.object(sys, "argv", ["setup_vps.py", "--update-tools", "--alias", "Demo"]),
-              patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")),
-              redirect_stderr(io.StringIO()) as console):
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(setup_vps, "read_state", return_value={"verified": False}), \
+                patch.object(sys, "argv", ["setup_vps.py", "--update-tools", "--alias", "Demo"]), \
+                patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
+                redirect_stderr(io.StringIO()) as console:
             try:
                 status = setup_vps.main()
             except SystemExit as exc:
@@ -239,10 +239,10 @@ class ToolUpdateTests(unittest.TestCase):
         private.mkdir(parents=True)
         (private / "demo.state").touch()
         state = {"host": "192.0.2.10", "verified": True}
-        with (patch.object(Path, "home", return_value=self.root),
-              patch.object(setup_vps, "read_state", return_value=state),
-              patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")),
-              self.assertRaisesRegex(ValueError, "IP")):
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(setup_vps, "read_state", return_value=state), \
+                patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
+                self.assertRaisesRegex(ValueError, "IP"):
             setup_vps.update_tools("demo", "192.0.2.11", Mock())
 
     @unittest.skipUnless(shutil.which("ssh"), "Requires the local OpenSSH client")
@@ -273,10 +273,10 @@ class ToolUpdateTests(unittest.TestCase):
 
         log = Mock()
         log.ssh_stderr.return_value = nullcontext(subprocess.DEVNULL)
-        with (patch.object(Path, "home", return_value=home),
-              patch.object(setup_vps, "read_state", return_value=state),
-              patch.object(setup_vps, "usable_public_key", return_value=b"test-key"),
-              patch.object(setup_vps, "send_tool_update", side_effect=inspect)):
+        with patch.object(Path, "home", return_value=home), \
+                patch.object(setup_vps, "read_state", return_value=state), \
+                patch.object(setup_vps, "usable_public_key", return_value=b"test-key"), \
+                patch.object(setup_vps, "send_tool_update", side_effect=inspect):
             setup_vps.update_tools("DEMO", None, log)
 
     def test_transport_sends_only_tools_after_authentication_and_checks_final_hashes(self):
@@ -323,8 +323,8 @@ print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
         process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"SETUPVPS-SU\ndenied\n"))
         state = {"installation": "0dc77ef0-87ba-45a1-96fe-b7f273f670ac", "username": "operator",
                  "root": "example-password"}
-        with (patch.object(setup_vps.subprocess, "Popen") as start,
-              self.assertRaisesRegex(ValueError, "подтвердил")):
+        with patch.object(setup_vps.subprocess, "Popen") as start, \
+                self.assertRaisesRegex(ValueError, "подтвердил"):
             start.return_value.__enter__.return_value = process
             setup_vps.send_tool_update(["ssh"], state, self.new, Mock(), subprocess.DEVNULL)
         self.assertEqual(process.stdin.getvalue(), b"")
@@ -342,8 +342,9 @@ print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
                 children.append(spawn(*args, **kwargs))
                 return children[-1]
 
-            with (self.subTest(prompt=prompt), patch.object(subprocess, "Popen", start),
-                  self.assertRaises(TimeoutError)):
+            with self.subTest(prompt=prompt), \
+                    patch.object(subprocess, "Popen", start), \
+                    self.assertRaises(TimeoutError):
                 setup_vps.send_tool_update(
                     [sys.executable, "-Bc", remote], state, self.new, Mock(), subprocess.DEVNULL, timeout=0.3
                 )

@@ -585,7 +585,7 @@ def recover(project, journal, roles, stack):
     finish(journal)
 
 
-def manage(project, data, stack, action, item=None):
+def manage(project, data, stack, action, item=None, *, verify_ready=None):
     roles = json.loads((data / "ports.json").read_bytes())
     if (
         set(roles) != {"ssh", "panel", "inbound"}
@@ -614,6 +614,8 @@ def manage(project, data, stack, action, item=None):
     stack.ingress("--verify")
     add = action == "add"
     if action == "list" or (item in managed) == add:
+        if add and verify_ready is not None:
+            verify_ready()
         return sorted(managed)
     if add:
         stack.free(item)
@@ -642,7 +644,8 @@ def manage(project, data, stack, action, item=None):
         "after": body.decode(),
         "postgres": db,
     }
-    atomic(journal, json.dumps(transaction).encode())
+    record = json.dumps(transaction).encode()
+    atomic(journal, record)
     try:
         install_block(path, roles["inbound"], (block.body,), body)
         write_list(project, after)
@@ -659,26 +662,27 @@ def manage(project, data, stack, action, item=None):
         stack.health(roles["panel"], base_path, after)
         stack.database(db)
         if add:
+            if verify_ready is not None:
+                verify_ready()
             stack.ingress("--sync")
         else:
             stack.ingress("--verify")
         finish(journal)
     except (Exception, KeyboardInterrupt) as failure:
-        if journal.exists():
-            try:
-                recover(project, journal, roles, stack)
-            except (Exception, KeyboardInterrupt) as rollback:  # noqa: BLE001 -- retain the journal on every rollback failure
-                raise RuntimeError(
-                    f"Сбой операции ({failure}). Не удалось завершить откат ({rollback}). Повторите vps-port list."
-                ) from failure
-            if isinstance(failure, KeyboardInterrupt):
-                raise KeyboardInterrupt(
-                    "Операция прервана. Прежние публикации восстановлены."
-                ) from failure
+        try:
+            # finish() may unlink the record before the directory fsync is interrupted.
+            if not journal.exists():
+                atomic(journal, record)
+            recover(project, journal, roles, stack)
+        except (Exception, KeyboardInterrupt) as rollback:
             raise RuntimeError(
-                f"{failure}. Прежние публикации восстановлены."
+                f"Сбой операции ({failure}). Не удалось завершить откат ({rollback}). Повторите vps-port list."
             ) from failure
-        raise
+        if isinstance(failure, KeyboardInterrupt):
+            raise KeyboardInterrupt(
+                "Операция прервана. Прежние публикации восстановлены."
+            ) from failure
+        raise RuntimeError(f"{failure}. Прежние публикации восстановлены.") from failure
     return sorted(after)
 
 

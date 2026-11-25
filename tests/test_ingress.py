@@ -24,13 +24,12 @@ class IngressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             defaults = Path(directory) / "ufw"
             defaults.write_text("IPV6=yes\n")
-            with (
-                patch.object(ingress, "run", side_effect=run),
-                patch.object(ingress, "Path", return_value=defaults),
-                patch.object(ingress, "ufw_files", return_value=[]),
-                patch.object(ingress, "replace"),
-                patch.object(ingress, "verify"),
-            ):
+            with patch.object(ingress, "run", side_effect=run), \
+                    patch.object(ingress, "Path", return_value=defaults), \
+                    patch.object(ingress, "ufw_files", return_value=[]), \
+                    patch.object(ingress, "ufw_settings"), \
+                    patch.object(ingress, "replace"), \
+                    patch.object(ingress, "verify"):
                 ingress.apply(22001, set(), install=True)
         self.assertEqual(active, {"ufw.service", "setup-vps-ingress.service"})
 

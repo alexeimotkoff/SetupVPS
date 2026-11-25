@@ -23,9 +23,11 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.request import ProxyHandler, build_opener
+from panel_probe import check_panel_token
 
 from provision import (
+    BULLSEYE_ARCHIVE_SH,
+    BULLSEYE_MIRROR_404,
     SERVER_ASSETS,
     TOOL_COMMANDS,
     TOOL_FILES,
@@ -104,6 +106,10 @@ def trust_option(key, state=None):
         folder = key.rsplit("/", 1)[0]
         return f"~/.ssh/{folder}/known_hosts"
     return None
+
+
+def local_known_hosts(sshdir, trust):
+    return sshdir / Path(trust).relative_to("~/.ssh")
 
 
 def uses_reference_options(state):
@@ -214,6 +220,14 @@ def lock_file(path):
 
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+def alias_lock(private, alias):
+    name = alias.lower()
+    # Keep the existing locks for ordinary aliases and reserve the two shared locks.
+    if name in ("ssh-config", "known-hosts"):
+        name = "." + name
+    return lock_file(private / (name + ".lock"))
 
 
 def ssh_options(options):
@@ -425,7 +439,7 @@ def rollback_local(alias, host, log, archive_legacy_key=False):
     log.step(f"ПК · Откат локальной установки {alias}")
     if not SAFE_ALIAS.fullmatch(alias):
         raise ValueError("Недопустимый алиас для отката")
-    with lock_file(private / (alias.lower() + ".lock")):
+    with alias_lock(private, alias):
         active = active_statepath(private, alias)
         alias = active.stem
         plain_path(active)
@@ -451,7 +465,7 @@ def rollback_local(alias, host, log, archive_legacy_key=False):
             plain_path(path)
         managed = state.get("layout") in (2, 3, 4)
         trust = trust_option(relative, state)
-        known_hosts = sshdir / trust.removeprefix("~/.ssh/") if trust else None
+        known_hosts = local_known_hosts(sshdir, trust) if trust else None
         archive_legacy_key = not shared and (archive_legacy_key or include_legacy.is_file())
         if managed:
             for path in (known_hosts.parent.parent, known_hosts.parent, known_hosts):
@@ -940,10 +954,7 @@ def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False):
             raise ValueError(
                 f"Туннель не открылся. Проверьте, свободен ли порт {ports['local']} на ПК."
             )
-        url = f"http://127.0.0.1:{ports['local']}{base_path}csrf-token"
-        with build_opener(ProxyHandler({})).open(url, timeout=10) as response:
-            if response.status != 200 or not json.load(response).get("success"):
-                raise ValueError("Панель вернула неожиданный ответ через SSH-туннель.")
+        check_panel_token(ports["local"], base_path)
     finally:
         session.stdin.close()
         session.stdout.close()
@@ -1173,15 +1184,13 @@ def update_configured_system(host, identity, trust, state, statepath, log):
     if current is None:
         log.step(f"VPS · Обновление существующей установки через {username} и su -")
         log.note("Введите пароль root в запросе su в этом терминале.")
-        with (
-            log.ssh_stderr() as errors,
-            staged_system_update(ssh, username, installation, errors) as command,
-            subprocess.Popen(
-                [ssh[0], "-tt", *ssh[1:], command],
-                stdout=subprocess.PIPE,
-                stderr=errors,
-            ) as process,
-        ):
+        with log.ssh_stderr() as errors, \
+                staged_system_update(ssh, username, installation, errors) as command, \
+                subprocess.Popen(
+                    [ssh[0], "-tt", *ssh[1:], command],
+                    stdout=subprocess.PIPE,
+                    stderr=errors,
+                ) as process:
             wait_for_su(process.stdout)
             requested = False
             # A remote PTY uses carriage returns for APT redraws and CRLF for protocol events.
@@ -1219,48 +1228,12 @@ def update_configured_system(host, identity, trust, state, statepath, log):
     log.note("Подтверждены новый boot_id, вход по ключу и Ookla Speedtest.")
 
 
-LEGACY_PANEL_PROBE = """import http.client, json, signal, subprocess, sys
-from urllib.parse import unquote
-
-print("\\nSETUPVPS-PANEL-READY", flush=True)
-expected = sys.stdin.buffer.readline().decode("ascii").rstrip("\\n")
-query = "SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key = 'webBasePath'), ''), '/')"
-lookup = ["docker", "exec", "3xui_postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
-          "-U", "xui", "-d", "xui", "-c", query]
-try:
-    row = subprocess.check_output(lookup, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    path, tail = row.decode("utf8").split("\\n")
-    # Compare decoded segments with the already validated workstation path.
-    segments = [unquote(part) for part in path.strip("/").split("/")]
-    if tail or not path or "//" in path or segments != expected.strip("/").split("/"):
-        sys.exit(1)
-    signal.alarm(10)
-    conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=10)
-    try:
-        conn.request("GET", expected + "csrf-token")
-        with conn.getresponse() as reply:
-            if reply.status != 200:
-                sys.exit(1)
-            body = reply.read(8193)
-    finally:
-        conn.close()
-    if len(body) > 8192:
-        sys.exit(1)
-    token = json.loads(body)
-    if not (isinstance(token, dict) and token.get("success") is True
-            and isinstance(token.get("obj"), str) and token["obj"]):
-        sys.exit(1)
-except (OSError, ValueError, RecursionError, http.client.HTTPException, subprocess.SubprocessError):
-    sys.exit(1)
-print("SETUPVPS-PANEL-OK")
-"""
-
-
 def verify_legacy_panel(host, identity, trust, state, base_path, errors):
     installation = str(uuid.UUID(state["installation"]))
     username = validate_username(state["username"])
     port = int(state["ports"]["panel"])
-    probe = shlex.join(["/usr/bin/python3", "-IuB", "-c", LEGACY_PANEL_PROBE, str(port)])
+    source = (HERE / "panel_probe.py").read_text(encoding="utf8")
+    probe = shlex.join(["/usr/bin/python3", "-IuB", "-c", source, "--legacy-path", str(port)])
     authenticated = "SETUPVPS-SU " + installation
     remote = (
         f'test "$(id -un)" = {shlex.quote(username)} && '
@@ -1296,11 +1269,12 @@ def install(args, log):
     private = sshdir / "vps-setup"
     private.mkdir(mode=0o700, exist_ok=True)
     config = sshdir / "config"
-    with lock_file(private / (alias.lower() + ".lock")):
+    with alias_lock(private, alias):
         statepath = active_statepath(private, alias)
         alias = args.alias = statepath.stem
         effective = ssh_config(alias).get("hostname", [alias])[0]
-        if effective not in (alias, host) or (effective == host and not statepath.exists()):
+        if (effective.casefold() not in (alias.casefold(), host)
+                or (effective == host and not statepath.exists())):
             raise ValueError(f"SSH-алиас {alias} уже используется. Выберите другое имя.")
         if statepath.exists():
             state = read_state(statepath)
@@ -1380,7 +1354,7 @@ def install(args, log):
         trust = trust_option(key, state)
         log.step("ПК · Подготовка ключа SSH")
         if trust:
-            pinfile = sshdir / trust.removeprefix("~/.ssh/")
+            pinfile = local_known_hosts(sshdir, trust)
             plain_path(pinfile.parent.parent)
             plain_path(pinfile.parent)
             pinfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1554,9 +1528,18 @@ python_ready() {
     [ -x /usr/bin/python3 ] && /usr/bin/python3 -I -c 'import secrets, shutil, ssl, sys, urllib.request, uuid; sys.exit(sys.version_info < (3, 8))'
 }
 if ! python_ready 2>/dev/null; then
+    if [ "$ID" = debian ] && { [ "${VERSION_ID:-}" = 10 ] || [ "${VERSION_CODENAME:-}" = buster ]; }; then
+        fail 'Debian 10 ships Python 3.7 and Docker below 28. Select Debian 11 or newer, or Ubuntu with Python 3.8+ and Docker 28+.'
+    fi
     [ -d /run/systemd/system ] && command -v apt-get >/dev/null || fail "Missing systemd or APT on $ID ${VERSION_ID:-}"
     printf 'Preparing Python 3 on %s %s\\n' "$ID" "${VERSION_ID:-}" >&2
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+    recover_bullseye() {
+        [ "$ID" = debian ] && [ "${VERSION_CODENAME:-}" = bullseye ] || return 1
+        printf '%s\\n' "$result" | grep -Eq 'BULLSEYE_404_PATTERN' || return 1
+        echo 'Checking the signed Debian archive for bullseye-security' >&2
+        BULLSEYE_ARCHIVE_SCRIPT
+    }
     eval "$(apt-config shell StateDir Dir::State/d)"
     (
         if ! flock -xn 9; then
@@ -1565,7 +1548,7 @@ if ! python_ready 2>/dev/null; then
         fi
         (
             waiting=
-            until result=$(apt-get -q update 2>&1); do
+            until result=$(apt-get -q update -o APT::Update::Error-Mode=any 2>&1); do
                 case "$result" in
                     *'Could not get lock '*'held by process'*|*'Could not get lock '*'Resource temporarily unavailable'*)
                         if [ -z "$waiting" ]; then
@@ -1573,18 +1556,23 @@ if ! python_ready 2>/dev/null; then
                             waiting=yes
                         fi
                         sleep 2 ;;
-                    *) printf '%s\\n' "$result"; exit 1 ;;
+                    *) printf '%s\\n' "$result"; recover_bullseye || exit 1; break ;;
                 esac
             done
             printf '%s\\n' "$result"
-            apt-get -o DPkg::Lock::Timeout=-1 -yq --no-remove install python3
+            set -- -o DPkg::Lock::Timeout=-1 -yq --no-remove
+            if ! result=$(apt-get "$@" --download-only install python3 2>&1); then
+                printf '%s\\n' "$result"
+                recover_bullseye "$@" --download-only install python3 || exit 1
+            fi
+            apt-get "$@" --no-download install python3
         ) 9>&-
     ) 9>>"${StateDir}/daily_lock" </dev/null >&2 || fail 'APT could not install python3; see SSH log'
 fi
 python_ready || fail "Full system Python 3.8+ required on $ID ${VERSION_ID:-}"
 printf 'SETUPVPS-READY\\n'
 exec /usr/bin/python3 -u -B -c "$1"
-"""
+""".replace("BULLSEYE_404_PATTERN", BULLSEYE_MIRROR_404).replace("BULLSEYE_ARCHIVE_SCRIPT", BULLSEYE_ARCHIVE_SH)
 
 
 def resume_connection(host, identity, trust, state):
@@ -1660,10 +1648,8 @@ except Exception as exc:
     )
     request = {"installation": installation, "username": username, "tools": assets}
     upload = wire_script((HERE / "provision.py").read_bytes()) + json.dumps(request).encode() + b"\n"
-    with (
-        subprocess.Popen([*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as proc,
-        ssh_deadline(proc, timeout),
-    ):
+    with subprocess.Popen([*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as proc, \
+            ssh_deadline(proc, timeout):
         if not any(line.strip() == authenticated.encode("ascii") for line in proc.stdout):
             raise ValueError("VPS не подтвердил пользователя и идентификатор завершённой установки")
         proc.stdin.write(state["root"].encode("ascii") + b"\n")
@@ -1711,7 +1697,7 @@ def update_tools(alias, supplied_host, log):
         raise ValueError("Недопустимый SSH-алиас")
     sshdir = Path.home() / ".ssh"
     private = sshdir / "vps-setup"
-    with lock_file(private / (alias.lower() + ".lock")):
+    with alias_lock(private, alias):
         statepath = active_statepath(private, alias)
         if not statepath.is_file():
             raise ValueError(f"Для алиаса {alias} нет сохранённых данных установки")
@@ -1729,7 +1715,7 @@ def update_tools(alias, supplied_host, log):
         key = identity_relative(alias, state)
         identity = sshdir / key
         trust = trust_option(key, state) or "~/.ssh/known_hosts"
-        pinfile = sshdir / trust.removeprefix("~/.ssh/")
+        pinfile = local_known_hosts(sshdir, trust)
         if not identity.is_file() or not pinfile.is_file():
             raise ValueError("Восстановите исходный SSH-ключ и файл known_hosts этой установки")
         assets = {name: (HERE / name).read_text(encoding="utf8") for name in TOOL_FILES}
@@ -1887,7 +1873,7 @@ def provision(
                     raise ValueError("Invalid SSH check port")
                 with lock_file(statepath.parent / "known-hosts.lock"):
                     trust_dir = (
-                        (Path.home() / ".ssh" / trust.removeprefix("~/.ssh/")).parent
+                        local_known_hosts(Path.home() / ".ssh", trust).parent
                         if trust
                         else identity.parent
                     )
