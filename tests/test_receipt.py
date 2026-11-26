@@ -156,6 +156,7 @@ class ReceiptTests(unittest.TestCase):
                     responses[route] = (status, body)
                     paths.clear()
                     process = MagicMock(stdin=io.BytesIO(), stdout=io.BytesIO(b"SETUPVPS_TUNNEL_READY\n"))
+                    process.__enter__.return_value = process
                     with self.subTest(status=status, size=len(body)), patch.object(setup_vps.subprocess, "Popen", return_value=process):
                         if accepted:
                             setup_vps.verify_tunnel("sample", {"local": server.server_port}, "/team/")
@@ -166,6 +167,28 @@ class ReceiptTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_tunnel_deadline_covers_both_greetings_and_the_panel_request(self):
+        timer = threading.Timer
+        script = ("import sys,time; print('started',flush=True); "
+                  "sys.stdout.write(sys.argv[1]); sys.stdout.flush(); time.sleep(1)")
+        for output in ("", "SETUPVPS_BIND_OK\n", "SETUPVPS_BIND_OK\nSETUPVPS_TUNNEL_READY\n"):
+            with self.subTest(output=output), subprocess.Popen(
+                [sys.executable, "-u", "-c", script, output], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            ) as process:
+                self.assertEqual(process.stdout.readline().strip(), b"started")
+
+                def wait_for_panel(*_):
+                    self.assertIsNone(process.poll(), "The tunnel closed before the HTTP request")
+                    process.wait(timeout=3)
+
+                with patch.object(setup_vps.subprocess, "Popen", return_value=process), \
+                        patch.object(threading, "Timer", side_effect=lambda _, cb: timer(0.1, cb)), \
+                        patch.object(setup_vps, "check_panel_token", side_effect=wait_for_panel), \
+                        self.assertRaises((TimeoutError, ValueError)) as caught:
+                    setup_vps.verify_tunnel("sample", self.ports, "/team/", check_binding=True)
+                self.assertIsInstance(caught.exception, TimeoutError)
+                self.assertIsNotNone(process.poll())
 
     def test_interrupted_before_ports_can_show_passwords_without_a_registered_key(self):
         self.state["layout"] = 3
@@ -189,7 +212,7 @@ class ReceiptTests(unittest.TestCase):
 
     def start_legacy_wizard(self, *, supplied=None, owner=None, remote_path="/team/desk/",
                             panel_status=200, panel_token="example-token", tunnel_error=None,
-                            login_banner="", response_padding=0):
+                            login_banner="", response_padding=0, previously_updated=False):
         del self.state["layout"], self.state["panel_path"]
         self.panel_requests = []
         requests = self.panel_requests
@@ -215,7 +238,7 @@ class ReceiptTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.ports["panel"] = server.server_port
         self.state.update(ports=self.ports, key="ssh-ed25519 AAAA", verified=True)
-        if tunnel_error:
+        if previously_updated:
             self.state["os_update_boot"] = "previously-updated"
         setup_vps.save_state(self.state_path, self.state)
         self.original = self.state_path.read_bytes()
@@ -384,7 +407,76 @@ class ReceiptTests(unittest.TestCase):
         self.assertIsInstance(caught.exception, TimeoutError)
 
     def test_panel_path_is_saved_only_after_verifying_the_workstation_tunnel(self):
-        self.start_legacy_wizard(supplied="/team/desk/", tunnel_error=ValueError("bad tunnel"))
+        self.start_legacy_wizard(supplied="/team/desk/", tunnel_error=ValueError("bad tunnel"), previously_updated=True)
         self.assertEqual(self.code, 1)
         self.ssh.assert_called_once()
         self.assertNotIn("panel_path", setup_vps.read_state(self.state_path))
+
+    def test_tunnel_retries_after_update_share_one_deadline(self):
+        elapsed = 0
+        attempts = []
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def slow_tunnel(*_args, timeout=60, **_kwargs):
+            attempts.append(timeout)
+            advance(timeout)
+            raise TimeoutError("silent tunnel")
+
+        with patch.object(setup_vps, "time") as clock:
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = advance
+            self.start_legacy_wizard(supplied="/team/desk/", tunnel_error=slow_tunnel)
+        self.assertEqual(self.code, 1)
+        self.assertGreater(len(attempts), 1)
+        self.assertLessEqual(elapsed, 150)
+        self.assertNotIn("panel_path", setup_vps.read_state(self.state_path))
+
+    def test_first_install_retries_tunnel_timeouts_within_one_deadline(self):
+        host = self.state["host"]
+        argv = ["setup_vps.py", host, "--alias", "my-vps", "--username", "vpsuser"]
+        effective = {"hostname": [host], "user": ["vpsuser"], "port": ["27481"],
+                     "localforward": ["18240 127.0.0.1:23170"]}
+
+        def deploy(_args, _host, _identity, _pub, state, *args, **kwargs):
+            state.update(ports=self.ports, cutover=True, os_update_boot="new-boot")
+
+        cases = (
+            ("recovered", [TimeoutError(), None], [60, 60], True),
+            ("expired", [TimeoutError()] * 3, [60, 60, 22], False),
+            ("bad-token", [ValueError("invalid panel token")], [60], False),
+        )
+        for name, outcomes, expected_timeouts, success in cases:
+            home = self.state_path.parent / name
+            elapsed = 0
+            timeouts = []
+
+            def advance(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+
+            def probe(*args, timeout, **kwargs):
+                timeouts.append(timeout)
+                error = outcomes.pop(0)
+                if isinstance(error, TimeoutError):
+                    advance(timeout)
+                if error is not None:
+                    raise error
+
+            with self.subTest(name=name), patch.object(Path, "home", return_value=home), \
+                    patch.object(sys, "argv", argv), patch.object(setup_vps, "time") as clock, \
+                    patch.object(setup_vps, "ssh_config", side_effect=[{"hostname": ["my-vps"]}, effective]), \
+                    patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"), \
+                    patch.object(setup_vps, "provision", side_effect=deploy), \
+                    patch.object(setup_vps, "check_private_panel", return_value=None), \
+                    patch.object(setup_vps, "verify_tunnel", side_effect=probe), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                clock.monotonic.side_effect = lambda: elapsed
+                clock.sleep.side_effect = advance
+                status = setup_vps.main()
+                self.assertEqual(timeouts, expected_timeouts)
+                self.assertEqual(status, 0 if success else 1)
+                saved = setup_vps.read_state(home / ".ssh" / "vps-setup" / "my-vps.state")
+                self.assertEqual(bool(saved.get("verified")), success)

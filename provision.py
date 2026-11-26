@@ -93,13 +93,17 @@ def event(**fields):
     print("SETUPVPS " + json.dumps(fields, ensure_ascii=True), flush=True)
 
 
+def timeout_command(args, seconds, kill_after=None):
+    stop = "--signal=KILL" if kill_after is None else f"--kill-after={kill_after}"
+    return ["/usr/bin/timeout", stop, str(seconds), *args]
+
+
 def command(*args, data=None, capture=False, quiet=False, check=True, label=None, timeout=None, kill_after=None):
     # Command arguments can contain the panel password. Never interpolate argv into errors.
     stream = subprocess.PIPE if capture else (subprocess.DEVNULL if quiet else sys.stderr)
     argv = [str(v) for v in args]
     if timeout is not None:
-        stop = "--signal=KILL" if kill_after is None else f"--kill-after={kill_after}"
-        argv = ["/usr/bin/timeout", stop, str(timeout), *argv]
+        argv = timeout_command(argv, timeout, kill_after)
     p = subprocess.run(
         argv,
         input=data,
@@ -375,15 +379,14 @@ def compose_project(cli, folder, name):
     )
 
 
-def compose(*args, **kwargs):
+def compose_args(*args):
     if not COMPOSE_CLI:
         raise RuntimeError("Команда Docker Compose ещё не определена")
-    return command(
-        *compose_project(COMPOSE_CLI, PROJECT, "3x-ui"),
-        *args,
-        label=" ".join((*COMPOSE_CLI, args[0])),
-        **kwargs,
-    )
+    return (*compose_project(COMPOSE_CLI, PROJECT, "3x-ui"), *args)
+
+
+def compose(*args, **kwargs):
+    return command(*compose_args(*args), label=" ".join((*COMPOSE_CLI, args[0])), **kwargs)
 
 
 def valid_server_ports(ports, initial):
@@ -1829,10 +1832,28 @@ def build_panel_image(*, no_cache):
     raise RuntimeError(f"Повторная сборка Docker остановлена. {reason}.")
 
 
+def panel_image_versions_match():
+    pattern = XRAY_VERSION.replace(".", "[.]")
+    probe = (f'if test "$(/app/x-ui -v)" = "{VERSION}" && '
+             f'/app/bin/xray-linux-* version | grep -q "^Xray {pattern} "; '
+             'then echo ok; else echo mismatch; fi')
+    result = command("docker", "run", "--rm", "--pull=never", "--network", "none",
+                     "--entrypoint", "/bin/sh", IMAGE, "-ec", probe, capture=True, quiet=True)
+    if result not in ("ok", "mismatch"):
+        raise RuntimeError("Docker не вернул результат проверки версий 3x-ui и Xray")
+    return result == "ok"
+
+
 def build_stack(compose_yaml, state, ports):
     built = DATA / "built"
-    needs_build = (not built.exists() or built.read_text() != COMMIT
-                   or command("docker", "image", "inspect", IMAGE, quiet=True, check=False))
+    incomplete = DATA / "incomplete-image"
+    verified = built.exists() and built.read_text() == COMMIT
+    pending = incomplete.exists() and incomplete.read_text() == COMMIT
+    local_image = (verified or pending) and bool(
+        command("docker", "image", "ls", "-q", IMAGE, capture=True, quiet=True)
+    )
+    no_cache = local_image and pending and not panel_image_versions_match()
+    needs_build = not local_image or no_cache
     if needs_build:
         preflight_build_resources()
     event(progress=f"Проверка исходников 3x-ui {TAG}")
@@ -1850,32 +1871,19 @@ def build_stack(compose_yaml, state, ports):
     event(progress="Проверка конфигурации Docker Compose")
     migrating = prepare_stack_bridge(compose_file)
     if needs_build:
-        incomplete = DATA / "incomplete-image"
         event(progress=f"Сборка Docker-образа 3x-ui {TAG}")
-        build_panel_image(no_cache=incomplete.exists())
+        built.unlink(missing_ok=True)
+        build_panel_image(no_cache=no_cache)
+        # A completed build can be checked again if Docker or the installer stops here.
+        atomic(incomplete, COMMIT)
         event(progress="Проверка версий в собранном образе")
-        pattern = XRAY_VERSION.replace(".", "[.]")
-        verify = f'test "$(/app/x-ui -v)" = "{VERSION}" && /app/bin/xray-linux-* version | grep -q "^Xray {pattern} "'
-        if command(
-            "docker",
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--entrypoint",
-            "/bin/sh",
-            IMAGE,
-            "-ec",
-            verify,
-            quiet=True,
-            check=False,
-        ):
-            atomic(incomplete, COMMIT)
+        if not panel_image_versions_match():
             raise RuntimeError(
                 "Incomplete built image; repeat the setup to rebuild without cached layers"
             )
-        incomplete.unlink(missing_ok=True)
+    if needs_build or pending:
         atomic(built, COMMIT)
+        incomplete.unlink(missing_ok=True)
     event(progress="Удаление временного swap после сборки")
     remove_swap()
     start_panel(state, ports, migrating=migrating)
@@ -1902,16 +1910,52 @@ def wait_database():
         time.sleep(2)
 
 
+def log_postgres_start(output):
+    """Forward Compose output and identify a registry timeout in its final diagnostic."""
+    pulling = False
+    last = ""
+    for line in output:
+        print(line, end="", file=sys.stderr, flush=True)
+        message = line.strip().lower()
+        if not message:
+            continue
+        last = message
+        if re.search(r"\bpulling\b", message):
+            pulling = True
+        elif message.endswith(" pulled") or message.startswith(("container ", "network ", "volume ",
+                                                                 "creating ", "recreating ", "starting ")):
+            pulling = False
+    # The daemon can report the registry request directly, without a Compose progress line.
+    registry_error = re.search(r'\b(?:get|head) "https?://[^"\s]+/v2/|\bfailed to (?:pull|resolve reference|'
+                               r'fetch (?:anonymous|oauth) token)\b|\bfailed to copy:.*\b(?:tcp|https?)\b', last)
+    if not (pulling or registry_error):
+        return False
+    if re.search(r"\b(?:i/o timeout|connection timed out|tls handshake timeout|timeout awaiting response headers|"
+                 r"client\.timeout exceeded|408 request timeout|504 gateway timeout)\b", last):
+        return True
+    # Unpacking a downloaded layer can also exceed a deadline. Require evidence of a transfer.
+    transfer = re.search(r'\b(?:tcp|udp|net/http|failed to resolve reference)\b|\b(?:get|head) "https?://', last)
+    return bool(transfer and re.search(r"\b(?:operation timed out|context deadline exceeded)\b", last))
+
+
 def start_database(*, recreate):
-    args = ("up", "-d", *(["--force-recreate"] if recreate else []), "postgres")
+    args = compose_args("up", "-d", *(["--force-recreate"] if recreate else []), "postgres")
     for attempt, minutes in enumerate((10, 60), 1):
         event(progress=f"Загрузка образа и запуск PostgreSQL, попытка {attempt}/2 (до {minutes} мин)")
-        code = compose(*args, timeout=minutes * 60, kill_after=15, check=False)
+        with subprocess.Popen(timeout_command(args, minutes * 60, kill_after=15), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding="utf-8", errors="replace") as process:
+            try:
+                pull_timeout = log_postgres_start(process.stdout)
+                code = process.wait()
+            except BaseException:
+                process.terminate()
+                raise
         if code == 0:
             wait_database()
             return
         # GNU timeout returns 124 on TERM, or SIGKILL if Compose ignored TERM.
-        if code not in (124, 137, -9):
+        if code not in (124, 137, -9) and not (code == 1 and pull_timeout):
             raise RuntimeError(f"Docker Compose не запустил PostgreSQL (код {code})")
     raise RuntimeError("Истекло время запуска PostgreSQL. Проверьте доступ VPS к реестру Docker и повторите установку.")
 

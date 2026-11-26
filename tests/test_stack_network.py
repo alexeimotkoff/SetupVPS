@@ -115,24 +115,64 @@ class StackNetworkTests(unittest.TestCase):
                     os.killpg(proc.pid, signal.SIGKILL)
 
     def test_database_start_retries_a_timed_out_pull_but_reports_other_errors(self):
-        for statuses, recreate, success in (([0], False, True), ([124, 0], True, True),
-                                           ([137, 124], False, False), ([1], True, False)):
-            with self.subTest(statuses=statuses), patch.object(provision, "event"), \
-                    patch.object(provision, "wait_database") as health, \
-                    patch.object(provision, "compose", side_effect=statuses) as compose:
-                if success:
+        tcp = "failed to copy: read tcp 192.0.2.1:40000->198.51.100.2:443: read: connection timed out"
+        registry = 'Error response from daemon: Head "https://registry.example/v2/library/postgres/manifests/16-alpine": '
+        pull = "postgres Pulling\n"
+        timeout_error = "Истекло время запуска PostgreSQL"
+        compose_error = r"Docker Compose не запустил PostgreSQL \(код 1\)"
+        cases = (
+            ([(0, "")], False, None),
+            ([(124, ""), (0, "")], True, None),
+            ([(137, ""), (124, "")], False, timeout_error),
+            ([(1, pull + tcp), (0, "")], True, None),
+            ([(1, registry + "net/http: TLS handshake timeout"), (1, tcp)], False, timeout_error),
+            ([(1, registry + "context deadline exceeded"), (0, "")], False, None),
+            ([(1, registry + "504 Gateway Timeout"), (0, "")], False, None),
+            ([(1, pull + "dial tcp 198.51.100.2:443: i/o timeout"), (0, "")], False, None),
+            ([(1, pull + tcp), (1, "pull access denied for postgres")], False, compose_error),
+            ([(1, pull + "pull access denied for postgres")], False, compose_error),
+            ([(1, pull + "failed to copy: no space left on device")], False, compose_error),
+            ([(1, pull + "failed to pull and unpack image: failed to unpack layer: context deadline exceeded")],
+             True, compose_error),
+            ([(1, pull + tcp + "\nmanifest unknown")], False, compose_error),
+            ([(1, pull + tcp + "\nImage postgres:16-alpine Pulled\nContainer db Starting\n"
+                  "Error response from daemon: context deadline exceeded")], True, compose_error),
+            ([(2, pull + tcp)], False, r"\(код 2\)"),
+        )
+        popen = subprocess.Popen
+        for attempts, recreate, expected_error in cases:
+            calls = []
+
+            def compose_process(argv, **kwargs):
+                self.assertLess(len(calls), len(attempts), "Unexpected additional Compose attempt")
+                code, message = attempts[len(calls)]
+                calls.append(tuple(map(str, argv)))
+                child = "import sys; print(sys.argv[1], file=sys.stderr); sys.exit(int(sys.argv[2]))"
+                # Exercise GNU timeout on the supported server platforms, replacing only Docker.
+                timeout = argv[:3] if sys.platform.startswith("linux") else []
+                return popen([*timeout, sys.executable, "-c", child, message, str(code)], **kwargs)
+
+            with self.subTest(attempts=attempts), tempfile.TemporaryFile("w+", encoding="utf8") as log, \
+                    patch.object(provision.sys, "stderr", log), patch.object(provision, "event"), \
+                    patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \
+                    patch.object(provision.subprocess, "Popen", side_effect=compose_process), \
+                    patch.object(provision, "wait_database") as health:
+                if expected_error is None:
                     provision.start_database(recreate=recreate)
                     health.assert_called_once_with()
                 else:
-                    with self.assertRaisesRegex(RuntimeError, "PostgreSQL"):
+                    with self.assertRaisesRegex(RuntimeError, expected_error):
                         provision.start_database(recreate=recreate)
                     health.assert_not_called()
-                self.assertEqual(compose.call_count, len(statuses))
-                for attempt, call in enumerate(compose.call_args_list):
+                self.assertEqual(len(calls), len(attempts))
+                log.seek(0)
+                output = log.read()
+                for attempt, argv in enumerate(calls):
                     expected = ("up", "-d", "--force-recreate", "postgres") if recreate else ("up", "-d", "postgres")
-                    self.assertEqual(call.args, expected)
-                    self.assertEqual(call.kwargs["timeout"], (600, 3600)[attempt])
-                    self.assertEqual(call.kwargs["kill_after"], 15)
+                    self.assertEqual(argv[:5], ("/usr/bin/timeout", "--kill-after=15", ("600", "3600")[attempt],
+                                                "docker", "compose"))
+                    self.assertEqual(argv[-len(expected):], expected)
+                    self.assertIn(attempts[attempt][1], output)
 
     def build(self, original):
         tmp = tempfile.TemporaryDirectory()
@@ -144,6 +184,8 @@ class StackNetworkTests(unittest.TestCase):
         path = root / "compose.yaml"
         path.write_text(original)
         def command(*args, **_):
+            if args[:3] == ("docker", "image", "ls"):
+                return "fixture-image-id"
             return provision.COMMIT if "rev-parse" in args else 0
 
         def compose(*args, **_):
@@ -167,6 +209,61 @@ class StackNetworkTests(unittest.TestCase):
                 patch.object(provision, "start_panel"):
             provision.build_stack(self.template, {"db": "fixture"}, {"panel": 21001, "inbound": 21002})
         return path.read_text()
+
+    def test_only_a_confirmed_version_mismatch_rebuilds_a_pending_image(self):
+        cases = (
+            # Old releases could leave both markers for the same image.
+            ("matching image", True, [(0, b"ok")], []),
+            ("wrong versions", True, [(0, b"mismatch"), (0, b"ok")], [True]),
+            ("Docker unavailable", True, [(125, b""), (0, b"ok")], []),
+            ("Docker failed after build", False, [(125, b""), (0, b"ok")], [False]),
+        )
+        for label, have_image, probes, expected_builds in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                root = Path(tmp)
+                built, pending = root / "built", root / "incomplete-image"
+                if have_image:
+                    built.write_text(provision.COMMIT)
+                    pending.write_text(provision.COMMIT)
+                (root / "Dockerfile").write_text("FROM node:26-alpine\nRUN npm ci\nRUN go build ./...\n")
+                builds = []
+                def build(*, no_cache):
+                    nonlocal have_image
+                    builds.append(no_cache)
+                    have_image = True
+
+                def docker(args, **_):
+                    if args[:2] == ["docker", "image"]:
+                        code, output = 0, b"fixture-image-id" if have_image else b""
+                    elif args[:2] == ["docker", "run"]:
+                        code, output = probes.pop(0)
+                    else:
+                        self.fail(f"Unexpected command: {args}")
+                    return subprocess.CompletedProcess(args, code, output, b"fixture daemon error" if code else b"")
+
+                for name in ("PROJECT", "DATA"):
+                    stack.enter_context(patch.object(provision, name, root))
+                stack.enter_context(patch.object(provision, "panel_source", return_value=root))
+                stack.enter_context(patch.object(provision, "prepare_stack_bridge", return_value=False))
+                stack.enter_context(patch.object(provision, "build_panel_image", side_effect=build))
+                stack.enter_context(patch.object(provision.subprocess, "run", side_effect=docker))
+                preflight = stack.enter_context(patch.object(provision, "preflight_build_resources"))
+                start = stack.enter_context(patch.object(provision, "start_panel"))
+                stack.enter_context(patch.object(provision, "event"))
+                args = ("services: {}", {"db": "fixture"}, {"panel": 21001, "inbound": 21002})
+                if probes[0][0] == 125:
+                    with self.assertRaisesRegex(RuntimeError, "125"):
+                        provision.build_stack(*args)
+                    self.assertEqual(pending.read_text(), provision.COMMIT)
+                    start.assert_not_called()
+                provision.build_stack(*args)
+                provision.build_stack(*args)  # A verified image needs no further probe.
+                self.assertEqual(probes, [])
+                self.assertEqual(builds, expected_builds)
+                self.assertEqual(preflight.call_count, len(expected_builds))
+                self.assertEqual(built.read_text(), provision.COMMIT)
+                self.assertFalse(pending.exists())
+                self.assertEqual(start.call_count, 2)
 
     def test_resumed_legacy_compose_gets_fixed_bridge_and_keeps_added_ports(self):
         legacy = self.template.partition("\nnetworks:\n")[0]

@@ -43,6 +43,7 @@ from setup_log import RunLog
 HERE = Path(__file__).resolve().parent
 # OpenSSH uses -1 when the peer closes without an exit status: 8 bits on POSIX, 32 on Windows.
 SSH_DISCONNECT_CODES = (255, 0xFFFFFFFF)
+TUNNEL_CHECK_TIMEOUT = 60
 ALIAS_SSH_OPTIONS = (
     "StrictHostKeyChecking=no",
     "ForwardAgent=yes",
@@ -925,7 +926,7 @@ def local_port(config_bytes, avoid, config_path=None):
     raise ValueError("No free local TCP port for the SSH tunnel")
 
 
-def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False):
+def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False, *, timeout=TUNNEL_CHECK_TIMEOUT):
     remote = "echo SETUPVPS_TUNNEL_READY && cat >/dev/null"
     if check_binding:
         source = (HERE / "panel_probe.py").read_text(encoding="utf8")
@@ -942,8 +943,8 @@ def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False):
         alias,
         remote,
     ]
-    session = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
-    try:
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as session, \
+            ssh_deadline(session, timeout):
         if check_binding:
             answer = session.stdout.readline().strip()
             if answer.startswith(b"SETUPVPS_BIND_ERROR "):
@@ -959,14 +960,9 @@ def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False):
                 f"Туннель не открылся. Проверьте, свободен ли порт {ports['local']} на ПК."
             )
         check_panel_token(ports["local"], base_path)
-    finally:
         session.stdin.close()
-        session.stdout.close()
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             session.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            session.kill()
-            session.wait()
 
 
 def probe_public_panel(host, port, authority, base_path):
@@ -1496,15 +1492,22 @@ def install(args, log):
             )
         log.step("ПК · Проверка панели через SSH-туннель")
         with log.ssh_stderr() as errors:
-            deadline = time.monotonic() + (150 if updated_existing else 0)
+            deadline = time.monotonic() + 150
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Истекло время проверки панели через SSH-туннель")
                 try:
                     verify_tunnel(
-                        alias, ports, base_path, stderr=errors, check_binding=bool(unclear)
+                        alias, ports, base_path, stderr=errors, check_binding=bool(unclear),
+                        timeout=min(TUNNEL_CHECK_TIMEOUT, remaining),
                     )
                     break
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    if time.monotonic() >= deadline:
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    first_install_timeout = not state.get("verified") and isinstance(
+                        exc, (TimeoutError, socket.timeout, subprocess.TimeoutExpired)
+                    )
+                    if not (updated_existing or first_install_timeout) or time.monotonic() + 4 >= deadline:
                         raise
                     time.sleep(4)
         if unclear:
