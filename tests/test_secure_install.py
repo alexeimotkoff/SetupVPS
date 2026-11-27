@@ -58,7 +58,7 @@ class SecureInstallTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as stderr, \
                     patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
                     patch.object(provision, "boot_id", return_value="fixture-boot"), \
-                    patch.object(provision, "command", side_effect=[locked, 0, 0]) as command, \
+                    patch.object(provision, "command", side_effect=[locked, 0, 0, 0]) as command, \
                     patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
                     patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \
                     patch.object(provision, "check_boot_space"), \
@@ -69,12 +69,14 @@ class SecureInstallTests(unittest.TestCase):
                     patch.object(provision.time, "monotonic", side_effect=[0, 601]):
                 self.assertEqual(provision.prepare_system("fixture", "amd64"), "fixture-boot")
             self.assertEqual(
-                [call.args[-1] for call in command.call_args_list], ["update", "update", "upgrade"]
+                [call.args[-1] for call in command.call_args_list], ["update", "update", "upgrade", "upgrade"]
             )
+            self.assertIn("--download-only", command.call_args_list[-2].args)
+            self.assertIn("--no-download", command.call_args.args)
             wait.assert_called_once_with("/var/lib/apt/lists/lock")
             self.assertIn("DPkg::Lock::Timeout=-1", command.call_args.args)
             self.assertIn(
-                "Waiting for cache lock: Could not get lock /var/lib/apt/lists/lock",
+                "Ожидание блокировки APT: Could not get lock /var/lib/apt/lists/lock",
                 stderr.getvalue(),
             )
 

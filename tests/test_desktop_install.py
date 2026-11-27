@@ -1,0 +1,368 @@
+import contextlib
+import importlib.util
+import io
+import json
+import logging
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import setup_vps
+from setup_log import RunLog
+
+
+class DesktopProgressTests(unittest.TestCase):
+    def test_all_progress_and_errors_are_redacted_without_console(self):
+        progress = []
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", None):
+            with RunLog(Path(directory), "example", progress.append) as log:
+                log.hide("provider-secret")
+                log.hide("root-secret")
+                log.note("provider-secret root-secret")
+                with log.ssh_stderr() as sink:
+                    os.write(sink, b"SSH provider-secret\n")
+                log.note("Ожидание фонового обновления APT")
+                log.failed(ValueError("root-secret"))
+            all_output = "\n".join(progress) + log.path.read_text(encoding="utf8")
+        self.assertGreater(len(progress), 4)
+        self.assertIn("SSH [скрыто]", all_output)
+        self.assertNotIn("provider-secret", all_output)
+        self.assertNotIn("root-secret", all_output)
+
+    def test_legacy_update_authenticates_installation_before_sending_root_password_without_a_terminal(self):
+        install_id = "00000000-0000-4000-8000-000000000024"
+        state = {"installation": install_id, "root": "sample-root-pass", "username": "operator", "ports": {"ssh": 22101}}
+        def replies(cmd, **kwargs):
+            if "input" in kwargs:
+                return subprocess.CompletedProcess(cmd, 0, b"/tmp/setup-vps-update-example24\n")
+            return subprocess.CompletedProcess(cmd, 255, b"")
+        for identity in (install_id, "another-installation"):
+            with self.subTest(identity=identity), tempfile.TemporaryDirectory() as temp, \
+                    RunLog(Path(temp), "demo", lambda _: None) as log, \
+                    patch.object(subprocess, "run", side_effect=replies), \
+                    patch.object(subprocess, "Popen") as launch:
+                process = launch.return_value.__enter__.return_value
+                process.stdout = io.BytesIO((f'SETUPVPS-SU {identity}\nSETUPVPS-ROOT-READY\n'
+                                             'SETUPVPS {"error":"stop local test"}\n').encode())
+                with self.assertRaisesRegex(ValueError, "stop local test" if identity == install_id else "подтвердить"):
+                    setup_vps.update_configured_system("192.0.2.24", Path("fixture"), None, state,
+                                                       Path(temp) / "demo.state", log, unattended=True)
+                if identity == install_id:
+                    process.stdin.write.assert_called_once_with(b"sample-root-pass\n")
+                else:
+                    process.stdin.write.assert_not_called()
+                command = launch.call_args.args[0]
+                self.assertIn("-T", command)
+                self.assertNotIn("-tt", command)
+                self.assertIn("StrictHostKeyChecking=yes", command)
+                self.assertNotIn(state["root"], " ".join(command))
+
+
+@unittest.skipUnless(os.name == "nt", "Нужны Windows DPAPI и OpenSSH")
+class DesktopInstallTests(unittest.TestCase):
+    def setUp(self):
+        import desktop_install
+        self.desktop = desktop_install
+        temporary = tempfile.TemporaryDirectory(prefix="setupvps desktop ")
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.state_path = self.home / ".ssh/vps-setup/demo.state"
+        self.settings = dict(host="192.0.2.18", alias="demo", username="operator",
+                             initial_port=2222, bootstrap_user="cloud", auth="password",
+                             bootstrap_password="example-provider-pass", key_passphrase="",
+                             panel_path="/work/", vpn_port=1443, remember=True)
+
+    def bootstrap_attempt(self, settings):
+        # Real local state, Ed25519 key and OpenSSH tools. Only the remote peer is simulated.
+        launch = subprocess.Popen
+        wire = []
+        progress = []
+        def local_or_peer(args, *other, **kwargs):
+            if args[0] == "ssh" and "-G" not in args:
+                session = MagicMock()
+                session.stdout = io.BytesIO(b'SETUPVPS-READY\nSETUPVPS {"error":"fixture provider failure"}\n')
+                session.wait.return_value = 1
+                wire.append((args, dict(kwargs.get("env") or {}), session))
+                return session
+            return launch(args, *other, **kwargs)
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(setup_vps, "ssh_config", return_value={}), \
+                patch.object(subprocess, "Popen", side_effect=local_or_peer), \
+                patch("builtins.input", side_effect=AssertionError("console input")), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaisesRegex(ValueError, "fixture provider failure"):
+                self.desktop.run_install(settings, progress.append)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(len(wire), 1)
+        return (*wire[0], "\n".join(progress))
+
+    def test_password_bootstrap_resume_keeps_identity_and_clears_unremembered_secrets(self):
+        description = "Московский офис"
+        command, env, proc, output = self.bootstrap_attempt(dict(self.settings, description=description, speedtest=True))
+        secret = self.settings["bootstrap_password"]
+        self.assertIn("StrictHostKeyChecking=accept-new", command)
+        self.assertIn("PreferredAuthentications=password", command)
+        self.assertIn("NumberOfPasswordPrompts=1", command)
+        self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "force")
+        for target in (" ".join(command), repr(env), output, repr(proc.stdin.write.call_args_list)):
+            self.assertNotIn(secret, target)
+        first = setup_vps.read_state(self.state_path)
+        self.assertEqual(first.get("description"), description)
+        self.assertNotIn("description", first["desktop"])
+        self.assertIs(first.get("speedtest"), True)
+        self.assertIs(first.get("strict_ssh"), True)
+        self.assertEqual(first["desktop"]["initial_port"], 2222)
+        self.assertEqual(first["desktop"]["bootstrap_password"], secret)
+        self.assertTrue(self.state_path.read_bytes().startswith(b"DPAPI\n"))
+        self.assertNotIn(secret.encode(), self.state_path.read_bytes())
+        local_key = self.home / ".ssh" / setup_vps.identity_relative("demo", first)
+        original = local_key.read_bytes()
+        _, _, retry, _ = self.bootstrap_attempt(dict(self.settings, remember=False, resume=True, speedtest=False))
+        resumed = setup_vps.read_state(self.state_path)
+        self.assertEqual(resumed.get("description"), description)
+        self.assertIs(resumed.get("speedtest"), False)
+        for key in ("installation", "root", "user_password", "db", "key"):
+            self.assertEqual(resumed[key], first[key])
+        self.assertEqual(local_key.read_bytes(), original)
+        self.assertNotIn("bootstrap_password", resumed["desktop"])
+        upload = io.BytesIO(proc.stdin.write.call_args.args[0])
+        upload.read(int(upload.readline()))
+        request = json.loads(upload.readline())
+        self.assertIs(request["speedtest"], True)
+        self.assertNotIn("description", request["state"])
+        self.assertNotIn("description", request)
+        upload = io.BytesIO(retry.stdin.write.call_args.args[0])
+        upload.read(int(upload.readline()))
+        self.assertIs(json.loads(upload.readline())["speedtest"], False)
+        self.assertNotIn("desktop", request["state"])
+        self.assertNotIn("desktop", request)
+        self.assertNotIn(secret, "".join(p.read_text(encoding="utf8") for p in self.state_path.parent.glob("logs/*.log")))
+
+    def test_provider_key_does_not_supply_its_phrase_as_a_password(self):
+        key = self.home / "provider protected key"
+        phrase = "проверка-Provider42"
+        self.desktop.generate_key(key, phrase)
+        command, env, _, _ = self.bootstrap_attempt(dict(
+            self.settings, auth="key", bootstrap_key=str(key), bootstrap_key_passphrase=phrase,
+        ))
+        self.assertIn("PreferredAuthentications=publickey", command)
+        self.assertIn("PasswordAuthentication=no", command)
+        self.assertIn(str(key), command)
+        self.assertNotIn(phrase, repr(env))
+        self.assertNotIn(self.settings["bootstrap_password"], repr(env))
+        def ask(prompt):
+            return subprocess.run([env["SSH_ASKPASS"], prompt], env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=10)
+        self.assertEqual(ask("Enter passphrase for key '" + str(key) + "': ").stdout.strip(), phrase.encode())
+        for prompt in ("cloud@192.0.2.18's password: ", "Are you sure you want to continue connecting?"):
+            reply = ask(prompt)
+            self.assertNotEqual(reply.returncode, 0)
+            self.assertEqual(reply.stdout, b"")
+
+    def test_stale_new_install_form_cannot_overwrite_an_existing_profile(self):
+        self.bootstrap_attempt(self.settings)
+        previous = self.state_path.read_bytes()
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(setup_vps, "ssh_config", return_value={}), \
+                patch.object(setup_vps, "provision", side_effect=AssertionError("unexpected SSH attempt")), \
+                self.assertRaisesRegex(ValueError, "уже существует"):
+            self.desktop.run_install(dict(self.settings, remember=False), lambda _: None)
+        self.assertEqual(self.state_path.read_bytes(), previous)
+
+    def test_key_generation_protects_the_native_ed25519_key_and_unlock_never_recreates_it(self):
+        key = self.home / "managed-файл"
+        phrase = "фраза α c пробелом!"
+        self.desktop.generate_key(key, phrase)
+        public = Path(str(key) + ".pub").read_bytes().split()[:2]
+        self.assertEqual(public[0], b"ssh-ed25519")
+        self.assertNotEqual(setup_vps.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(key)).returncode, 0)
+        data = key.read_bytes()
+        state = {"key": b" ".join(public).decode(), "desktop": {}}
+        with patch.object(setup_vps, "agent_identity", return_value=None), \
+                patch.object(setup_vps, "ensure_agent") as ensure, \
+                self.assertRaises(self.desktop.KeyUnlockRequired):
+            self.desktop.unlock_profile(state, key)
+        ensure.assert_not_called()
+        self.assertEqual(data, key.read_bytes())
+        with self.assertRaisesRegex(ValueError, "ключ"):
+            self.desktop.unlock_profile(state, self.home / "missing")
+        self.assertFalse((self.home / "missing").exists())
+
+    def test_stale_saved_key_phrase_can_be_replaced_for_the_agent_session(self):
+        key = self.home / "managed"
+        correct = "фраза действующего ключа"
+        self.desktop.generate_key(key, correct)
+        public = b" ".join(Path(str(key) + ".pub").read_bytes().split()[:2])
+        state = {"key": public.decode(), "desktop": {"key_passphrase": "устаревшая фраза"}}
+        loaded = None
+        attempts = []
+        native_run = subprocess.run
+
+        def run(command, **kwargs):
+            nonlocal loaded
+            if command[0] != "ssh-add":
+                return native_run(command, **kwargs)
+            env = kwargs["env"]
+            answer = native_run([env["SSH_ASKPASS"], f"Enter passphrase for {key}: "], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, check=True)
+            accepted = answer.stdout.rstrip(b"\r\n") == correct.encode()
+            attempts.append(accepted)
+            if accepted:
+                loaded = public
+            return subprocess.CompletedProcess(command, 0 if accepted else 1, b"", b"")
+
+        with patch.object(setup_vps, "agent_identity", side_effect=lambda _: loaded), \
+                patch.object(setup_vps, "ensure_agent", return_value=True) as service, \
+                patch.object(subprocess, "run", side_effect=run):
+            with self.assertRaises(self.desktop.KeyUnlockRequired):
+                self.desktop.unlock_profile(state, key)
+            with self.assertRaisesRegex(ValueError, "фразу") as wrong:
+                self.desktop.unlock_profile(state, key, passphrase="другая неверная фраза")
+            self.assertNotIsInstance(wrong.exception, self.desktop.KeyUnlockRequired)
+            service.return_value = False
+            with self.assertRaisesRegex(ValueError, "службу") as offline:
+                self.desktop.unlock_profile(state, key)
+            self.assertNotIsInstance(offline.exception, self.desktop.KeyUnlockRequired)
+            service.return_value = True
+            self.desktop.unlock_profile(state, key, passphrase=correct)
+            self.desktop.unlock_profile(state, key)
+        self.assertEqual(attempts, [False, False, True])
+
+    def test_resume_requires_saved_alias(self):
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(setup_vps, "ssh_config", return_value={}), \
+                self.assertRaisesRegex(ValueError, "сохран"):
+            self.desktop.run_install(dict(self.settings, resume=True), lambda _: None)
+        self.assertFalse(self.state_path.exists())
+
+    def test_resuming_after_ssh_was_secured_preserves_hidden_provider_fields(self):
+        self.bootstrap_attempt(self.settings)
+        state = setup_vps.read_state(self.state_path)
+        state.update(cutover=True, ssh_secured=True, ports={"ssh": 24400, "inbound": 1443})
+        setup_vps.save_state(self.state_path, state)
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(setup_vps, "ssh_config", return_value={}), \
+                patch.object(setup_vps, "check_key", return_value=False), \
+                self.assertRaisesRegex(ValueError, "SSH-доступ"):
+            self.desktop.run_install(dict(self.settings, bootstrap_password="", resume=True), lambda _: None)
+        self.assertEqual(setup_vps.read_state(self.state_path)["desktop"]["bootstrap_password"],
+                         self.settings["bootstrap_password"])
+
+    def test_completed_desktop_install_rechecks_pinned_access_and_finishes_without_printing_receipt(self):
+        self.bootstrap_attempt(self.settings)
+        state = setup_vps.read_state(self.state_path)
+        state.update(cutover=True, ports={"ssh": 22001, "panel": 22002, "local": 22003, "inbound": 1443},
+                     os_update_boot="confirmed-boot", speedtest=True)
+        setup_vps.save_state(self.state_path, state)
+        effective = {"hostname": [self.settings["host"]], "user": ["operator"], "port": ["22001"],
+                     "localforward": ["22003 127.0.0.1:22002"]}
+        progress = []
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(setup_vps, "ssh_config", side_effect=[{}, effective]), \
+                patch.object(setup_vps, "check_key", return_value=True) as check, \
+                patch.object(setup_vps, "update_configured_system", side_effect=AssertionError("already confirmed")), \
+                patch.object(setup_vps, "verify_tunnel") as tunnel, \
+                patch.object(setup_vps, "check_private_panel", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.desktop.run_install(dict(self.settings, resume=True), progress.append)
+        self.assertTrue(check.call_args.kwargs["strict"])
+        self.assertEqual(tunnel.call_args.kwargs["pinfile"].parent.name, state["installation"])
+        self.assertTrue(setup_vps.read_state(self.state_path)["verified"])
+        self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+        for value in ("ДАННЫЕ ДЛЯ ВХОДА", state["root"], state["user_password"], self.settings["bootstrap_password"]):
+            self.assertNotIn(value, "\n".join(progress))
+
+    @unittest.skipUnless(importlib.util.find_spec("paramiko"), "Для локального стенда SSH нужен Paramiko")
+    def test_native_password_and_protected_key_authentication_and_host_replacement(self):
+        import paramiko
+        key = self.home / "provider — test key"
+        phrase = "фраза провайдера α"
+        self.desktop.generate_key(key, phrase)
+        public = Path(str(key) + ".pub").read_bytes().split()[1].decode("ascii")
+        original_host = paramiko.RSAKey.generate(2048)
+        replacement_host = paramiko.RSAKey.generate(2048)
+        password = self.settings["bootstrap_password"]
+        class Server(paramiko.ServerInterface):
+            def __init__(self):
+                self.methods = set()
+                self.command = threading.Event()
+
+            def get_allowed_auths(self, username):
+                return "password,publickey"
+
+            def check_auth_password(self, username, offered):
+                self.methods.add("password")
+                return paramiko.AUTH_SUCCESSFUL if (username, offered) == ("cloud", password) else paramiko.AUTH_FAILED
+
+            def check_auth_publickey(self, username, offered):
+                self.methods.add("key")
+                return paramiko.AUTH_SUCCESSFUL if (username, offered.get_base64()) == ("cloud", public) else paramiko.AUTH_FAILED
+
+            def check_channel_request(self, kind, chanid):
+                return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+            def check_channel_exec_request(self, channel, command):
+                self.command.set()
+                return True
+
+        with socket.socket() as listener, patch.object(Path, "home", return_value=self.home), \
+                patch.object(setup_vps, "ssh_config", return_value={}), \
+                patch.object(logging.getLogger("setupvps.test.ssh"), "disabled", True):
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(10)
+            settings = dict(self.settings, host="127.0.0.1", initial_port=listener.getsockname()[1])
+            launch = subprocess.Popen
+            def isolated_ssh(args, *rest, **kwargs):
+                if args[0] == "ssh":
+                    self.assertTrue(any(arg.startswith('UserKnownHostsFile="' + self.home.as_posix())
+                                        for arg in args), "Тест может записывать known_hosts только во временный профиль.")
+                return launch(args, *rest, **kwargs)
+            for mode, host_key in (("password", original_host), ("key", original_host), ("changed", replacement_host)):
+                with self.subTest(mode=mode):
+                    server = Server()
+                    errors = []
+                    def serve():
+                        try:
+                            peer, _ = listener.accept()
+                            with paramiko.Transport(peer) as transport:
+                                transport.set_log_channel("setupvps.test.ssh")
+                                transport.add_server_key(host_key)
+                                transport.start_server(server=server)
+                                channel = transport.accept(8)
+                                if channel is not None and server.command.wait(5):
+                                    channel.sendall(b"SETUPVPS-ERROR local SSH authenticated\n")
+                                    channel.send_exit_status(1)
+                                    channel.shutdown_write()
+                                    channel.settimeout(2)
+                                    channel.recv(1)
+                                    channel.close()
+                        except (EOFError, OSError, paramiko.SSHException) as exc:
+                            errors.append(str(exc))
+                    worker = threading.Thread(target=serve, daemon=True)
+                    worker.start()
+                    progress = []
+                    auth = dict(auth="key", bootstrap_key=str(key), bootstrap_key_passphrase=phrase) if mode == "key" else {}
+                    with self.assertRaises(ValueError) as raised, patch.object(subprocess, "Popen", side_effect=isolated_ssh):
+                        self.desktop.run_install(dict(settings, resume=mode != "password", **auth), progress.append)
+                    worker.join(12)
+                    self.assertFalse(worker.is_alive())
+                    symptoms = "\n".join([str(raised.exception), *progress, *errors])
+                    if mode == "changed":
+                        self.assertEqual(server.methods, set(), symptoms)
+                        self.assertIn("HOST IDENTIFICATION HAS CHANGED", symptoms)
+                    else:
+                        self.assertEqual(str(raised.exception), "local SSH authenticated", symptoms)
+                        self.assertEqual(server.methods, {mode}, symptoms)
+
+
+if __name__ == "__main__":
+    unittest.main()

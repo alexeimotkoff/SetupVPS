@@ -1,0 +1,1501 @@
+"""Native SetupVPS window. Remote work runs outside the GUI thread."""
+
+import sys
+import threading
+
+from PySide6.QtCore import (
+    QLibraryInfo, QLocale, QPersistentModelIndex, QSettings, QSignalBlocker, QSize,
+    Qt, QThread, QTime, QTimer, QTranslator, Signal, Slot,
+)
+from PySide6.QtGui import QActionGroup
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
+    QScrollArea, QSizePolicy, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
+)
+
+from desktop_backend import DesktopBackend, KeyUnlockRequired, SNAPSHOT_RETRY_DELAY
+from desktop_notifications import send_windows_notification
+from desktop_forms import (
+    ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
+    inbound_title, label, line,
+)
+from desktop_widgets import IconButton, InstallLog, ProfileBusyOverlay
+from setup_i18n import get_language, set_language, system_language, tr
+from setup_vps import speedtest_warning
+
+
+def themes():
+    return {"system": (tr("Системная", "System"), "system"),
+            "light": (tr("Светлая", "Light"), "sun"),
+            "dark": (tr("Тёмная", "Dark"), "moon")}
+
+
+def apply_language(preference):
+    code = preference if preference in ("ru", "en") else system_language()
+    set_language(code)
+    app = QApplication.instance()
+    if getattr(app, "_setupvps_qt_language", None) == code:
+        return
+    QLocale.setDefault(QLocale(code))
+    translator = getattr(app, "_setupvps_qt_translator", None)
+    if translator is not None:
+        app.removeTranslator(translator)
+        app._setupvps_qt_translator = None
+    if code == "ru":
+        translator = QTranslator()
+        if translator.load("qtbase_ru", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+            app.installTranslator(translator)
+            app._setupvps_qt_translator = translator
+    app._setupvps_qt_language = code
+
+
+def stylesheet(dark):
+    if dark:
+        surface, rail, ink, muted, border = "#202626", "#18201e", "#edf4f1", "#afbfba", "#46544f"
+        accent, on_accent, tint, error = "#9cddc3", "#11362c", "#30463f", "#ffb5a7"
+        veil = "rgba(32, 38, 38, 222)"
+    else:
+        surface, rail, ink, muted, border = "#ffffff", "#f1f5f3", "#192e28", "#53665e", "#d2dcd6"
+        accent, on_accent, tint, error = "#12634e", "#ffffff", "#dfefe7", "#942c23"
+        veil = "rgba(255, 255, 255, 222)"
+    return f"""
+        QMainWindow, QDialog, QWidget#body, QWidget#scrollBody {{ background: {surface}; color: {ink}; }}
+        QLabel, QCheckBox, QGroupBox {{ color: {ink}; }}
+        QWidget#sidebar {{ background: {rail}; border-right: 1px solid {border}; }}
+        QLabel[role=brand] {{ font-size: 21px; font-weight: 700; }}
+        QLabel[role=title] {{ font-size: 26px; font-weight: 650; }}
+        QLabel[role=section] {{ font-size: 17px; font-weight: 650; }}
+        QLabel[role=profileName] {{ font-size: 14px; font-weight: 600; }}
+        QLabel[role=alias] {{ color: {muted}; font-size: 12px; }}
+        QLabel[role=muted] {{ color: {muted}; }}
+        QLabel[role=hint], QLabel[role=notice] {{ background: {tint}; color: {ink}; border-radius: 5px; padding: 9px; }}
+        QLabel[role=error] {{ color: {error}; padding: 4px 0; }}
+        QFrame[card=true] {{ background: {rail}; border-radius: 8px; }}
+        QFrame#connectionGate {{ background: {veil}; border-radius: 6px; }}
+        QFrame#profileBusy {{ background: {veil}; color: {accent}; border-radius: 6px; }}
+        QPushButton {{ color: {ink}; background: {surface}; border: 1px solid {border};
+            padding: 6px 12px; border-radius: 5px; min-height: 17px; }}
+        QPushButton:hover, QPushButton:checked {{ background: {tint}; }}
+        QPushButton[iconAction=true] {{ padding: 5px; }}
+        QPushButton[iconAction=true]::menu-indicator {{ width: 0px; height: 0px; }}
+        QPushButton#refreshSnapshot[refreshRequired=true]:enabled {{ color: {error}; border-color: {error}; }}
+        QPushButton[primary=true] {{ background: {accent}; color: {on_accent}; border-color: {accent}; font-weight: 600; }}
+        QPushButton[destructive=true]:enabled {{ color: {error}; }}
+        QPushButton:disabled {{ color: {muted}; background: {rail}; border-color: {border}; }}
+        QPushButton:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {accent}; }}
+        QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {{ color: {ink}; background: {surface};
+            border: 1px solid {border}; border-radius: 4px; padding: 5px; }}
+        QLineEdit:read-only, QSpinBox:disabled {{ color: {ink}; background: {rail}; }}
+        QComboBox QAbstractItemView {{ color: {ink}; background: {surface}; selection-background-color: {tint};
+            selection-color: {ink}; }}
+        QMenu {{ background: {surface}; color: {ink}; border: 1px solid {border}; padding: 3px; }}
+        QMenu::item {{ padding: 5px 14px 5px 24px; border-radius: 3px; }}
+        QMenu::item:selected {{ background: {tint}; color: {ink}; }}
+        QMenu::item:disabled {{ color: {muted}; }}
+        QListWidget, QTableWidget {{ color: {ink}; background: {surface}; alternate-background-color: {rail};
+            border: 1px solid {border}; selection-background-color: {tint}; selection-color: {ink}; }}
+        QListWidget#profiles {{ background: {rail}; border: 0; outline: 0; }}
+        QListWidget#profiles::item {{ padding: 4px 9px; border-radius: 4px; }}
+        QListWidget#profiles::item:selected {{ background: {tint}; color: {ink}; border-left: 3px solid {accent}; }}
+        QHeaderView::section {{ color: {muted}; background: {rail}; padding: 6px; border: none; }}
+        QTabWidget::pane {{ border: 0; border-top: 1px solid {border}; background: {surface}; }}
+        QTabBar::tab {{ color: {muted}; background: {surface}; padding: 8px 10px; }}
+        QTabBar::tab:selected {{ color: {accent}; border-bottom: 2px solid {accent}; font-weight: 600; }}
+        QProgressBar {{ background: {rail}; border: 0; border-radius: 3px; min-height: 5px; max-height: 6px; }}
+        QProgressBar::chunk {{ background: {accent}; }}
+        QScrollArea {{ border: none; background: {surface}; }}
+    """
+
+
+class Operation(QThread):
+    progress = Signal(str)
+
+    def __init__(self, owner, title, work, success, failure, unlock_alias, report_result=None):
+        super().__init__(owner)
+        self.title = title
+        self.work = work
+        self.success = success
+        self.failure = failure
+        self.report_result = report_result
+        self.unlock_alias = unlock_alias
+        self.cancelled = False
+        self.value = None
+        self.error = None
+
+    def run(self):
+        try:
+            self.value = self.work(self.progress.emit)
+        except Exception as error:
+            self.error = error
+
+
+def table(headers):
+    widget = QTableWidget(0, len(headers))
+    widget.setHorizontalHeaderLabels(headers)
+    widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    widget.setAlternatingRowColors(True)
+    widget.setShowGrid(False)
+    widget.verticalHeader().hide()
+    widget.verticalHeader().setDefaultSectionSize(32)
+    header = widget.horizontalHeader()
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header.setStretchLastSection(True)
+    widget.setMinimumHeight(150)
+    return widget
+
+
+def selected_record(widget):
+    row = widget.currentRow()
+    if row >= 0 and widget.item(row, 0) is not None:
+        return widget.item(row, 0).data(Qt.ItemDataRole.UserRole)
+    return None
+
+
+def client_identity(client):
+    identity = {"name": client["name"]}
+    if type(client.get("id")) is int:
+        identity["client_id"] = client["id"]
+    return identity
+
+
+def snapshot_rows(data):
+    """Prepare all three tables before replacing any rows in the displayed snapshot."""
+    if not isinstance(data, dict) or not all(isinstance(data.get(key), list)
+                                             for key in ("inbounds", "clients", "ports")):
+        raise ValueError(tr("VPS вернул неполные данные.", "The VPS returned incomplete data."))
+    inbounds = data["inbounds"]
+    by_id = {r["id"]: r for r in inbounds if "id" in r}
+    local_by_port = {}
+    unknown_nodes = set()
+    inbound_rows = []
+    for r in inbounds:
+        if "node" not in r:
+            unknown_nodes.add(r["port"])
+        elif not r["node"]:
+            name = r["protocol"] + (" · " + r["remark"] if r.get("remark") else "")
+            local_by_port.setdefault(r["port"], []).append(name)
+        node = (r["node"] or tr("Локальный", "Local")) if "node" in r else "—"
+        inbound_rows.append((r, (r["protocol"], r["port"], r.get("remark") or "—", node,
+                                 tr("Включён", "Enabled") if r.get("enabled") else tr("Отключён", "Disabled"),
+                                 ", ".join(r.get("clients", [])) or "—")))
+
+    def client_inbounds(client):
+        if "inbound_ids" in client:
+            return ", ".join(inbound_title(by_id[i]) if i in by_id else f"ID {i}"
+                             for i in client["inbound_ids"]) or "—"
+        return ", ".join(map(str, client["ports"])) or "—"
+
+    def local_inbounds(port):
+        names = local_by_port.get(port, [])
+        if port in unknown_nodes:
+            return ", ".join([*names, tr("Узел не указан", "Node unspecified")])
+        return ", ".join(names) or "—"
+
+    client_rows = [(r, (r["name"], client_inbounds(r))) for r in data["clients"]]
+    port_rows = [(r, (r["port"], r["protocol"].upper(), local_inbounds(r["port"]))) for r in data["ports"]]
+    return inbound_rows, client_rows, port_rows
+
+
+def fill_table(widget, rows, identity):
+    previous = selected_record(widget)
+    selected = -1
+    widget.setRowCount(0)
+    widget.setRowCount(len(rows))
+    for index, (record, columns) in enumerate(rows):
+        for col, value in enumerate(columns):
+            item = QTableWidgetItem(str(value))
+            item.setToolTip(str(value))
+            if col == 0:
+                item.setData(Qt.ItemDataRole.UserRole, record)
+            widget.setItem(index, col, item)
+        if previous and identity(previous) == identity(record):
+            selected = index
+    if rows:
+        widget.setCurrentCell(max(0, selected), 0)
+
+
+def profile_heading(alias, description, *, compact=False, prefix=""):
+    block = QVBoxLayout()
+    block.setContentsMargins(0, 0, 0, 0)
+    block.setSpacing(1)
+    title = label(prefix + (description or alias), "profileName" if compact else "title")
+    title.setObjectName("profileTitle")
+    block.addWidget(title)
+    if description:
+        subtitle = label(alias, "alias")
+        subtitle.setObjectName("profileAlias")
+        subtitle.setWordWrap(False)
+        block.addWidget(subtitle)
+    return block
+
+
+class ProfileList(QListWidget):
+    def mousePressEvent(self, event):
+        # Selecting a connected row would start a refresh before its context menu opens.
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class ProfileListDelegate(QStyledItemDelegate):
+    def displayText(self, value, locale):
+        # The row widget draws the labels. The model keeps the title for keyboard search.
+        return ""
+
+
+class ProfilePage(QWidget):
+    def __init__(self, owner, state):
+        super().__init__()
+        self.owner = owner
+        self.state = state
+        self.ready = bool(state.get("verified"))
+        self.connected = False
+        self.connecting = False
+        self.snapshot = None
+        self.displayed_snapshot = None
+        self.secrets = []
+        self.header_buttons = []
+        self.online_buttons = []
+        alias = state["alias"]
+        layers = QGridLayout(self)
+        layers.setContentsMargins(0, 0, 0, 0)
+        layers.setSpacing(12)
+        heading = QHBoxLayout()
+        heading.addLayout(profile_heading(alias, state.get("description")))
+        if self.ready:
+            self.refresh = IconButton("refreshSnapshot", "refresh", tr(
+                "Обновить данные с VPS",
+                "Refresh data from the VPS"
+            ), owner.refresh)
+            self.online_buttons.append(self.refresh)
+            heading.addWidget(self.refresh)
+            self.disconnect = IconButton("disconnectVps", "disconnect", tr(
+                "Отключиться от VPS",
+                "Disconnect from the VPS"
+            ), owner.disconnect_profile)
+            heading.addWidget(self.disconnect)
+        remove = IconButton("deleteProfile", "trash", tr(
+            "Удалить VPS…",
+            "Remove VPS…"
+        ), lambda: owner.delete_profile(state))
+        remove.setProperty("destructive", True)
+        self.header_buttons.append(remove)
+        heading.addWidget(remove)
+        heading.addStretch(1)
+        layers.addLayout(heading, 0, 0)
+        self.content = QWidget()
+        self.profile_busy = ProfileBusyOverlay()
+        # Keep the SSH cancel/disconnect button above the blocked part of the card.
+        layers.addWidget(self.content, 1, 0)
+        layers.addWidget(self.profile_busy, 1, 0)
+        layers.setRowStretch(1, 1)
+        layout = QVBoxLayout(self.content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        address = state.get("host", "")
+        ssh = (state.get("ports") or {}).get("ssh")
+        if ssh:
+            address += f"  ·  SSH {ssh}"
+        address_row = QHBoxLayout()
+        address_row.addWidget(label(address, "muted"), 1)
+        if self.ready:
+            console = button(tr("SSH-консоль", "SSH console"), "openConsole", owner.open_console)
+            self.online_buttons.append(console)
+            address_row.addWidget(console)
+            if state.get("panel_path"):
+                panel = button(tr("Открыть 3x-ui", "Open 3x-ui"), "openPanel", owner.open_panel, True)
+                self.online_buttons.append(panel)
+                address_row.addWidget(panel)
+        layout.addLayout(address_row)
+        if state.get("speedtest_status") == "failed":
+            layout.addWidget(label(speedtest_warning(), "hint"))
+        if self.ready:
+            self.loaded = label("", "muted")
+            layout.addWidget(self.loaded)
+        self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        layout.addWidget(self.tabs, 1)
+        if self.ready:
+            self.create_management_tabs()
+        else:
+            recovery = QWidget()
+            block = QVBoxLayout(recovery)
+            block.setSpacing(14)
+            block.addWidget(label(tr("Установка прервана", "Installation interrupted"), "section"))
+            if state.get("ssh_secured"):
+                text = tr(
+                    "Вход по новому SSH-ключу подтверждён. Установку можно продолжить с этого ПК.",
+                    "The new SSH key has been verified. You can resume installation from this PC."
+                )
+            elif state.get("cutover"):
+                text = tr(
+                    "Параметры нового SSH сохранены. При продолжении мастер проверит доступ.",
+                    "The new SSH settings have been saved. Setup will verify access when you resume."
+                )
+            else:
+                text = tr("Параметры установки сохранены на этом ПК.", "Installation settings are saved on this PC.")
+            block.addWidget(label(text))
+            resume = button(tr(
+                "Продолжить установку",
+                "Resume installation"
+            ), "resumeInstall", lambda: owner.wizard(state), True)
+            self.header_buttons.append(resume)
+            block.addWidget(resume, 0, Qt.AlignmentFlag.AlignLeft)
+            block.addStretch()
+            self.tabs.addTab(recovery, tr("Восстановление", "Recovery"))
+
+        self.credentials_page = QWidget()
+        self.tabs.addTab(self.credentials_page, tr("Данные для входа", "Login details"))
+        self.create_credentials()
+        self.tabs.currentChanged.connect(self.tab_changed)
+        actions = QHBoxLayout()
+        log = button(tr("Журнал установки", "Installation log"), "openLog", lambda: owner.open_log(alias))
+        actions.addWidget(log)
+        if self.ready:
+            if not state.get("panel_path"):
+                restore = button(tr(
+                    "Восстановить путь панели",
+                    "Recover panel path"
+                ), "resumeInstall", lambda: owner.wizard(state))
+                self.header_buttons.append(restore)
+                actions.addWidget(restore)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.set_busy(False)
+        self.tab_changed()
+
+    def create_management_tabs(self):
+        self.inbound_page = QWidget()
+        self.clients_page = QWidget()
+        self.ports_page = QWidget()
+        for page, title in ((self.inbound_page, tr("Входы", "Inbounds")),
+                            (self.clients_page, tr("Клиенты", "Clients")),
+                            (self.ports_page, tr("Порты", "Ports"))):
+            self.tabs.addTab(page, title)
+        self.gate = QFrame()
+        self.gate.setObjectName("connectionGate")
+        gate_layout = QVBoxLayout(self.gate)
+        self.connect_button = button(tr("Подключиться", "Connect"), "connectVps", self.owner.connect_profile, True)
+        gate_layout.addWidget(self.connect_button, 0, Qt.AlignmentFlag.AlignCenter)
+        self.remote_panels = []
+
+        self.trojan = button(tr("Создать Trojan", "Create Trojan"), "createTrojan", self.owner.create_trojan, True)
+        self.inbounds = table([tr("Протокол", "Protocol"), tr("Порт", "Port"), tr("Название", "Name"),
+                               tr("Узел", "Node"), tr("Состояние", "Status"), tr("Клиенты", "Clients")])
+        self.add = button(tr("Добавить клиента", "Add client"), "addClient", self.owner.add_client, True)
+        self.attach = button(tr("Привязать к входам", "Attach to inbounds"), "attachClient", self.owner.attach_client)
+        self.links = button(tr("Ссылки и QR", "Links and QR codes"), "showClient", self.owner.show_client)
+        self.clients = table([tr("Имя", "Name"), tr("Привязанные входы", "Assigned inbounds")])
+        self.open_port = button(tr("Открыть порт", "Open port"), "addPort", self.owner.add_port, True)
+        self.close_port = button(tr("Закрыть порт", "Close port"), "removePort", self.owner.remove_port)
+        self.ports = table([tr("Порт", "Port"), tr("Протокол", "Protocol"),
+                            tr("Локальные входы на этом номере", "Local inbounds on this port")])
+        for page, heading, buttons, grid in (
+            (self.inbound_page, tr("Входящие подключения", "Inbound connections"), [self.trojan], self.inbounds),
+            (self.clients_page, tr("Клиенты", "Clients"), [self.add, self.attach, self.links], self.clients),
+            (self.ports_page, tr("Опубликованные порты", "Published ports"), [self.open_port, self.close_port], self.ports),
+        ):
+            layers = QGridLayout(page)
+            layers.setContentsMargins(0, 0, 0, 0)
+            panel = QWidget()
+            self.remote_panels.append(panel)
+            layers.addWidget(panel, 0, 0)
+            body = QVBoxLayout(panel)
+            body.setContentsMargins(2, 14, 2, 4)
+            body.setSpacing(10)
+            body.addWidget(label(heading, "section"))
+            actions = QHBoxLayout()
+            for action in buttons:
+                actions.addWidget(action)
+            actions.addStretch()
+            body.addLayout(actions)
+            body.addWidget(grid, 1)
+        self.clients.itemSelectionChanged.connect(self.update_actions)
+        self.ports.itemSelectionChanged.connect(self.update_actions)
+        self.clients.cellDoubleClicked.connect(self.owner.show_client)
+
+    def create_credentials(self):
+        body = QVBoxLayout(self.credentials_page)
+        body.setContentsMargins(2, 14, 2, 4)
+        heading = QHBoxLayout()
+        heading.addWidget(label(tr("ДАННЫЕ ДЛЯ ВХОДА", "LOGIN DETAILS"), "section"), 1)
+        copy = IconButton("copyReceipt", "copy", tr("Скопировать вывод мастера", "Copy setup output"),
+                          self.copy_receipt)
+        copy.setToolTip(tr(
+            "Скопировать вывод мастера с паролями и командами подключения.",
+            "Copy the setup output, including passwords and connection commands."
+        ))
+        heading.addWidget(copy)
+        body.addLayout(heading)
+        body.addWidget(label(tr("Сохранены на этом ПК", "Saved on this PC"), "muted"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body.addWidget(scroll, 1)
+        inner = QWidget()
+        inner.setObjectName("scrollBody")
+        scroll.setWidget(inner)
+        grid = QGridLayout(inner)
+        grid.setContentsMargins(0, 8, 2, 4)
+        grid.setColumnStretch(1, 1)
+        try:
+            records = self.owner.backend.credentials(self.state)
+        except Exception as error:
+            grid.addWidget(label(str(error), "error"), 0, 0, 1, 4)
+            return
+        for i, (title, value, secret) in enumerate(records):
+            field = line(value, secret=secret)
+            field.setReadOnly(True)
+            field.setObjectName(f"credentialValue{i}")
+            field.setAccessibleName(title)
+            field.setCursorPosition(0)
+            grid.addWidget(label(title), i, 0)
+            grid.addWidget(field, i, 1)
+            if secret:
+                reveal = IconButton(f"revealCredential{i}", "show", tr(
+                    "Показать · {title}",
+                    "Show · {title}"
+                ).format(title=title))
+                reveal.setCheckable(True)
+                reveal.toggled.connect(lambda on, f=field, b=reveal: self.toggle_secret(f, b, on))
+                self.secrets.append(reveal)
+                grid.addWidget(reveal, i, 2)
+            copy = IconButton(f"copyCredential{i}", "copy", tr(
+                "Копировать · {title}",
+                "Copy · {title}"
+            ).format(title=title),
+                              lambda checked=False, f=field: self.copy_value(f))
+            grid.addWidget(copy, i, 3)
+        grid.setRowStretch(len(records), 1)
+
+    def copy_value(self, widget):
+        QApplication.clipboard().setText(widget.text())
+        self.owner.notice(tr("Скопировано в буфер обмена.", "Copied to the clipboard."))
+
+    def copy_receipt(self):
+        try:
+            text = self.owner.backend.credential_text(self.state)
+        except Exception as error:
+            self.owner.notice(str(error), True)
+            return
+        QApplication.clipboard().setText(text)
+        self.owner.notice(tr(
+            "Вывод мастера с данными для входа скопирован в буфер обмена.",
+            "Setup output with login details copied to the clipboard."
+        ))
+
+    @staticmethod
+    def toggle_secret(field, control, visible):
+        field.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        action = tr("Скрыть", "Hide") if visible else tr("Показать", "Show")
+        control.set_action("hide" if visible else "show", f"{action} · {field.accessibleName()}")
+        field.setCursorPosition(0)
+
+    def tab_changed(self):
+        current = self.tabs.currentWidget()
+        for index in range(self.tabs.count()):
+            page = self.tabs.widget(index)
+            policy = QSizePolicy.Policy.Preferred if page == current else QSizePolicy.Policy.Ignored
+            page.setSizePolicy(policy, policy)
+        online = current != self.credentials_page
+        if self.ready:
+            self.loaded.setVisible(self.connected)
+            self.refresh.setVisible(self.connected)
+            self.disconnect.setVisible(self.connected or self.connecting)
+            if online and not self.connected:
+                if self.gate.parentWidget() != current:
+                    current.layout().addWidget(self.gate, 0, 0)
+                self.gate.show()
+                self.gate.raise_()
+            else:
+                self.gate.hide()
+        if online:
+            for control in self.secrets:
+                control.setChecked(False)
+
+    def heightForWidth(self, width):
+        # Tables and the receipt have their own scrollbars. Let them shrink to fit the window.
+        return self.minimumSizeHint().height()
+
+    def retranslated(self):
+        page = ProfilePage(self.owner, self.state)
+        page.tabs.setCurrentIndex(self.tabs.currentIndex())
+        for original, updated in zip(self.secrets, page.secrets):
+            updated.setChecked(original.isChecked())
+        if self.ready:
+            page.set_connection(self.connected)
+            if self.displayed_snapshot is not None:
+                data = self.displayed_snapshot
+                page.show_snapshot(data, snapshot_rows(data), updated_at=self.updated_at)
+                for before, after in ((self.inbounds, page.inbounds), (self.clients, page.clients),
+                                      (self.ports, page.ports)):
+                    after.setCurrentCell(before.currentRow(), before.currentColumn())
+            if self.refresh.property("refreshRequired"):
+                page.require_refresh()
+        return page
+
+    def refresh_status(self, text, *, required=False):
+        self.loaded.setText(text)
+        if self.refresh.property("refreshRequired") != required:
+            self.refresh.setProperty("refreshRequired", required)
+            self.refresh.style().unpolish(self.refresh)
+            self.refresh.style().polish(self.refresh)
+            text = (tr("Повторить обновление данных с VPS", "Retry refreshing data from the VPS")
+                    if required else tr("Обновить данные с VPS", "Refresh data from the VPS"))
+            self.refresh.set_action("refresh", text)
+
+    def show_snapshot(self, data, rows, *, updated_at=None):
+        self.snapshot = self.displayed_snapshot = data
+        self.updated_at = updated_at or QTime.currentTime().toString("HH:mm:ss")
+        fill_table(self.inbounds, rows[0], lambda r: r.get("id", r["port"]))
+        fill_table(self.clients, rows[1], client_identity)
+        fill_table(self.ports, rows[2], lambda r: (r["port"], r["protocol"]))
+        self.refresh_status(tr("Обновлено в {time}", "Updated at {time}").format(time=self.updated_at))
+        self.update_actions()
+
+    def require_refresh(self):
+        self.snapshot = None
+        self.refresh_status(tr(
+            "Данные не обновлены. Нажмите ↻ рядом с названием VPS.",
+            "Data could not be refreshed. Select ↻ next to the VPS name."
+        ), required=True)
+        self.update_actions()
+
+    def available_inbounds(self, client=None):
+        client = client or {}
+        assigned_ids = set(client.get("inbound_ids", ()))
+        assigned_ports = set(client.get("ports", ()))
+        return [r for r in (self.snapshot or {}).get("inbounds", [])
+                if r.get("compatible") and
+                (r["id"] not in assigned_ids if "id" in r and "inbound_ids" in client
+                 else r["port"] not in assigned_ports)]
+
+    def update_actions(self):
+        loaded = self.connected and self.snapshot is not None and not self.owner.busy
+        self.trojan.setEnabled(loaded)
+        self.open_port.setEnabled(loaded)
+        self.close_port.setEnabled(loaded and selected_record(self.ports) is not None)
+        self.add.setEnabled(loaded and bool(self.available_inbounds()))
+        client = selected_record(self.clients)
+        self.links.setEnabled(loaded and bool(client))
+        self.attach.setEnabled(loaded and bool(client) and bool(self.available_inbounds(client)))
+
+    def set_connection(self, connected, *, connecting=False):
+        self.connected = connected
+        self.connecting = connecting
+        if not connected:
+            self.snapshot = self.displayed_snapshot = None
+            for table in (self.inbounds, self.clients, self.ports):
+                table.setRowCount(0)
+            self.refresh_status("")
+        self.connect_button.setText(tr("Подключение…", "Connecting…") if connecting else tr("Подключиться", "Connect"))
+        if connecting:
+            self.disconnect.set_action("cancel", tr("Отменить подключение", "Cancel connection"))
+        else:
+            self.disconnect.set_action("disconnect", tr("Отключиться от VPS", "Disconnect from the VPS"))
+        self.tab_changed()
+        self.set_busy(self.owner.busy)
+
+    def set_busy(self, busy):
+        self.content.setEnabled(not busy)
+        self.profile_busy.setVisible(busy)
+        for control in self.header_buttons:
+            control.setEnabled(not busy)
+        if self.ready:
+            for control in self.online_buttons:
+                control.setEnabled(self.connected and not busy)
+            for panel in self.remote_panels:
+                panel.setEnabled(self.connected)
+            self.connect_button.setEnabled(not busy and not self.connecting)
+            reading = self.owner.snapshot_cancel is not None and self.owner.disconnect_job is None
+            self.disconnect.setEnabled(not busy or (reading and not self.owner.closing_after_job))
+            self.update_actions()
+
+
+class InstallProgress(QWidget):
+    def __init__(self, alias, host, journal, *, description=None):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        self.name, self.host = description or alias, host
+        heading = profile_heading(alias, description)
+        self.title = heading.itemAt(0).widget()
+        layout.addLayout(heading)
+        self.step = label("", "muted")
+        layout.addWidget(self.step)
+        self.current = label("", "section")
+        self.current.setWordWrap(False)
+        self.current.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.current)
+        self.indicator = QProgressBar()
+        self.indicator.setTextVisible(False)
+        self.indicator.setRange(0, 0)
+        layout.addWidget(self.indicator)
+        self.history = InstallLog()
+        self.history.setReadOnly(True)
+        self.history.setMaximumBlockCount(500)
+        layout.addWidget(self.history, 1)
+        actions = QHBoxLayout()
+        self.retry = button("", "retryInstall", primary=True)
+        self.retry.hide()
+        actions.addWidget(self.retry)
+        self.log_button = button("", "openLog", journal)
+        actions.addWidget(self.log_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.retranslate()
+
+    def retranslate(self):
+        self.title.setText(tr("Установка · {name}", "Installation · {name}").format(name=self.name))
+        self.step.setText(tr("Шаг 3 из 3 · {host}", "Step 3 of 3 · {host}").format(host=self.host))
+        self.current.setText(tr("Запуск установки", "Starting installation") if self.retry.isHidden()
+                             else tr("Установка прервана", "Installation interrupted"))
+        self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
+        self.retry.setText(tr("Вернуться к параметрам", "Back to settings"))
+        self.log_button.setText(tr("Журнал установки", "Installation log"))
+
+    def append(self, text):
+        self.current.setText(text.splitlines()[0] if text else "")
+        self.history.appendPlainText(text)
+
+
+class MainWindow(QMainWindow):
+    notification_clicked = Signal()
+
+    def __init__(self, backend=None):
+        super().__init__()
+        self.settings = QSettings("SetupVPS", "Desktop")
+        saved_language = self.settings.value("language", "system")
+        self.language_preference = saved_language if saved_language in ("ru", "en") else "system"
+        apply_language(self.language_preference)
+        if backend is None:
+            backend = DesktopBackend()
+        self.backend = backend
+        self.notification_clicked.connect(self.open_from_notification, Qt.ConnectionType.QueuedConnection)
+        self.job = None
+        self.disconnect_job = None
+        self.snapshot_cancel = None
+        self.closing_after_job = False
+        self.closing_backend = False
+        self.closed = False
+        self.page = None
+        self.setWindowTitle("SetupVPS")
+        self.resize(1050, 690)
+        self.setMinimumSize(730, 480)
+
+        body = QWidget()
+        body.setObjectName("body")
+        self.setCentralWidget(body)
+        shell = QHBoxLayout(body)
+        shell.setSpacing(0)
+        shell.setContentsMargins(0, 0, 0, 0)
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(202)
+        shell.addWidget(sidebar)
+        nav = QVBoxLayout(sidebar)
+        nav.setContentsMargins(14, 20, 14, 12)
+        nav.setSpacing(12)
+        brand = QHBoxLayout()
+        brand.setSpacing(4)
+        brand.addWidget(label("SetupVPS", "brand"), 1)
+        self.theme_button = IconButton("toggleTheme", "system", "")
+        menu = QMenu(self.theme_button)
+        self.theme_button.setMenu(menu)
+        choices = QActionGroup(menu)
+        for mode in themes():
+            action = menu.addAction("")
+            action.setData(mode)
+            action.setCheckable(True)
+            choices.addAction(action)
+        choices.triggered.connect(self.choose_theme)
+        brand.addWidget(self.theme_button)
+        self.language_button = IconButton("chooseLanguage", "language", "")
+        self.language_menu = QMenu(self.language_button)
+        self.language_menu.setObjectName("languageMenu")
+        self.language_button.setMenu(self.language_menu)
+        languages = QActionGroup(self.language_menu)
+        for code in ("system", "ru", "en"):
+            action = self.language_menu.addAction("")
+            action.setData(code)
+            action.setCheckable(True)
+            languages.addAction(action)
+        languages.triggered.connect(self.choose_language)
+        brand.addWidget(self.language_button)
+        nav.addLayout(brand)
+        self.dark = None
+        self.theme_preference = self.settings.value("theme", "system")
+        QApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)
+        QApplication.instance().paletteChanged.connect(self.palette_changed)
+        self.profile_label = label("", "muted")
+        nav.addWidget(self.profile_label)
+        self.new = button("", "newVps", self.new_wizard, True)
+        nav.addWidget(self.new)
+        self.profiles = ProfileList()
+        self.profiles.setItemDelegate(ProfileListDelegate(self.profiles))
+        self.profiles.setObjectName("profiles")
+        self.profiles.setSpacing(2)
+        self.profiles.currentItemChanged.connect(self.select_profile)
+        self.profiles.itemClicked.connect(self.reopen_profile)
+        self.profiles.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.profiles.customContextMenuRequested.connect(self.profile_context_menu)
+        nav.addWidget(self.profiles, 1)
+        self.reload = button("", "reloadProfiles", self.reload_profiles)
+        nav.addWidget(self.reload)
+        main = QVBoxLayout()
+        main.setContentsMargins(24, 22, 24, 16)
+        main.setSpacing(10)
+        shell.addLayout(main, 1)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        main.addWidget(self.scroll, 1)
+        self.message = label("", "notice")
+        self.message.hide()
+        main.addWidget(self.message)
+        self.retranslate_sidebar()
+        self.reload_profiles()
+        self.connection_timer = QTimer(self)
+        self.connection_timer.setInterval(1500)
+        self.connection_timer.timeout.connect(self.check_connection)
+        self.connection_timer.start()
+
+    @property
+    def busy(self):
+        return self.job is not None or self.disconnect_job is not None
+
+    def retranslate_sidebar(self):
+        title = tr("Язык", "Language")
+        self.language_menu.setTitle(title)
+        names = {"system": tr("Как в Windows", "Windows display language"), "ru": "Русский", "en": "English"}
+        self.language_button.set_action("language", f"{title} · {names[self.language_preference]}")
+        for action in self.language_menu.actions():
+            action.setText(names[action.data()])
+            action.setChecked(action.data() == self.language_preference)
+        self.profile_label.setText(tr("Мои VPS", "My VPS"))
+        self.new.setText(tr("Настроить VPS", "Set up VPS"))
+        self.reload.setText(tr("Обновить список", "Refresh list"))
+        self.profiles.setAccessibleName(tr("Профили VPS", "VPS profiles"))
+        self.set_theme(self.theme_preference)
+
+    def choose_language(self, action):
+        if self.busy:
+            return
+        self.language_preference = action.data()
+        if self.language_preference == "system":
+            self.settings.remove("language")
+        else:
+            self.settings.setValue("language", self.language_preference)
+        self.settings.sync()
+        previous = get_language()
+        apply_language(self.language_preference)
+        self.retranslate_sidebar()
+        if previous == get_language():
+            return
+        page = self.page
+        scroll_position = self.scroll.verticalScrollBar().value()
+        if isinstance(page, InstallForm):
+            form = page.retranslated()
+            form.submitted.connect(self.install)
+            self.replace(form)
+        elif isinstance(page, ProfilePage):
+            self.replace(page.retranslated())
+        elif isinstance(page, InstallProgress):
+            page.retranslate()
+        current = self.profiles.currentItem()
+        alias = current.data(Qt.ItemDataRole.UserRole)["alias"] if current is not None else None
+        rows = [self.profiles.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.profiles.count())]
+        try:
+            # Keep the displayed list and selection. Only a failed read needs a new, localized error.
+            if any(row.get("error") for row in rows):
+                refreshed = {row["alias"]: row for row in self.backend.profiles()}
+                rows = [refreshed.get(row["alias"], row) if row.get("error") else row for row in rows]
+            item = self.sidebar_profiles(alias, rows=rows, select_first=current is not None)
+        except Exception as error:
+            self.notice(str(error), True)
+            return
+        if not isinstance(page, (InstallForm, ProfilePage, InstallProgress)):
+            self.select_profile(item)
+        self.scroll.verticalScrollBar().setValue(scroll_position)
+
+    def set_theme(self, preference):
+        choices = themes()
+        self.theme_preference = preference if preference in choices else "system"
+        title, symbol = choices[self.theme_preference]
+        self.theme_button.set_action(symbol, tr("Тема оформления · {title}", "Theme · {title}").format(title=title))
+        for action in self.theme_button.menu().actions():
+            action.setText(choices[action.data()][0])
+            if action.data() == self.theme_preference:
+                action.setChecked(True)
+        hints = QApplication.styleHints()
+        if self.theme_preference == "system":
+            hints.unsetColorScheme()
+        else:
+            hints.setColorScheme(Qt.ColorScheme.Dark if self.theme_preference == "dark" else Qt.ColorScheme.Light)
+        self.apply_theme(hints.colorScheme())
+
+    def choose_theme(self, action):
+        self.settings.setValue("theme", action.data())
+        self.settings.sync()
+        self.set_theme(action.data())
+
+    def palette_changed(self, palette):
+        if QApplication.styleHints().colorScheme() == Qt.ColorScheme.Unknown:
+            self.apply_theme(Qt.ColorScheme.Unknown)
+
+    def apply_theme(self, scheme):
+        dark = self.theme_preference == "dark"
+        if self.theme_preference == "system":
+            dark = (QApplication.palette().window().color().lightness() < 128
+                    if scheme == Qt.ColorScheme.Unknown else scheme == Qt.ColorScheme.Dark)
+        if dark != self.dark:
+            self.dark = dark
+            self.setStyleSheet(stylesheet(dark))
+
+    def notice(self, text="", error=False):
+        self.message.setProperty("role", "error" if error else "notice")
+        self.message.style().unpolish(self.message)
+        self.message.style().polish(self.message)
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+
+    def show_system_message(self, title, text):
+        if sys.platform != "win32":
+            return
+        try:
+            send_windows_notification(title, text, self.notification_clicked.emit)
+        except (ImportError, OSError, RuntimeError):
+            # Windows notification availability is independent of the installation result.
+            return
+
+    @Slot()
+    def open_from_notification(self):
+        if self.closing_after_job:
+            return
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def replace(self, widget):
+        old = self.scroll.takeWidget()
+        if old is not None:
+            old.hide()
+            old.deleteLater()
+        self.page = widget
+        widget.setObjectName("scrollBody")
+        self.scroll.setWidget(widget)
+        self.scroll.verticalScrollBar().setValue(0)
+        self.notice()
+
+    def sidebar_profiles(self, preferred=None, *, rows=None, select_first=True):
+        if rows is None:
+            rows = self.backend.profiles()
+        with QSignalBlocker(self.profiles):
+            self.profiles.clear()
+            index = -1
+            for i, row in enumerate(rows):
+                status = (tr("Настроен", "Configured") if row.get("verified")
+                          else tr("Установка прервана", "Installation interrupted"))
+                if row.get("error"):
+                    status = tr("Ошибка профиля", "Profile error")
+                alias, description = row["alias"], row.get("description")
+                item = QListWidgetItem(description or alias)
+                item.setData(Qt.ItemDataRole.UserRole, row)
+                caption = "\n".join(filter(None, (description, alias, status)))
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, caption)
+                item.setToolTip(row.get("error") or caption + "\n" + row.get("host", ""))
+                self.profiles.addItem(item)
+                entry = QWidget()
+                entry.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                block = profile_heading(alias, description, compact=True)
+                block.addWidget(label(status, "alias"))
+                entry.setLayout(block)
+                self.profiles.setItemWidget(item, entry)
+                item.setSizeHint(QSize(145, max(block.sizeHint().height(), block.heightForWidth(145)) + 10))
+                if preferred and row["alias"].casefold() == preferred.casefold():
+                    index = i
+            if rows and (index >= 0 or select_first):
+                self.profiles.setCurrentRow(max(0, index))
+        return self.profiles.currentItem()
+
+    def reload_profiles(self, checked=False, preferred=None):
+        if self.busy:
+            return
+        current = self.profiles.currentItem()
+        if preferred is None and current is not None:
+            preferred = current.data(Qt.ItemDataRole.UserRole)["alias"]
+        try:
+            item = self.sidebar_profiles(preferred)
+        except Exception as error:
+            self.new_wizard()
+            self.notice(str(error), True)
+            return
+        if item is None:
+            self.new_wizard()
+        else:
+            self.select_profile(item)
+
+    def select_profile(self, item):
+        if item is None or self.busy:
+            return
+        summary = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            if summary.get("error"):
+                raise ValueError(summary["error"])
+            state = self.backend.profile(summary["alias"])
+            page = ProfilePage(self, state)
+            self.replace(page)
+            if page.ready and self.backend.is_connected(state["alias"], state.get("installation")):
+                page.set_connection(True)
+                self.refresh()
+        except Exception as error:
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            layout.addWidget(label(summary["alias"], "title"))
+            layout.addWidget(label(tr(
+                "Не удалось прочитать локальный профиль.",
+                "Could not read the local profile."
+            ), "section"))
+            layout.addWidget(label(str(error), "error"))
+            layout.addWidget(button(tr(
+                "Журнал установки",
+                "Installation log"
+            ), "openLog", lambda: self.open_log(summary["alias"])),
+                             0, Qt.AlignmentFlag.AlignLeft)
+            layout.addStretch()
+            self.replace(page)
+
+    def reopen_profile(self, item):
+        if not isinstance(self.page, ProfilePage):
+            self.select_profile(item)
+
+    def profile_context_menu(self, pos):
+        index = QPersistentModelIndex(self.profiles.indexAt(pos))
+        summary = index.data(Qt.ItemDataRole.UserRole)
+        if self.busy or not summary or not summary.get("verified"):
+            return
+        try:
+            state = self.backend.profile(summary["alias"])
+        except Exception as error:
+            self.notice(str(error), True)
+            return
+        if not state.get("verified"):
+            return
+
+        def connect():
+            if self.busy or not index.isValid():
+                return
+            self.profiles.setCurrentIndex(index)
+            self.reopen_profile(self.profiles.currentItem())
+            page = self.page
+            if (isinstance(page, ProfilePage) and page.ready and page.state["alias"] == state["alias"]
+                    and page.state.get("installation") == state.get("installation")):
+                self.connect_profile()
+
+        menu = QMenu(self.profiles)
+        action = menu.addAction(tr("Подключиться", "Connect"), connect)
+        action.setEnabled(not self.backend.is_connected(state["alias"], state.get("installation")))
+        menu.addAction(tr("Удалить VPS…", "Remove VPS…"), lambda: self.delete_profile(state))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.profiles.viewport().mapToGlobal(pos))
+
+    def new_wizard(self):
+        if self.busy:
+            return
+        self.profiles.setCurrentRow(-1)
+        self.wizard()
+
+    def wizard(self, profile=None, draft=None):
+        if self.busy:
+            return
+        wizard = InstallForm(profile, draft)
+        wizard.submitted.connect(self.install)
+        self.replace(wizard)
+
+    def set_busy(self, busy):
+        for control in (self.language_button, self.new, self.profiles, self.reload):
+            control.setEnabled(not busy)
+        if isinstance(self.page, ProfilePage):
+            self.page.set_busy(busy)
+
+    def run_task(self, title, work, success=None, failure=None, unlock_alias=None, *, report_result=None):
+        if self.busy or self.closed:
+            return
+        job = Operation(self, title, work, success, failure, unlock_alias, report_result)
+        self.job = job
+        self.set_busy(True)
+        self.notice(title + "…")
+        job.progress.connect(self.progress, Qt.ConnectionType.QueuedConnection)
+        job.finished.connect(self.finished, Qt.ConnectionType.QueuedConnection)
+        job.start()
+
+    @Slot(str)
+    def progress(self, message):
+        if self.job is None or self.sender() != self.job or self.job.cancelled or self.closing_after_job:
+            return
+        if isinstance(self.page, InstallProgress):
+            self.page.append(message)
+        else:
+            self.notice(message)
+
+    @Slot()
+    def finished(self):
+        job = self.job
+        if job is None or self.sender() != job:
+            return
+        self.job = None
+        job.deleteLater()
+        try:
+            if job.report_result is not None and not job.cancelled:
+                job.report_result(job.error is None)
+            if self.closing_after_job and not self.closing_backend:
+                self.close()
+                return
+            if job.cancelled:
+                return
+            if job.error is None:
+                self.notice()
+                if job.success is not None:
+                    job.success(job.value)
+            elif job.unlock_alias and isinstance(job.error, KeyUnlockRequired):
+                self.ask_unlock(job.unlock_alias, job.title, job.work, job.success, job.failure)
+            elif job.failure is not None:
+                job.failure(job.error)
+            else:
+                self.notice(str(job.error), True)
+        finally:
+            # A completion callback can start a refresh before the profile becomes interactive.
+            self.set_busy(self.busy)
+
+    def dialog(self, widget, accepted=None):
+        widget.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if accepted is not None:
+            widget.accepted.connect(accepted)
+        widget.open()
+
+    def ask_unlock(self, alias, title, work, success, failure):
+        form = FormDialog(self, tr("Разблокировать SSH-ключ", "Unlock SSH key"))
+        form.body.addWidget(label(tr(
+            "Введите кодовую фразу ключа профиля {alias}.",
+            "Enter the SSH key passphrase for profile {alias}."
+        ).format(alias=alias)))
+        phrase = line(secret=True)
+        phrase.setAccessibleName(tr("Кодовая фраза SSH-ключа", "SSH key passphrase"))
+        form.body.addWidget(phrase)
+        form.add_buttons(tr("Разблокировать", "Unlock"))
+        form.submit.setEnabled(False)
+        phrase.textChanged.connect(lambda value: form.submit.setEnabled(bool(value)))
+        self.notice(tr(
+            "Для подключения требуется кодовая фраза SSH-ключа.",
+            "An SSH key passphrase is required to connect."
+        ))
+
+        def unlock():
+            secret = phrase.text()
+            self.run_task(tr(
+                "Разблокировка SSH-ключа",
+                "Unlocking SSH key"
+            ), lambda _: self.backend.unlock(alias, secret),
+                          lambda _: self.run_task(title, work, success, failure, alias), failure, alias)
+
+        def cancelled():
+            if self.snapshot_cancel is not None and isinstance(self.page, ProfilePage):
+                self.snapshot_cancel.set()
+                self.snapshot_cancel = None
+                if self.page.connecting:
+                    self.page.set_connection(False)
+                elif failure is not None:
+                    failure(ValueError(tr("Обновление данных отменено.", "Refresh cancelled.")))
+                    return
+            self.notice()
+
+        form.rejected.connect(cancelled)
+        self.dialog(form, unlock)
+
+    def install(self, settings):
+        alias = settings["alias"]
+        if not settings["resume"] and any(
+            self.profiles.item(i).data(Qt.ItemDataRole.UserRole)["alias"].casefold() == alias.casefold()
+            for i in range(self.profiles.count())
+        ):
+            self.notice(tr(
+                "Алиас уже есть в списке. Откройте сохранённый профиль или выберите другое имя.",
+                "This alias is already in the list. Open the saved profile or choose another name."
+            ), True)
+            return
+        page = InstallProgress(alias, settings["host"], lambda: self.open_log(alias),
+                               description=settings.get("description"))
+        self.replace(page)
+        draft = {key: value for key, value in settings.items()
+                 if key not in ("bootstrap_password", "bootstrap_key_passphrase", "key_passphrase")}
+        description = settings.get("description")
+        name = alias
+        if description and description != alias:
+            name = tr("«{description}» ({alias})", "“{description}” ({alias})").format(
+                description=description, alias=alias)
+
+        def report_result(success):
+            if success:
+                self.show_system_message(tr(
+                    "Настройка VPS завершена",
+                    "VPS setup complete"
+                ), tr(
+                    "Сервер {name} готов к подключению.",
+                    "Server {name} is ready to connect."
+                ).format(name=name))
+            else:
+                self.show_system_message(tr(
+                    "Настройка VPS прервана",
+                    "VPS setup interrupted"
+                ), tr(
+                    "Сервер {name}. Подробности в журнале установки.",
+                    "Server {name}. See the installation log for details."
+                ).format(name=name))
+
+        def completed(_):
+            self.reload_profiles(preferred=alias)
+            self.notice(tr(
+                "Установка завершена. Данные для входа сохранены на этом ПК.",
+                "Installation complete. Your login details are saved on this PC."
+            ))
+
+        def failed(error):
+            page.indicator.hide()
+            page.history.appendPlainText(str(error))
+            page.current.setText(tr("Установка прервана", "Installation interrupted"))
+            self.notice()
+            try:
+                self.sidebar_profiles(alias)
+            except Exception as load_error:
+                self.notice(str(load_error), True)
+            page.retry.clicked.connect(lambda: self.retry_install(alias, draft))
+            page.retry.show()
+
+        self.run_task(tr("Подготовка установки", "Preparing installation"),
+                      lambda progress: self.backend.install(settings, progress), completed, failed,
+                      report_result=report_result)
+
+    def retry_install(self, alias, draft):
+        for i in range(self.profiles.count()):
+            row = self.profiles.item(i).data(Qt.ItemDataRole.UserRole)
+            if row["alias"].casefold() == alias.casefold():
+                try:
+                    self.wizard(self.backend.profile(row["alias"]), draft)
+                except Exception as error:
+                    self.notice(str(error), True)
+                return
+        self.wizard(draft=draft)
+
+    def open_log(self, alias):
+        try:
+            self.backend.open_log(alias)
+        except Exception as error:
+            self.notice(str(error), True)
+
+    def open_console(self):
+        if not self.page.connected:
+            return
+        alias = self.page.state["alias"]
+        self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"), lambda _: self.backend.open_console(alias),
+                      lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_alias=alias)
+
+    def open_panel(self):
+        if not self.page.connected:
+            return
+        alias = self.page.state["alias"]
+        self.run_task(tr("Подключение к 3x-ui", "Connecting to 3x-ui"), lambda _: self.backend.open_panel(alias),
+                      lambda _: self.notice(tr("Панель открыта в браузере.", "Panel opened in the browser.")),
+                      unlock_alias=alias)
+
+    def check_connection(self):
+        page = self.page
+        if self.busy or self.closing_after_job or not isinstance(page, ProfilePage) or not page.connected:
+            return
+        if not self.backend.is_connected(page.state["alias"], page.state.get("installation")):
+            self.disconnect_profile(error_message=tr(
+                "SSH-соединение прервано. Подключитесь снова.",
+                "SSH connection lost. Reconnect to the VPS."
+            ))
+
+    def connect_profile(self):
+        if not self.busy and not self.page.connected:
+            self.load_snapshot(connect=True)
+
+    def disconnect_profile(self, *, error_message=""):
+        page = self.page
+        if self.disconnect_job is not None or not (page.connected or page.connecting):
+            return
+        alias = page.state["alias"]
+        if self.job is not None:
+            if self.job.unlock_alias != alias:
+                return
+            self.job.cancelled = True
+        if self.snapshot_cancel is not None:
+            self.snapshot_cancel.set()
+            self.snapshot_cancel = None
+        installation = page.state.get("installation")
+        title = tr("Отключение от VPS", "Disconnecting from the VPS")
+        message = error_message or tr("Соединение с VPS закрыто.", "The connection to the VPS was closed.")
+        job = Operation(self, title, lambda _: self.backend.disconnect(alias, installation),
+                        lambda _: self.notice(message, bool(error_message)), None, None)
+        self.disconnect_job = job
+        page.set_connection(False)
+        self.set_busy(True)
+        self.notice(title + "…")
+        job.finished.connect(self.disconnected, Qt.ConnectionType.QueuedConnection)
+        job.start()
+
+    @Slot()
+    def disconnected(self):
+        job = self.disconnect_job
+        if job is None or self.sender() != job:
+            return
+        self.disconnect_job = None
+        self.set_busy(self.busy)
+        job.deleteLater()
+        if self.closing_after_job:
+            self.close()
+        elif job.error is not None:
+            self.notice(str(job.error), True)
+        else:
+            job.success(None)
+
+    def delete_profile(self, state):
+        if self.busy:
+            return
+        alias, host = state["alias"], state["host"]
+        reminder = tr(
+            "Удалите VPS {host} самостоятельно в личном кабинете провайдера.",
+            "Delete VPS {host} separately in your provider's control panel."
+        ).format(host=host)
+        dialog = QMessageBox(QMessageBox.Icon.Warning, tr("Удалить VPS с этого ПК?", "Remove VPS from this PC?"),
+                             tr(
+                                 "Удалить профиль «{alias}» ({host}) и все его данные из приложения?",
+                                 "Remove profile “{alias}” ({host}) and all its data from the app?"
+                             ).format(alias=alias, host=host),
+                             parent=self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setInformativeText(tr(
+            "Мастер освободит SSH-алиас и перенесёт данные установки в локальный архив отката.\n\nСам "
+            "сервер продолжит работать. {reminder}",
+            "Setup will release the SSH alias and move the installation data to a local rollback "
+            "archive.\n\nThe server will keep running. {reminder}"
+        ).format(reminder=reminder))
+        cancel = dialog.addButton(tr("Отмена", "Cancel"), QMessageBox.ButtonRole.RejectRole)
+        remove = dialog.addButton(tr(
+            "Удалить с этого ПК",
+            "Remove from this PC"
+        ), QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+
+        def removed(archive):
+            self.reload_profiles()
+            message = tr(
+                "Профиль «{alias}» удалён с этого ПК. {reminder}",
+                "Profile “{alias}” was removed from this PC. {reminder}"
+            ).format(alias=alias, reminder=reminder)
+            if archive:
+                message += tr(
+                    "\nАрхив локального отката — {archive}",
+                    "\nLocal rollback archive — {archive}"
+                ).format(archive=archive)
+            self.notice(message)
+
+        def failed(error):
+            self.reload_profiles(preferred=alias)
+            self.notice(str(error), True)
+
+        def chosen(control):
+            if control == remove:
+                self.run_task(tr(
+                    "Локальный откат ",
+                    "Local rollback for "
+                ) + alias, lambda progress: self.backend.delete_profile(state, progress),
+                              removed, failed)
+
+        dialog.buttonClicked.connect(chosen)
+        self.dialog(dialog)
+
+    def refresh(self):
+        if not self.busy and self.page.connected:
+            self.load_snapshot()
+
+    def load_snapshot(self, *, connect=False, message="", operation_failed=False):
+        page = self.page
+        alias = page.state["alias"]
+        installation = page.state.get("installation")
+        cancel = self.snapshot_cancel = threading.Event()
+        if connect:
+            page.set_connection(False, connecting=True)
+        else:
+            page.refresh_status(tr("Обновление данных…", "Refreshing data…"))
+
+        def prepare(data):
+            try:
+                return data, snapshot_rows(data)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise ValueError(tr(
+                    "VPS вернул неполные данные о входах, клиентах или портах.",
+                    "The VPS returned incomplete data for inbounds, clients or ports."
+                )) from None
+
+        def work(progress):
+            try:
+                if connect:
+                    return prepare(self.backend.connect(alias, progress, cancel_event=cancel,
+                                                        expected_installation=installation))
+                return prepare(self.backend.manage(alias, "snapshot"))
+            except Exception:
+                # Only repeat the read on the same live SSH session. Disconnect interrupts the wait.
+                if not self.backend.is_connected(alias, installation) or cancel.wait(SNAPSHOT_RETRY_DELAY):
+                    raise
+            return prepare(self.backend.manage(alias, "snapshot"))
+
+        def loaded(result):
+            self.snapshot_cancel = None
+            page.show_snapshot(*result)
+            if connect:
+                page.set_connection(True)
+            notice = message
+            if operation_failed:
+                notice = tr("{message}\nСписки обновлены.", "{message}\nLists refreshed.").format(message=message)
+            self.notice(notice, operation_failed)
+
+        def failed(error):
+            self.snapshot_cancel = None
+            reason = "\n".join(filter(None, (message, str(error))))
+            if self.backend.is_connected(alias, installation):
+                if connect:
+                    page.set_connection(True)
+                page.require_refresh()
+            elif connect:
+                page.set_connection(False)
+            else:
+                self.disconnect_profile(error_message=reason)
+                return
+            self.notice(reason, True)
+
+        title = (tr("Подключение к VPS", "Connecting to the VPS") if connect
+                 else tr("Чтение данных с VPS", "Reading data from the VPS"))
+        self.run_task(title, work, loaded, failed, alias)
+        if operation_failed:
+            self.notice(message, True)
+
+    def manage(self, title, action, params):
+        page = self.page
+        if not page.connected or page.snapshot is None or self.busy:
+            return
+        alias = page.state["alias"]
+
+        def work(_):
+            result = self.backend.manage(alias, action, **params)
+            links = result.get("links") or []
+            notes = result.get("notes") or []
+            note = result.get("note")
+            invalid = tr("VPS вернул неполный результат операции.", "The VPS returned an incomplete operation result.")
+            if not isinstance(links, list) or not isinstance(notes, list):
+                raise ValueError(invalid)
+            for link in links:
+                if (not isinstance(link, dict) or not isinstance(link.get("label"), str)
+                        or not isinstance(link.get("url"), str) or not isinstance(link.get("qr") or "", str)):
+                    raise ValueError(invalid)
+            if note:
+                notes = [*notes, note]
+            if not all(isinstance(text, str) for text in notes):
+                raise ValueError(invalid)
+            return links, notes
+
+        def completed(details):
+            links, notes = details
+            if links or notes:
+                self.dialog(LinksDialog(self, links, notes))
+            if action == "client.show":
+                if not (links or notes):
+                    self.notice(tr("У клиента пока нет ссылок.", "This client has no links yet."))
+            else:
+                self.load_snapshot(message=tr("Изменения применены.", "Changes applied."))
+
+        def failed(error):
+            if not self.backend.is_connected(alias, page.state.get("installation")):
+                self.disconnect_profile(error_message=str(error))
+                return
+            self.load_snapshot(message=str(error), operation_failed=True)
+
+        self.run_task(title, work, completed, failed, alias)
+
+    def add_client(self):
+        dialog = ClientDialog(self, self.page.available_inbounds())
+        self.dialog(dialog, lambda: self.manage(tr("Добавление клиента", "Adding client"), "client.add", {
+            "name": dialog.name.text().strip(), **dialog.targets(),
+        }))
+
+    def attach_client(self):
+        client = selected_record(self.page.clients)
+        if client:
+            dialog = ClientDialog(self, self.page.available_inbounds(client), client["name"])
+            self.dialog(dialog, lambda: self.manage(tr("Привязка клиента", "Attaching client"), "client.attach", {
+                **client_identity(client), **dialog.targets(),
+            }))
+
+    def show_client(self):
+        client = selected_record(self.page.clients)
+        if client and self.job is None and self.page.snapshot is not None:
+            self.manage(tr("Получение ссылок", "Retrieving links"), "client.show", client_identity(client))
+
+    def add_port(self):
+        dialog = PortDialog(self)
+        self.dialog(dialog, lambda: self.manage(tr("Открытие порта", "Opening port"), "port.add", dialog.parameters()))
+
+    def remove_port(self):
+        port = selected_record(self.page.ports)
+        if port:
+            dialog = PortDialog(self, {"port": port["port"], "protocol": port["protocol"]})
+            self.dialog(dialog, lambda: self.manage(tr(
+                "Закрытие порта",
+                "Closing port"
+            ), "port.remove", dialog.parameters()))
+
+    def create_trojan(self):
+        dialog = TrojanDialog(self)
+        self.dialog(dialog, lambda: self.manage(tr(
+            "Создание входа Trojan",
+            "Creating Trojan inbound"
+        ), "trojan.create", dialog.parameters()))
+
+    def closeEvent(self, event):
+        if self.closed:
+            super().closeEvent(event)
+            return
+        event.ignore()
+        self.closing_after_job = True
+        if self.busy:
+            if self.snapshot_cancel is not None:
+                self.snapshot_cancel.set()
+            if not self.closing_backend:
+                self.notice(tr(
+                    "Окно закроется после завершения текущей операции.",
+                    "The window will close when the current operation finishes."
+                ))
+            return
+
+        def closed(_):
+            self.closed = True
+            self.close()
+
+        def failed(error):
+            self.closing_after_job = self.closing_backend = False
+            self.notice(str(error), True)
+
+        self.closing_backend = True
+        self.run_task(tr(
+            "Закрытие SSH-туннелей",
+            "Closing SSH tunnels"
+        ), lambda _: self.backend.close(), closed, failed)

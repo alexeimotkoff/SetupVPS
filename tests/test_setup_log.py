@@ -35,9 +35,14 @@ class AptProgressTests(unittest.TestCase):
                     tick.set()
                 return result
 
-        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(ClockTerminal()) as out:
+        # Thread scheduling can skip the real 00:01 interval. Exercise the real redraw
+        # thread with a controlled elapsed time so the expected output is deterministic.
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(ClockTerminal()) as out, \
+                patch("setup_log.time") as clock:
+            clock.monotonic.return_value = 10
             with RunLog(Path(temp), "fixture") as log:
                 log.note("Ожидание фонового обновления APT")
+                clock.monotonic.return_value = 11
                 self.assertTrue(tick.wait(3), "ожидание не обновляется без новых сообщений SSH")
                 log.note("Блокировка фонового обновления APT освобождена.")
                 log.step("VPS · Обновление индексов APT")

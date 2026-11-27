@@ -1,1 +1,3 @@
 setup.cmd text eol=crlf
+desktop.cmd text eol=crlf
+desktop_askpass.cs text eol=crlf

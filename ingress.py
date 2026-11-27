@@ -13,6 +13,12 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 from pathlib import Path
 
+
+def tr(russian, english):
+    # The SSH rollback journal carries an isolated copy of this script.
+    return english if os.environ.get("SETUPVPS_LANGUAGE") == "en" else russian
+
+
 CONFIG = Path("/etc/setup-vps/ingress.nft")
 SNAPSHOT = CONFIG.with_suffix(".active")
 PUBLISHED = Path("/root/3x-ui/security/ports/published")
@@ -92,7 +98,10 @@ def file_record(path):
         return None
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"Ожидается обычный файл: {path}")
+        raise ValueError(tr(
+            "Ожидается обычный файл: {path}",
+            "Expected a regular file at {path}",
+        ).format(path=path))
     return {
         "data": base64.b64encode(path.read_bytes()).decode("ascii"),
         "mode": stat.S_IMODE(info.st_mode),
@@ -148,7 +157,7 @@ def ufw_active():
         return True
     if "Status: inactive" in status:
         return False
-    raise RuntimeError("UFW не сообщил состояние сетевого экрана")
+    raise RuntimeError(tr("UFW не сообщил состояние сетевого экрана", "UFW did not report the firewall status"))
 
 
 def ufw_settings():
@@ -163,9 +172,12 @@ def ufw_settings():
     )
     builtins, separator, filename = values.partition("\0")
     if not separator:
-        raise ValueError("Не удалось прочитать настройки UFW")
+        raise ValueError(tr("Не удалось прочитать настройки UFW", "Could not read the UFW settings"))
     if builtins == "yes":
-        raise ValueError("MANAGE_BUILTINS=yes может удалить сторонние правила при включении UFW")
+        raise ValueError(tr(
+            "MANAGE_BUILTINS=yes может удалить сторонние правила при включении UFW",
+            "MANAGE_BUILTINS=yes can remove third-party rules when UFW is enabled",
+        ))
     return filename
 
 
@@ -189,7 +201,10 @@ def ufw_sysctls(filename):
             key = key.translate(str.maketrans("./", "/."))
         key = key.lstrip("/")
         if not key or ".." in key.split("/"):
-            raise ValueError(f"Некорректное имя sysctl в {config}: {key}")
+            raise ValueError(tr(
+                "Некорректное имя sysctl в {config}: {key}",
+                "Invalid sysctl name in {config}: {key}",
+            ).format(config=config, key=key))
         if not assign:
             excluded.update(proc.glob(key))
         elif any(char in key for char in "*?["):
@@ -306,7 +321,10 @@ def save_firewall(folder):
     for unit in FIREWALL_UNITS:
         _, state = unit_state(unit)
         if state not in ("active", "inactive"):
-            raise RuntimeError(f"Нестабильное состояние {unit}: {state}")
+            raise RuntimeError(tr(
+                "Нестабильное состояние {unit}: {state}",
+                "Unstable state for {unit}: {state}",
+            ).format(unit=unit, state=state))
         services[unit] = state == "active"
     table = ""
     if "table inet setup_vps" in run("nft", "list", "tables").splitlines():
@@ -319,7 +337,10 @@ def save_firewall(folder):
         rules = run(tool, "-w", "-S")
         chains = dict(re.findall(r"(?m)^-P (INPUT|OUTPUT|FORWARD) (ACCEPT|DROP)$", rules))
         if len(chains) != 3:
-            raise RuntimeError(f"Не удалось сохранить политики фильтра {tool}")
+            raise RuntimeError(tr(
+                "Не удалось сохранить политики фильтра {tool}",
+                "Could not save filter policies for {tool}",
+            ).format(tool=tool))
         policies[tool] = chains
         filters[tool] = ufw_filter(rules)
     record = {
@@ -427,7 +448,10 @@ def restore_firewall(folder, boot):
 
 def verify_ufw_state(expected):
     if ufw_active() != expected:
-        raise RuntimeError("Не восстановлено исходное состояние UFW")
+        raise RuntimeError(tr(
+            "Не восстановлено исходное состояние UFW",
+            "Could not restore the original UFW state",
+        ))
 
 
 def vpn_ports(roles, path):
@@ -435,10 +459,10 @@ def vpn_ports(roles, path):
     for line in path.read_text().splitlines():
         match = re.fullmatch(r"([1-9][0-9]{0,4})/(tcp|udp)", line)
         if not match:
-            raise ValueError("Некорректная запись VPN-порта: " + line)
+            raise ValueError(tr("Некорректная запись VPN-порта: ", "Invalid VPN port entry: ") + line)
         port = int(match[1])
         if port > 65535 or port in (roles["ssh"], roles["panel"]):
-            raise ValueError("Недопустимый публичный порт: " + line)
+            raise ValueError(tr("Недопустимый публичный порт: ", "Invalid public port: ") + line)
         result.add((port, match[2]))
     return result
 
@@ -488,14 +512,20 @@ def nft_rules(ssh, ports):
 def ufw_rules(original, prefix, ssh, ports):
     if START in original or END in original:
         if original.count(START) != 1 or original.count(END) != 1:
-            raise ValueError("Повреждён блок SetupVPS в правилах UFW")
+            raise ValueError(tr(
+                "Повреждён блок SetupVPS в правилах UFW",
+                "The SetupVPS block in the UFW rules is damaged",
+            ))
         head, _, tail = original.partition(START)
         if END not in tail:
-            raise ValueError("Неверный порядок маркеров UFW")
+            raise ValueError(tr("Неверный порядок маркеров UFW", "The UFW markers are out of order"))
         original = head + tail.partition(END)[2]
     section = re.search(r"^\*filter\s*$.*?^COMMIT\s*$", original, re.MULTILINE | re.DOTALL)
     if not section or f":{prefix}-after-input " not in section[0]:
-        raise ValueError("В файле UFW отсутствует ожидаемая таблица filter")
+        raise ValueError(tr(
+            "В файле UFW отсутствует ожидаемая таблица filter",
+            "The expected filter table is missing from the UFW file",
+        ))
     # Respect user-input (including Fail2ban bans) before our permits, then
     # evaluate them before UFW's built-in after-input service exclusions.
     first_rule = re.search(r"^(?:-[A-Z]+[ \t]|COMMIT\b)", section[0], re.MULTILINE)
@@ -524,20 +554,32 @@ def verify(ssh, ports):
         run("systemctl", "is-enabled", "--quiet", service)
         run("systemctl", "is-active", "--quiet", service)
     if CONFIG.read_text() != nft_rules(ssh, ports) or live_rules() != SNAPSHOT.read_text():
-        raise RuntimeError("Активные правила nftables отличаются от сохранённого списка портов")
+        raise RuntimeError(tr(
+            "Активные правила nftables отличаются от сохранённого списка портов",
+            "The active nftables rules differ from the saved port list",
+        ))
     status = run("ufw", "status", "verbose")
     if (
         "Status: active" not in status
         or "deny (incoming)" not in status
         or not re.search(r"(deny|disabled) \(routed\)", status)
     ):
-        raise RuntimeError("UFW не подтвердил запрет входящих соединений по умолчанию")
+        raise RuntimeError(tr(
+            "UFW не подтвердил запрет входящих соединений по умолчанию",
+            "UFW did not confirm the default deny policy for incoming connections",
+        ))
     if "IPV6=yes" not in Path("/etc/default/ufw").read_text().splitlines():
-        raise RuntimeError("В конфигурации UFW отключена защита IPv6")
+        raise RuntimeError(tr(
+            "В конфигурации UFW отключена защита IPv6",
+            "IPv6 protection is disabled in the UFW configuration",
+        ))
     for path, prefix in ufw_files():
         original = path.read_text()
         if original != ufw_rules(original, prefix, ssh, ports):
-            raise RuntimeError("Правила UFW отличаются от списка портов: " + str(path))
+            raise RuntimeError(tr(
+                "Правила UFW отличаются от списка портов: ",
+                "The UFW rules differ from the port list: ",
+            ) + str(path))
         tool = "iptables" if prefix == "ufw" else "ip6tables"
         if prefix == "ufw6" and not Path("/proc/net/if_inet6").exists():
             continue
@@ -596,17 +638,20 @@ def main(action, folder=None):
         return
     if action in ("--snapshot", "--restore", "--restore-boot"):
         if folder is None:
-            raise ValueError("Не указан каталог отката firewall")
+            raise ValueError(tr(
+                "Не указан каталог отката firewall",
+                "The firewall rollback directory is missing",
+            ))
         folder = Path(folder)
         if action == "--snapshot":
             return save_firewall(folder)
         return restore_firewall(folder, action == "--restore-boot")
     if folder is not None:
-        raise ValueError("Неожиданный аргумент firewall")
+        raise ValueError(tr("Неожиданный аргумент firewall", "Unexpected firewall argument"))
     roles = json.loads(PORTS.read_bytes())
     ssh = roles["ssh"]
     if type(ssh) is not int or not 1 <= ssh <= 65535:
-        raise ValueError("Некорректный SSH-порт")
+        raise ValueError(tr("Некорректный SSH-порт", "Invalid SSH port"))
     ports = vpn_ports(roles, PUBLISHED)
     if action == "--verify":
         verify(ssh, ports)
@@ -617,15 +662,21 @@ def main(action, folder=None):
                 return
             except (OSError, RuntimeError, subprocess.CalledProcessError):
                 print(
-                    "Применяю сохранённый список портов и восстанавливаю firewall.", file=sys.stderr
+                    tr(
+                        "Применяю сохранённый список портов и восстанавливаю firewall.",
+                        "Applying the saved port list and restoring the firewall.",
+                    ), file=sys.stderr
                 )
         apply(ssh, ports, action == "--install")
     else:
-        raise ValueError("Ожидается --install, --sync или --verify")
+        raise ValueError(tr(
+            "Ожидается --install, --sync или --verify",
+            "Expected --install, --sync or --verify",
+        ))
 
 
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"Ошибка настройки firewall: {exc}")
+        sys.exit(tr("Ошибка настройки firewall: {exc}", "Firewall configuration failed: {exc}").format(exc=exc))

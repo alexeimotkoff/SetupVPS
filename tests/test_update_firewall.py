@@ -99,27 +99,21 @@ class PackageFirewallTests(unittest.TestCase):
                         patch.object(provision, "boot_id", return_value=boot), \
                         patch.object(provision, "apt_daily_session", side_effect=daily), \
                         patch.object(provision, "update_apt_indexes"), \
-                        patch.object(provision, "event", side_effect=lambda **e: stages.append(e.get("progress"))), \
+                        patch.object(provision, "event", side_effect=lambda **e: stages.append(e.get("progress"))) as events, \
                         patch.object(provision, "command", side_effect=command), \
                         patch.object(provision, "change_packages", side_effect=upgrade), \
                         patch.object(provision, "speedtest_version", return_value="fixture"), \
                         patch.object(provision, "reboot_system") as reboot, \
-                        patch.object(provision, "install_speedtest", side_effect=[RuntimeError("lost download"), None]), \
+                        patch.object(provision, "install_speedtest", side_effect=RuntimeError("lost download")), \
                         contextlib.redirect_stdout(io.StringIO()):
                     (root / "setup-vps-install-id").write_text(installation)
                     run = (lambda: provision.update_installed(installation)) if legacy else (
                         lambda: provision.prepare_system(installation, "amd64")
                     )
-                    with self.assertRaisesRegex(RuntimeError, "lost download"):
-                        run()
-                    self.assertEqual(rules, expected)
-                    self.assertFalse(record.exists())
-                    self.assertFalse(guard.exists())
-                    self.assertFalse(active_guard)
-                    reboot.assert_not_called()
-                    stages.clear()
                     run()
-                self.assertEqual(len(attempts), 2)
+                    events.assert_any_call(speedtest={"error": "lost download"})
+                    self.assertFalse(active_guard)
+                self.assertEqual(len(attempts), 1)
                 self.assertTrue(all(attempts))
                 self.assertEqual(rules, expected)
                 self.assertFalse(guard.exists())

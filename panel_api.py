@@ -7,6 +7,8 @@ from http.client import HTTPConnection
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
+from setup_i18n import tr
+
 
 def check_xray_config(compose, config, **options):
     compose(
@@ -54,14 +56,17 @@ class Panel:
     @staticmethod
     def _result(path, result):
         if not isinstance(result, dict) or not isinstance(result.get("success"), bool):
-            raise ValueError("Некорректный ответ 3x-ui.")
+            raise ValueError(tr("Некорректный ответ 3x-ui.", "Invalid response from 3x-ui."))
         if not result["success"]:
             message = (result.get("msg") or "").lower()
             if (path == "panel/api/inbounds/add" and "duplicate email:" in message) or (
                 path == "panel/api/clients/add" and "email already in use:" in message
             ):
-                raise DuplicateClientEmail("3x-ui: имя клиента уже занято.")
-            raise PanelRejected("3x-ui rejected " + path)
+                raise DuplicateClientEmail(tr(
+                    "3x-ui: имя клиента уже занято.",
+                    "3x-ui: the client name is already in use.",
+                ))
+            raise PanelRejected(tr("3x-ui отклонила запрос к ", "3x-ui rejected ") + path)
         return result.get("obj")
 
     def request(self, path, body=None, *, form=False):
@@ -73,7 +78,10 @@ class Panel:
         """Keep the GET and conditional attach on the very same panel process."""
         url = urlsplit(self.url)
         if url.scheme != "http" or url.hostname != "127.0.0.1":
-            raise ValueError("Для привязки требуется локальная панель 3x-ui.")
+            raise ValueError(tr(
+                "Для привязки требуется локальная панель 3x-ui.",
+                "Attaching a client requires a local 3x-ui panel.",
+            ))
         with closing(HTTPConnection(url.hostname, url.port, timeout=15)) as conn:
             conn.connect()
             conn.auto_open = False  # A restarted container must never receive a pending POST.
@@ -84,7 +92,10 @@ class Panel:
                 conn.request(req.get_method(), req.selector, req.data, dict(req.header_items()))
                 with conn.getresponse() as resp:
                     if resp.status != 200:
-                        raise OSError(f"Локальная панель вернула HTTP {resp.status}.")
+                        raise OSError(tr(
+                            "Локальная панель вернула HTTP {status}.",
+                            "The local panel returned HTTP {status}.",
+                        ).format(status=resp.status))
                     return self._result(path, json.load(resp))
 
             yield send

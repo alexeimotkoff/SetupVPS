@@ -1,11 +1,11 @@
 """Create and display an optional Trojan inbound on a SetupVPS server."""
 
-import argparse
 import base64
 import getpass
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -17,7 +17,10 @@ from contextlib import contextmanager
 from urllib.parse import quote, urlencode
 
 from panel_api import DuplicateClientEmail, Panel, check_xray_config
-from vps_ports import DATA, PROJECT, Stack, atomic, finish, manage, parse_port, reserved
+from setup_i18n import ArgumentParser, set_language, system_language, tr
+from vps_ports import (
+    DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
+)
 
 NAME = "trojan-connection"
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
@@ -55,7 +58,10 @@ def required_rules(template):
     outbounds = {(row.get("tag"), row.get("protocol")) for row in template.get("outbounds", [])}
     for tag, protocol in STANDARD_OUTBOUNDS:
         if (tag, protocol) not in outbounds:
-            raise ValueError(f"В 3x-ui отсутствует штатный выход {tag} ({protocol}).")
+            raise ValueError(tr(
+                "В 3x-ui отсутствует штатный выход {tag} ({protocol}).",
+                "The standard outbound {tag} ({protocol}) is missing from 3x-ui.",
+            ).format(tag=tag, protocol=protocol))
 
     rules = list((template.get("routing") or {}).get("rules") or ())
     for field, required in BLOCK_VALUES.items():
@@ -85,7 +91,10 @@ def required_rules(template):
                 # Basic Routing appends this field when it is first filled in the panel.
                 rules.append({"type": "field", "outboundTag": "blocked", field: list(required)})
                 continue
-            raise ValueError(f"В 3x-ui требуется включённое общее правило {field} → blocked.")
+            raise ValueError(tr(
+                "В 3x-ui требуется включённое общее правило {field} → blocked.",
+                "Enable a shared {field} → blocked rule in 3x-ui.",
+            ).format(field=field))
 
         present = {value for _, _, values in active for value in values}
         missing = [value for value in required if value not in present]
@@ -99,7 +108,11 @@ def public_ip(value):
     address = ipaddress.ip_address(value.strip())
     if not address.is_global or address.is_multicast or getattr(address, "scope_id", None):
         raise ValueError(
-            "Для клиентской ссылки нужен публичный IPv4 или IPv6. Укажите --public-ip при создании."
+            tr(
+                "Для клиентской ссылки нужен публичный IPv4 или IPv6. Укажите --public-ip при создании.",
+                "The client link requires a public IPv4 or IPv6 address. Supply --public-ip when creating "
+                "the inbound.",
+            )
         )
     return str(address)
 
@@ -144,11 +157,14 @@ def inbound_spec(port, owner, remark=NAME):
 
 def client_link(row, owner):
     if row["tag"] != owner["tag"] or row["protocol"] != "trojan" or row.get("nodeId"):
-        raise ValueError("В панели найден другой вход.")
+        raise ValueError(tr("В панели найден другой вход.", "The panel contains a different inbound."))
     stream = row["streamSettings"]
     security = stream.get("security", "none")
     if stream.get("network") not in ("tcp", "raw") or security != "none":
-        raise ValueError("Транспорт подключения изменён. Получите новую ссылку в панели.")
+        raise ValueError(tr(
+            "Транспорт подключения изменён. Получите новую ссылку в панели.",
+            "The connection transport has changed. Get a new link from the panel.",
+        ))
     clients = [c for c in row["settings"]["clients"] if c["email"] == owner["email"]]
     if (
         not row["enable"]
@@ -156,7 +172,10 @@ def client_link(row, owner):
         or not clients[0].get("enable")
         or not clients[0].get("password")
     ):
-        raise ValueError("Вход или его первоначальный клиент отключён либо удалён.")
+        raise ValueError(tr(
+            "Вход или его первоначальный клиент отключён либо удалён.",
+            "The inbound or its original client is disabled or has been deleted.",
+        ))
     host = public_ip(owner["address"])
     if ":" in host:
         host = "[" + host + "]"
@@ -240,7 +259,10 @@ class Server:
             "name=" + name,
         )
         if not result:
-            raise ValueError("3x-ui не подтвердила название созданного подключения.")
+            raise ValueError(tr(
+                "3x-ui не подтвердила название созданного подключения.",
+                "3x-ui did not confirm the name of the new inbound.",
+            ))
         return result
 
     def disable_owned(self, row, owner):
@@ -259,7 +281,10 @@ class Server:
             "-v", "tag=" + owner["tag"], "-v", "email=" + owner["email"],
         )
         if result != "1":
-            raise ValueError("Изменился вход Trojan или привязка его клиента.")
+            raise ValueError(tr(
+                "Изменился вход Trojan или привязка его клиента.",
+                "The Trojan inbound or its client assignment has changed.",
+            ))
 
     def connection(self, port, owner):
         # Read just this client from the panel's authoritative PostgreSQL records.
@@ -283,13 +308,20 @@ class Server:
         if not raw:
             if self.has_local_inbound(port):
                 raise ValueError(
-                    f"На {port}/tcp есть вход 3x-ui. Проверьте в панели его тег "
-                    "и привязку клиента к этому входу."
+                    tr(
+                        "На {port}/tcp есть вход 3x-ui. Проверьте в панели его тег и привязку клиента к "
+                        "этому входу.",
+                        "A 3x-ui inbound uses {port}/tcp. Check its tag and client assignment in the panel.",
+                    ).format(port=port)
                 )
             raise ValueError(
-                f"Вход на {port}/tcp отсутствует в 3x-ui. Проверьте раздел «Клиенты» "
-                "и список опубликованных портов командой vps-port list. "
-                f"Если порт больше не нужен, закройте его командой vps-port remove {port}/tcp."
+                tr(
+                    "Вход на {port}/tcp отсутствует в 3x-ui. Проверьте раздел «Клиенты» и список "
+                    "опубликованных портов командой vps-port list. Если порт больше не нужен, закройте его "
+                    "командой vps-port remove {port}/tcp.",
+                    "No 3x-ui inbound uses {port}/tcp. Check Clients in the panel and run vps-port list to "
+                    "see published ports. If the port is no longer needed, run vps-port remove {port}/tcp.",
+                ).format(port=port)
             )
         return json.loads(raw)
 
@@ -314,7 +346,11 @@ class Server:
         """)
         if result != "1":
             raise RoutingConflict(
-                "Шаблон Xray изменился. Проверьте маршруты в панели и повторите команду."
+                tr(
+                    "Шаблон Xray изменился. Проверьте маршруты в панели и повторите команду.",
+                    "The Xray template has changed. Check the routing rules in the panel and repeat the "
+                    "command.",
+                )
             )
 
     def routes_active(self):
@@ -344,13 +380,24 @@ class Server:
         deadline = time.monotonic() + 15
         while not self.listening(port):
             if time.monotonic() >= deadline:
-                raise ValueError(f"Xray не открыл {port}/tcp.")
+                raise ValueError(tr(
+                    "Xray не открыл {port}/tcp.",
+                    "Xray did not open {port}/tcp.",
+                ).format(port=port))
             time.sleep(0.5)
 
 
 def panel_template(panel):
     settings = panel.request("panel/api/xray/", {})
     return (json.loads(settings) if isinstance(settings, str) else settings)["xraySetting"]
+
+
+def template_port_ranges(template):
+    for row in template.get("inbounds", []):
+        for part in str(row.get("port", "")).split(","):
+            match = re.fullmatch(r"([0-9]{1,5})(?:\s*-\s*([0-9]{1,5}))?", part.strip())
+            if match:
+                yield range(int(match[1]), min(65535, int(match[2] or match[1])) + 1)
 
 
 def restore_rules(panel, server, applied, before):
@@ -369,7 +416,10 @@ def restore_rules(panel, server, applied, before):
         if index < len(before) and before[index] == rule:
             continue
         if rules.count(rule) != 1:
-            raise RoutingConflict("Изменённое правило Xray нельзя однозначно восстановить.")
+            raise RoutingConflict(tr(
+                "Изменённое правило Xray нельзя однозначно восстановить.",
+                "Could not determine how to restore the modified Xray rule.",
+            ))
         position = rules.index(rule)
         if index < len(before):
             rules[position] = before[index]
@@ -411,7 +461,10 @@ def apply_routes(panel, server, original, desired, row, already_published):
         if changed or not server.routes_active():
             panel.request(restart, {})
             if not server.routes_active():
-                raise RuntimeError("Xray не применил базовые правила маршрутизации.")
+                raise RuntimeError(tr(
+                    "Xray не применил базовые правила маршрутизации.",
+                    "Xray did not apply the base routing rules.",
+                ))
         yield disable_on_failure
     except InboundRollbackError:
         # The inbound may still accept traffic under this policy. Keep the journal for retry.
@@ -424,7 +477,10 @@ def apply_routes(panel, server, original, desired, row, already_published):
                 finish(path)
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as rollback:
                 raise RuntimeError(
-                    f"{failure}. Проверьте маршруты в 3x-ui: не удалось подтвердить откат ({rollback})."
+                    tr(
+                        "{failure}. Проверьте маршруты в 3x-ui: не удалось подтвердить откат ({rollback}).",
+                        "{failure}. Could not verify the rollback ({rollback}). Check routing in 3x-ui.",
+                    ).format(failure=failure, rollback=rollback)
                 ) from failure
         raise
     else:
@@ -473,15 +529,22 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
         or collision[0]["port"] != port
         or collision[0]["protocol"] != "trojan"
     ):
-        raise ValueError(f"Порт {port}/tcp или тег подключения уже занят в 3x-ui.")
+        raise OperatorError(tr(
+            "Порт {port}/tcp или тег подключения уже занят в 3x-ui.",
+            "Port {port}/tcp or the inbound tag is already in use in 3x-ui.",
+        ).format(port=port))
     template = panel_template(panel)
-    if any(
-        r.get("tag") == owner["tag"] or str(r.get("port")) == str(port)
-        for r in template.get("inbounds", [])
-    ):
-        raise ValueError("Порт или тег занят служебным входом шаблона Xray.")
+    if (any(r.get("tag") == owner["tag"] for r in template.get("inbounds", []))
+            or any(port in span for span in template_port_ranges(template))):
+        raise OperatorError(tr(
+            "Порт или тег занят служебным входом шаблона Xray.",
+            "An internal inbound in the Xray template already uses this port or tag.",
+        ))
     if not collision and server.listening(port):
-        raise ValueError(f"В контейнере уже слушается {port}/tcp.")
+        raise OperatorError(tr(
+            "В контейнере уже слушается {port}/tcp.",
+            "The container is already listening on {port}/tcp.",
+        ).format(port=port))
 
     rules = required_rules(template)
     desired = {**template, "routing": {**template["routing"], "rules": rules}}
@@ -501,7 +564,10 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
     else:
         row, owner = add_named_inbound(panel, server, spec, owner)
         if row["tag"] != owner["tag"] or row["enable"]:
-            raise ValueError("3x-ui не подтвердила ожидаемый тег выключенного входа.")
+            raise ValueError(tr(
+                "3x-ui не подтвердила ожидаемый тег выключенного входа.",
+                "3x-ui did not confirm the expected tag for the disabled inbound.",
+            ))
     while not row["enable"] and row.get("remark") == pending_remark:
         name = available_name(NAME, server.occupied_names(NAME, clients=False))
         row["remark"] = server.claim_remark(row, name)
@@ -524,8 +590,12 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
                     panel.request("panel/api/server/restartXrayService", {})
                 except (OSError, RuntimeError, ValueError, KeyboardInterrupt):
                     raise InboundRollbackError(
-                        f"{failure}. Не удалось подтвердить отключение входа {port}/tcp. "
-                        f"Проверьте его в 3x-ui и повторите vps-trojan create {port}."
+                        tr(
+                            "{failure}. Не удалось подтвердить отключение входа {port}/tcp. Проверьте его "
+                            "в 3x-ui и повторите vps-trojan create {port}.",
+                            "{failure}. Could not confirm that the inbound on {port}/tcp was disabled. "
+                            "Check it in 3x-ui and run vps-trojan create {port} again.",
+                        ).format(failure=failure, port=port)
                     ) from failure
             raise
 
@@ -535,11 +605,17 @@ def saved_owner(data, port, creating, address=None):
     if path.exists():
         owner = json.loads(path.read_bytes())
         if creating and address and public_ip(address) != owner["address"]:
-            raise ValueError("Для этого порта уже выбран другой публичный IP.")
+            raise OperatorError(tr(
+                "Для этого порта уже выбран другой публичный IP.",
+                "A different public IP was already selected for this port.",
+            ))
         return owner
     if not creating:
         raise ValueError(
-            f"Для {port}/tcp ещё нет подключения. Используйте vps-trojan create {port}."
+            tr(
+                "Для {port}/tcp ещё нет подключения. Используйте vps-trojan create {port}.",
+                "There is no inbound on {port}/tcp yet. Run vps-trojan create {port}.",
+            ).format(port=port)
         )
     address = public_ip(address or (data / "public-ip").read_text())
     suffix = secrets.token_hex(8)
@@ -560,79 +636,145 @@ def display(link):
     )
 
 
+def random_trojan_port(stack, server, panel, roles, published):
+    unavailable = reserved(roles) | {roles["inbound"]}
+    # A manual publication can map one host port to a different port in the panel container.
+    for target, protocol, public, _ in stack.config(PROJECT / "compose.yaml", roles, published):
+        if protocol == "tcp":
+            unavailable.update((target, public))
+    rows = panel.request("panel/api/inbounds/list/slim") or []
+    unavailable.update(row["port"] for row in rows if not row.get("nodeId"))
+    for span in template_port_ranges(panel_template(panel)):
+        unavailable.update(span)
+    # Use the installer's port range. Sample without replacement, before creating any state.
+    candidates = [port for port in range(10001, 32000) if port not in unavailable]
+    for _ in range(min(256, len(candidates))):
+        port = candidates.pop(secrets.randbelow(len(candidates)))
+        if (DATA / f"trojan-{port}.json").exists():
+            continue
+        try:
+            stack.free((port, "tcp"))
+        except PortInUse:
+            continue
+        if not server.listening(port):
+            return port
+    raise OperatorError(tr(
+        "Не удалось подобрать свободный TCP-порт для Trojan. Укажите порт вручную.",
+        "Could not find a free TCP port for Trojan. Specify the port manually.",
+    ))
+
+
+def create_connection(stack, port, address, *, panel_password=None):
+    """Create or resume the inbound while the caller holds the installation lock."""
+    roles = json.loads((DATA / "ports.json").read_bytes())
+    server = Server(stack)
+    explicit_port = port is not None
+    if not explicit_port:
+        port = roles["inbound"]
+    choose_random = not explicit_port and server.has_local_inbound(port)
+    base = stack.settings(roles)
+    if not choose_random and port in reserved(roles):
+        raise OperatorError(tr(
+            "Порт занят SSH, веб-панелью или подписками.",
+            "This port is in use by SSH, the web panel or subscriptions.",
+        ))
+    published = manage(PROJECT, DATA, stack, "list")
+    if not choose_random and (port, "tcp") not in published:
+        stack.free((port, "tcp"))
+    login = (DATA / "username").read_text().strip()
+    interactive = panel_password is None
+    if interactive:
+        panel_password = getpass.getpass(tr(
+            "Пароль 3x-ui для {login}: ",
+            "3x-ui password for {login}: ",
+        ).format(login=login))
+    panel = Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, panel_password)
+    if choose_random:
+        port = random_trojan_port(stack, server, panel, roles, published)
+        if interactive:
+            print(tr(
+                "Выбран TCP-порт {port}.",
+                "Selected TCP port {port}.",
+            ).format(port=port), file=sys.stderr, flush=True)
+    owner = saved_owner(DATA, port, True, address)
+
+    def publish():
+        return manage(PROJECT, DATA, stack, "add", (port, "tcp"),
+                      verify_ready=lambda: server.wait_listening(port))
+
+    try:
+        link = create(port, owner, panel, server, publish, allow_resume=explicit_port,
+                      already_published=(port, "tcp") in published)
+    except (Exception, KeyboardInterrupt) as error:
+        if not choose_random or interactive:
+            raise
+        # The desktop needs the chosen port for recovery. Only operator errors are safe to display.
+        reason = str(error) if isinstance(error, OperatorError) else tr(
+            "Не удалось подтвердить создание Trojan.",
+            "Could not confirm that the Trojan inbound was created.",
+        )
+        raise OperatorError(tr(
+            "{reason} Проверьте вход на {port}/tcp перед повтором.",
+            "{reason} Check the inbound on {port}/tcp before retrying.",
+        ).format(reason=reason, port=port)) from error
+    return port, link
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="vps-trojan", description="Подключение Trojan в 3x-ui")
+    parser = ArgumentParser(prog="vps-trojan", description=tr(
+        "Подключение Trojan в 3x-ui",
+        "Manage a Trojan inbound in 3x-ui",
+    ))
     actions = parser.add_subparsers(dest="action", required=True)
-    add = actions.add_parser("create", help="создать подключение и показать ссылку и QR-код")
+    add = actions.add_parser("create", help=tr(
+        "создать подключение и показать ссылку и QR-код",
+        "create an inbound and display its link and QR code",
+    ))
     add.add_argument(
-        "port", metavar="PORT", nargs="?", help="по умолчанию — первый VPN-порт установщика"
+        "port", metavar=tr("ПОРТ", "PORT"), nargs="?",
+        help=tr(
+            "по умолчанию — первый VPN-порт установщика, при занятом входе — случайный свободный TCP-порт",
+            "defaults to the installer's first VPN port, or a random free TCP port if an inbound already "
+            "uses it",
+        )
     )
-    add.add_argument("--public-ip", help="публичный IP, если он отличается от адреса установки")
-    show = actions.add_parser("show", help="повторить ссылку и QR-код")
-    show.add_argument("port", metavar="PORT")
+    add.add_argument("--public-ip", help=tr(
+        "публичный IP, если он отличается от адреса установки",
+        "public IP if it differs from the installation address",
+    ))
+    show = actions.add_parser("show", help=tr(
+        "повторить ссылку и QR-код",
+        "display the link and QR code again",
+    ))
+    show.add_argument("port", metavar=tr("ПОРТ", "PORT"))
     args = parser.parse_args(argv)
     port = None
     if args.port is not None:
         port, protocol = parse_port(args.port)
         if protocol != "tcp":
-            raise ValueError("Для входа Trojan нужен TCP-порт.")
+            raise ValueError(tr("Для входа Trojan нужен TCP-порт.", "A Trojan inbound requires a TCP port."))
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
-        raise ValueError("На VPS сначала выполните su -.")
-    import fcntl
-
+        raise ValueError(tr("На VPS сначала выполните su -.", "Run su - on the VPS first."))
     os.umask(0o077)
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     if not shutil.which("qrencode"):
-        raise ValueError("Не найдена программа qrencode. Установите пакет qrencode.")
-    with (DATA / "install.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("Сейчас работает установщик или другая команда VPS.") from None
+        raise ValueError(tr(
+            "Не найдена программа qrencode. Установите пакет qrencode.",
+            "qrencode was not found. Install the qrencode package.",
+        ))
+    with installation_lock(DATA):
         stack = Stack(PROJECT)
-        server = Server(stack)
         if args.action == "show":
             owner = saved_owner(DATA, port, False)
-            link = client_link(server.connection(port, owner), owner)
+            link = client_link(Server(stack).connection(port, owner), owner)
         else:
-            roles = json.loads((DATA / "ports.json").read_bytes())
-            if port is None:
-                port = roles["inbound"]
-                if server.has_local_inbound(port):
-                    raise ValueError(
-                        f"На первом VPN-порту {port}/tcp уже есть подключение 3x-ui. "
-                        "Для нового подключения укажите другой порт."
-                    )
-            base = stack.settings(roles)
-            if port in reserved(roles):
-                raise ValueError("Порт занят SSH, веб-панелью или подписками.")
-            published = manage(PROJECT, DATA, stack, "list")
-            already_published = (port, "tcp") in published
-            if not already_published:
-                stack.free((port, "tcp"))
-            login = (DATA / "username").read_text().strip()
-            panel = Panel(
-                f"http://127.0.0.1:{roles['panel']}{base}",
-                login,
-                getpass.getpass(f"Пароль 3x-ui для {login}: "),
-            )
-            owner = saved_owner(DATA, port, True, args.public_ip)
-            link = create(
-                port,
-                owner,
-                panel,
-                server,
-                lambda: manage(
-                    PROJECT, DATA, stack, "add", (port, "tcp"),
-                    verify_ready=lambda: server.wait_listening(port),
-                ),
-                allow_resume=args.port is not None,
-                already_published=already_published,
-            )
+            _, link = create_connection(stack, port, args.public_ip)
     display(link)
 
 
 if __name__ == "__main__":
+    set_language(os.environ.get("SETUPVPS_LANGUAGE") or system_language())
+
     def interrupted(signum, frame):
         raise KeyboardInterrupt
 
@@ -643,7 +785,10 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         sys.exit(
-            "Операция прервана. Чтобы продолжить создание, укажите номер порта в vps-trojan create."
+            tr(
+                "Операция прервана. Чтобы продолжить создание, укажите номер порта в vps-trojan create.",
+                "Operation interrupted. To continue, run vps-trojan create with the port number.",
+            )
         )
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f"vps-trojan: {error}")

@@ -15,7 +15,8 @@ import provision
 import setup_vps
 
 
-NAMES = ("vps_ports.py", "vps_trojan.py", "vps_client.py", "panel_api.py", "ingress.py")
+NAMES = provision.TOOL_FILES
+PRE_DESKTOP_FILES = ("vps_ports.py", "vps_trojan.py", "vps_client.py", "panel_api.py", "ingress.py")
 COMMANDS = {"vps-port": "vps_ports.py", "vps-trojan": "vps_trojan.py", "vps-client": "vps_client.py"}
 
 
@@ -43,7 +44,7 @@ class ToolUpdateTests(unittest.TestCase):
         for path in self.ingress_files:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"configured\n")
-        self.old = self.sources("old")
+        self.old = self.sources("old", PRE_DESKTOP_FILES)
         self.new = self.sources("new")
         for name, source in self.old.items():
             (self.lib / name).write_bytes(source.encode())
@@ -54,11 +55,11 @@ class ToolUpdateTests(unittest.TestCase):
             (self.sbin / command).chmod(0o755)
 
     @staticmethod
-    def sources(version):
+    def sources(version, names=NAMES):
         return {
             "panel_api.py": f"VERSION = '{version}'\n",
             **{name: f"from panel_api import VERSION\nprint('{version}', VERSION)\n"
-               for name in NAMES if name != "panel_api.py"},
+               for name in names if name != "panel_api.py"},
         }
 
     def command_output(self, name="vps_client.py"):
@@ -78,12 +79,14 @@ class ToolUpdateTests(unittest.TestCase):
             event.reset_mock()
             self.apply()
         for name in NAMES:
-            old_hash = hashlib.sha256(self.old[name].encode()).hexdigest()
+            old_hash = hashlib.sha256(self.old[name].encode()).hexdigest() if name in self.old else None
             new_hash = hashlib.sha256(self.new[name].encode()).hexdigest()
             self.assertEqual(first[0].kwargs["tools_before"][name], old_hash)
             self.assertEqual(first[-1].kwargs["tools_after"][name], new_hash)
             self.assertEqual(event.call_args_list[0].kwargs["tools_before"][name], new_hash)
         self.assertEqual(self.command_output(), "new new")
+        self.assertEqual(self.command_output("vps_desktop.py"), "new new")
+        self.assertTrue((self.sbin / "vps-desktop").is_file())
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertFalse((self.root / "root/3x-ui").exists())
 
@@ -110,6 +113,31 @@ class ToolUpdateTests(unittest.TestCase):
         with patch.object(provision, "event"):
             self.apply()
         self.assertEqual(self.command_output(), "new new")
+
+    def test_interrupted_upgrade_from_the_five_module_release_keeps_its_pointer_and_commands(self):
+        previous = provision.stage_tools(self.lib, {n: s.encode() for n, s in self.old.items()})
+        pointer = self.lib / ".tools-current"
+        pointer.write_bytes(previous)
+        for name in self.old:
+            (self.lib / name).write_bytes(provision.TOOL_LOADER)
+        real_atomic = provision.atomic
+
+        def interrupt_switch(path, value, *args):
+            if path == pointer and (self.lib / value.decode().strip() / "vps_desktop.py").exists():
+                raise OSError("interrupted before activation")
+            real_atomic(path, value, *args)
+
+        with patch.object(provision, "event"), patch.object(provision, "atomic", side_effect=interrupt_switch):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.apply()
+        self.assertEqual(pointer.read_bytes(), previous)
+        self.assertFalse((self.sbin / "vps-desktop").exists())
+        self.assertEqual(self.command_output(), "old old")
+        with patch.object(provision, "event") as event:
+            self.apply()
+        self.assertIsNone(event.call_args_list[0].kwargs["tools_before"]["vps_desktop.py"])
+        self.assertEqual(self.command_output("vps_desktop.py"), "new new")
+        self.assertTrue((self.sbin / "vps-desktop").is_file())
 
     def test_running_command_keeps_its_imports_when_another_release_activates(self):
         self.new["vps_client.py"] = (
@@ -224,7 +252,7 @@ class ToolUpdateTests(unittest.TestCase):
         path.touch()
         with patch.object(Path, "home", return_value=self.root), \
                 patch.object(setup_vps, "read_state", return_value={"verified": False}), \
-                patch.object(sys, "argv", ["setup_vps.py", "--update-tools", "--alias", "Demo"]), \
+                patch.dict(os.environ), patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", "--update-tools", "--alias", "Demo"]), \
                 patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
                 redirect_stderr(io.StringIO()) as console:
             try:
@@ -309,12 +337,14 @@ print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
             if result == "ok":
                 setup_vps.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
                 request = json.loads(capture.read_bytes())
-                self.assertEqual(set(request), {"installation", "username", "tools"})
+                self.assertEqual(set(request), {"installation", "username", "tools", "desktop_access_key"})
                 self.assertEqual(request["tools"], self.new)
+                self.assertEqual(request["desktop_access_key"], provision.desktop_access_key(state["root"], state["installation"]))
                 shown = "\n".join(str(c.args[0]) for c in log.note.call_args_list)
                 self.assertIn("vps-client", shown)
                 self.assertIn(hashlib.sha256(self.new["vps_client.py"].encode()).hexdigest()[:12], shown)
                 self.assertNotIn(state["root"], shown)
+                self.assertNotIn(request["desktop_access_key"], shown)
             else:
                 with self.assertRaisesRegex(ValueError, "версии"):
                     setup_vps.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)

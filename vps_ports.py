@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Manage the VPN port publications of the local SetupVPS Compose project."""
 
-import argparse
 import errno
 import http.client
 import ipaddress
@@ -14,8 +13,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
+
+from setup_i18n import ArgumentParser, set_language, system_language, tr
 
 PROJECT = Path("/root/3x-ui")
 DATA = Path("/var/lib/setup-vps")
@@ -34,11 +36,37 @@ INFO = (
 )
 
 
+class OperatorError(ValueError):
+    """A message safe to display to the operator, without secrets or subprocess output."""
+
+
+class PortInUse(OperatorError):
+    """Another listener or Docker publication already holds this host port."""
+
+
+@contextmanager
+def installation_lock(data, mode="a"):
+    import fcntl
+
+    with (data / "install.lock").open(mode) as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OperatorError(tr(
+                "Сейчас работает установщик или другая команда VPS.",
+                "The installer or another VPS command is already running.",
+            )) from None
+        yield
+
+
 def parse_port(value):
     match = re.fullmatch(r"([0-9]{1,5})(?:/(tcp|udp))?", value)
     if not match or not 1 <= int(match[1]) <= 65535:
-        raise ValueError(
-            "Укажите порт от 1 до 65535 в формате PORT, PORT/tcp или PORT/udp"
+        raise OperatorError(
+            tr(
+                "Укажите порт от 1 до 65535 в формате PORT, PORT/tcp или PORT/udp",
+                "Enter a port from 1 to 65535 as PORT, PORT/tcp or PORT/udp",
+            )
         )
     return int(match[1]), match[2] or "tcp"
 
@@ -62,11 +90,14 @@ class Block:
         bare = [line.rstrip(b"\r\n") for line in lines]
         if bare.count(BEGIN) != 1 or bare.count(END) != 1:
             raise ValueError(
-                "В compose.yaml не найдена единственная пара маркеров VPN-портов"
+                tr(
+                    "В compose.yaml не найдена единственная пара маркеров VPN-портов",
+                    "Expected exactly one pair of VPN port markers in compose.yaml",
+                )
             )
         start, end = bare.index(BEGIN), bare.index(END)
         if end <= start:
-            raise ValueError("Нарушен порядок маркеров VPN-портов")
+            raise ValueError(tr("Нарушен порядок маркеров VPN-портов", "The VPN port markers are out of order"))
         parents = []
         for line in bare[:start]:
             value = line.lstrip(b" ")
@@ -78,7 +109,10 @@ class Block:
             if indent <= 4:
                 parents.append((indent, value.split(b"#", 1)[0].rstrip()))
         if parents != [(0, b"services:"), (2, b"3xui:"), (4, b"ports:")]:
-            raise ValueError("Маркеры должны находиться в services.3xui.ports")
+            raise ValueError(tr(
+                "Маркеры должны находиться в services.3xui.ports",
+                "The markers must be inside services.3xui.ports",
+            ))
         self.head = b"".join(lines[: start + 1])
         self.tail = b"".join(lines[end:])
         self.eol = b"\r\n" if lines[start].endswith(b"\r\n") else b"\n"
@@ -94,11 +128,17 @@ class Block:
                 )
                 if not match:
                     raise ValueError(
-                        "Внутри маркеров есть неизвестная строка. Проверьте compose.yaml"
+                        tr(
+                            "Внутри маркеров есть неизвестная строка. Проверьте compose.yaml",
+                            "Unrecognized line between the markers. Check compose.yaml",
+                        )
                     )
                 item = parse_port(match[1].decode() + "/" + match[2].decode())
             if item in self.entries:
-                raise ValueError(f"Внутри маркеров повторяется {item[0]}/{item[1]}")
+                raise ValueError(tr(
+                    "Внутри маркеров повторяется {port}/{protocol}",
+                    "Duplicate port {port}/{protocol} between the markers",
+                ).format(port=item[0], protocol=item[1]))
             self.entries[item] = line
         self.body = b"".join(self.entries.values())
 
@@ -128,7 +168,10 @@ def sync_directory(path):
 
 def atomic(path, content, mode=0o600):
     if path.is_symlink():
-        raise ValueError(f"Ожидался обычный файл {path}")
+        raise ValueError(tr(
+            "Ожидался обычный файл {path}",
+            "Expected a regular file at {path}",
+        ).format(path=path))
     fd, name = tempfile.mkstemp(prefix=".vps-port-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -202,14 +245,20 @@ def command(args, timeout=20, *, data=None):
             check=False,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{stage} не завершился за {timeout} с") from None
+        raise RuntimeError(tr(
+            "{stage} не завершился за {timeout} с",
+            "{stage} timed out after {timeout} s",
+        ).format(stage=stage, timeout=timeout)) from None
     if run.returncode:
         detail = (
             run.stderr.decode(errors="replace").strip()[-1200:]
             if firewall_command
             else ""
         )
-        raise RuntimeError(f"{stage} завершился с кодом {run.returncode}" + (f"\n{detail}" if detail else ""))
+        raise RuntimeError(tr(
+            "{stage} завершился с кодом {returncode}",
+            "{stage} exited with code {returncode}",
+        ).format(stage=stage, returncode=run.returncode) + (f"\n{detail}" if detail else ""))
     return run.stdout.decode().strip()
 
 
@@ -239,15 +288,22 @@ def check_free(number, proto):
                 errno.EPROTONOSUPPORT,
             ):
                 continue
-            raise ValueError(
-                f"Порт {number}/{proto} недоступен для публикации на {host}"
-            ) from exc
+            reason = tr(
+                "Порт {number}/{proto} недоступен для публикации на {host}",
+                "Port {number}/{proto} cannot be published on {host}",
+            ).format(number=number, proto=proto, host=host)
+            if exc.errno == errno.EADDRINUSE:
+                raise PortInUse(reason) from exc
+            raise ValueError(reason) from exc
 
 
 def wait_panel(number, base_path, timeout=45):
     # Connect directly to loopback. HTTPConnection follows neither proxies nor redirects.
     if any(ord(ch) < 32 for ch in base_path):
-        raise ValueError("Некорректный webBasePath в настройках 3x-ui")
+        raise ValueError(tr(
+            "Некорректный webBasePath в настройках 3x-ui",
+            "Invalid webBasePath in the 3x-ui settings",
+        ))
     base = quote(base_path.strip("/"), safe="/%")
     route = "/" + (base + "/" if base else "") + "csrf-token"
     deadline = time.monotonic() + timeout
@@ -271,7 +327,10 @@ def wait_panel(number, base_path, timeout=45):
             conn.close()
         if time.monotonic() >= deadline:
             raise RuntimeError(
-                "Панель 3x-ui не ответила на запрос csrf-token через 127.0.0.1"
+                tr(
+                    "Панель 3x-ui не ответила на запрос csrf-token через 127.0.0.1",
+                    "The 3x-ui panel did not respond to the csrf-token request on 127.0.0.1",
+                )
             )
         time.sleep(0.5)
 
@@ -296,7 +355,11 @@ class Stack:
                 break
         else:
             raise RuntimeError(
-                "Ни один Docker Compose версии 2+ не прочитал проект и локальный Docker Engine"
+                tr(
+                    "Ни один Docker Compose версии 2+ не прочитал проект и локальный Docker Engine",
+                    "No Docker Compose version 2 or later could read the project and access the local "
+                    "Docker Engine",
+                )
             )
 
     def compose(self, *args, path=None, timeout=20, data=None):
@@ -323,15 +386,24 @@ class Stack:
         model = json.loads(self.compose("config", "--format", "json", path=path))
         services = model["services"]
         if services["postgres"].get("ports"):
-            raise ValueError("В compose.yaml обнаружена публикация PostgreSQL")
+            raise ValueError(tr(
+                "В compose.yaml обнаружена публикация PostgreSQL",
+                "compose.yaml publishes a PostgreSQL port",
+            ))
         for name in ("3xui", "postgres"):
             svc = services[name]
             if svc.get("network_mode") not in (None, "bridge", "default"):
-                raise ValueError(f"Для {name} требуется сеть Docker bridge")
+                raise ValueError(tr(
+                    "Для {name} требуется сеть Docker bridge",
+                    "{name} requires a Docker bridge network",
+                ).format(name=name))
             for network in svc.get("networks") or ():
                 config = model.get("networks", {}).get(network) or {}
                 if config.get("driver", "bridge") != "bridge":
-                    raise ValueError(f"Для {name} требуется сеть Docker bridge")
+                    raise ValueError(tr(
+                        "Для {name} требуется сеть Docker bridge",
+                        "{name} requires a Docker bridge network",
+                    ).format(name=name))
                 if config.get("external"):
                     self.check_bridges([config.get("name", network)])
         panel = roles["panel"]
@@ -343,7 +415,10 @@ class Stack:
                 target, public = int(row["target"]), int(row["published"])
             except (KeyError, ValueError, TypeError):
                 raise ValueError(
-                    "Для изменения VPN-портов все публикации 3xui должны иметь фиксированный номер"
+                    tr(
+                        "Для изменения VPN-портов все публикации 3xui должны иметь фиксированный номер",
+                        "All 3xui port mappings must use fixed port numbers before VPN ports can be changed",
+                    )
                 ) from None
             entry = (
                 target,
@@ -353,35 +428,55 @@ class Stack:
             )
             if entry != panel_binding and (target in blocked or public in blocked):
                 raise ValueError(
-                    f"Compose публикует защищённый порт {public}:{target}/{entry[1]} панели, SSH или подписки"
+                    tr(
+                        "Compose публикует защищённый порт {public}:{target}/{protocol} панели, SSH или "
+                        "подписки",
+                        "Compose publishes protected port {public}:{target}/{protocol} used by the panel, "
+                        "SSH or subscriptions",
+                    ).format(public=public, target=target, protocol=entry[1])
                 )
             result.add(entry)
         if panel_binding not in result:
             raise ValueError(
-                "В Compose отсутствует приватная публикация панели на 127.0.0.1"
+                tr(
+                    "В Compose отсутствует приватная публикация панели на 127.0.0.1",
+                    "Compose is missing the private panel port mapping on 127.0.0.1",
+                )
             )
         for number, proto in managed:
             if (number, proto, number, "") not in result:
                 raise ValueError(
-                    f"Compose не публикует управляемый порт {number}/{proto} на всех адресах"
+                    tr(
+                        "Compose не публикует управляемый порт {number}/{proto} на всех адресах",
+                        "Compose does not publish managed port {number}/{proto} on all addresses",
+                    ).format(number=number, proto=proto)
                 )
         return result
 
     def check_bridges(self, names):
         if not names:
-            raise ValueError("У контейнера отсутствует сеть Docker bridge")
+            raise ValueError(tr(
+                "У контейнера отсутствует сеть Docker bridge",
+                "The container has no Docker bridge network",
+            ))
         drivers = self.run(
             ["docker", "network", "inspect", "--format", "{{.Driver}}", *names]
         ).splitlines()
         if len(drivers) != len(names) or set(drivers) != {"bridge"}:
             raise ValueError(
-                "Контейнер подключён к сети другого типа вместо Docker bridge"
+                tr(
+                    "Контейнер подключён к сети другого типа вместо Docker bridge",
+                    "The container uses a network type other than Docker bridge",
+                )
             )
 
     def inspect(self, service):
         container = self.compose("ps", "-q", service)
         if not re.fullmatch(r"[a-f0-9]{12,64}", container):
-            raise RuntimeError(f"Не найден работающий контейнер {service}")
+            raise RuntimeError(tr(
+                "Не найден работающий контейнер {service}",
+                "No running container found for {service}",
+            ).format(service=service))
         info = json.loads(self.run(["docker", "inspect", "--format", INFO, container]))
         if (
             not info["running"]
@@ -390,7 +485,10 @@ class Stack:
             or info["mode"].startswith("container:")
         ):
             raise ValueError(
-                f"Недопустимый режим сети или состояние контейнера {service}"
+                tr(
+                    "Недопустимый режим сети или состояние контейнера {service}",
+                    "Invalid network mode or container state for {service}",
+                ).format(service=service)
             )
         self.check_bridges(list((info["networks"] or {}).keys()))
         return info
@@ -398,7 +496,10 @@ class Stack:
     def database(self, expected=None):
         info = self.inspect("postgres")
         if bindings(info["ports"]):
-            raise ValueError("У контейнера PostgreSQL обнаружена публикация портов")
+            raise ValueError(tr(
+                "У контейнера PostgreSQL обнаружена публикация портов",
+                "The PostgreSQL container publishes ports",
+            ))
         # Query the inspected container by ID even if Compose replaces it concurrently.
         database_id = self.run(
             [
@@ -409,10 +510,16 @@ class Stack:
             ]
         )
         if not re.fullmatch(r"-?[0-9]+\|[0-9]+", database_id):
-            raise ValueError("Не удалось определить идентификаторы кластера PostgreSQL и базы xui")
+            raise ValueError(tr(
+                "Не удалось определить идентификаторы кластера PostgreSQL и базы xui",
+                "Could not identify the PostgreSQL cluster and the xui database",
+            ))
         identity = {"container": info["id"], "started": info["started"], "database": database_id}
         if expected is not None and expected != identity:
-            raise ValueError("Во время операции изменился контейнер PostgreSQL, его время запуска или база xui")
+            raise ValueError(tr(
+                "Во время операции изменился контейнер PostgreSQL, его время запуска или база xui",
+                "The PostgreSQL container, its start time or the xui database changed during the operation",
+            ))
         return identity
 
     def app_bindings(self, configured):
@@ -424,10 +531,16 @@ class Stack:
                 options.add((target, proto, public, ""))
             present = configured.intersection(options)
             if not present:
-                raise ValueError("В Docker обнаружена посторонняя публикация 3xui")
+                raise ValueError(tr(
+                    "В Docker обнаружена посторонняя публикация 3xui",
+                    "Docker has an unexpected 3xui port mapping",
+                ))
             matched.update(present)
         if matched != configured:
-            raise ValueError("Фактические публикации 3xui отличаются от Compose")
+            raise ValueError(tr(
+                "Фактические публикации 3xui отличаются от Compose",
+                "The actual 3xui port mappings differ from Compose",
+            ))
 
     def settings(self, roles, require_private=True):
         query = (
@@ -454,7 +567,10 @@ class Stack:
         roles["live_panel"] = web_port
         if require_private and web_port != roles["panel"]:
             raise ValueError(
-                f"В настройках 3x-ui webPort={web_port}, а приватная публикация настроена на {roles['panel']}"
+                tr(
+                    "В настройках 3x-ui webPort={web_port}, а приватная публикация настроена на {panel}",
+                    "The 3x-ui settings use webPort={web_port}, but the private port mapping uses {panel}",
+                ).format(web_port=web_port, panel=roles['panel'])
             )
         listen = settings.get("webListen") or ""
         if require_private and (
@@ -462,16 +578,27 @@ class Stack:
             or (listen and ipaddress.ip_address(listen).is_loopback)
         ):
             raise ValueError(
-                "webListen указывает на loopback внутри контейнера. Публикация с хоста до панели не дойдёт"
+                tr(
+                    "webListen указывает на loopback внутри контейнера. Публикация с хоста до панели не "
+                    "дойдёт",
+                    "webListen points to loopback inside the container. The host port cannot reach the "
+                    "panel",
+                )
             )
         enabled = str(settings.get("subEnable", "true")).lower()
         if enabled not in {"0", "f", "false", "1", "t", "true"}:
-            raise ValueError("Недопустимый subEnable в настройках подписки 3x-ui")
+            raise ValueError(tr(
+                "Недопустимый subEnable в настройках подписки 3x-ui",
+                "Invalid subEnable in the 3x-ui subscription settings",
+            ))
         roles["subscription"] = None
         if enabled in {"1", "t", "true"}:
             roles["subscription"] = int(settings.get("subPort", 2096))
             if not 1 <= roles["subscription"] <= 65535:
-                raise ValueError("Недопустимый subPort в настройках подписки 3x-ui")
+                raise ValueError(tr(
+                    "Недопустимый subPort в настройках подписки 3x-ui",
+                    "Invalid subPort in the 3x-ui subscription settings",
+                ))
         return settings.get("webBasePath") or "/"
 
     def health(self, panel, base_path, managed):
@@ -479,7 +606,10 @@ class Stack:
             managed
         ).rstrip("\n"):
             raise ValueError(
-                "Список опубликованных портов в контейнере отличается от Compose"
+                tr(
+                    "Список опубликованных портов в контейнере отличается от Compose",
+                    "The container's published ports differ from Compose",
+                )
             )
         wait_panel(panel, base_path)
 
@@ -503,7 +633,10 @@ class Stack:
                     (host_port, protocol) == item
                     for _, protocol, host_port, _ in bindings(json.loads(row))
                 ):
-                    raise ValueError(f"Порт {number}/{proto} уже опубликован Docker")
+                    raise PortInUse(tr(
+                        "Порт {number}/{proto} уже опубликован Docker",
+                        "Docker already publishes port {number}/{proto}",
+                    ).format(number=number, proto=proto))
 
     def up(self):
         self.compose("up", "-d", "--no-deps", "--no-build", "3xui", timeout=120)
@@ -524,7 +657,10 @@ def install_block(path, inbound, accepted, body):
     block = Block(path.read_bytes(), inbound)
     if block.body not in accepted:
         raise ValueError(
-            "Управляемый блок compose.yaml изменён вручную во время операции"
+            tr(
+                "Управляемый блок compose.yaml изменён вручную во время операции",
+                "The managed block in compose.yaml was edited during the operation",
+            )
         )
     if block.body != body:
         atomic(path, block.head + body + block.tail, path.stat().st_mode & 0o777)
@@ -569,7 +705,10 @@ def recover(project, journal, roles, stack):
     else:
         same_database = previous["database"] == db["database"]
     if not same_database:
-        raise ValueError("Не удалось подтвердить исходную базу PostgreSQL из журнала операции")
+        raise ValueError(tr(
+            "Не удалось подтвердить исходную базу PostgreSQL из журнала операции",
+            "Could not verify the original PostgreSQL database from the operation journal",
+        ))
     if not was_add:
         restore_files()
     stack.settings(roles, require_private=False)
@@ -594,13 +733,16 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
         )
         or len(set(roles.values())) != 3
     ):
-        raise ValueError("Повреждён ports.json установщика")
+        raise ValueError(tr("Повреждён ports.json установщика", "The installer's ports.json file is damaged"))
     journal = data / JOURNAL
     if journal.exists():
         recover(project, journal, roles, stack)
     base_path = stack.settings(roles)
     if item and item[0] in reserved(roles):
-        raise ValueError(f"Порт {item[0]} используется SSH, панелью или подпиской")
+        raise OperatorError(tr(
+            "Порт {port} используется SSH, панелью или подпиской",
+            "Port {port} is in use by SSH, the panel or subscriptions",
+        ).format(port=item[0]))
     path = project / "compose.yaml"
     original = path.read_bytes()
     block = Block(original, roles["inbound"])
@@ -609,7 +751,10 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
     db = stack.database()
     stack.app_bindings(configured)
     if (project / PUBLISHED).read_bytes() != port_text(managed).encode():
-        raise ValueError("Список опубликованных портов на VPS отличается от Compose")
+        raise ValueError(tr(
+            "Список опубликованных портов на VPS отличается от Compose",
+            "The ports published on the VPS differ from Compose",
+        ))
     stack.health(roles["panel"], base_path, managed)
     stack.ingress("--verify")
     add = action == "add"
@@ -635,7 +780,10 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
             not add and any((p, t) == item for _, t, p, _ in parsed)
         ):
             raise ValueError(
-                f"Порт {number}/{proto} пересекается с ручной публикацией Compose"
+                tr(
+                    "Порт {number}/{proto} пересекается с ручной публикацией Compose",
+                    "Port {number}/{proto} conflicts with a manual Compose port mapping",
+                ).format(number=number, proto=proto)
             )
     finally:
         candidate.unlink(missing_ok=True)
@@ -653,11 +801,17 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
             stack.ingress("--sync")
         stack.settings(roles)
         if stack.config(path, roles, after) != parsed:
-            raise ValueError("Публикации compose.yaml изменились во время операции")
+            raise ValueError(tr(
+                "Публикации compose.yaml изменились во время операции",
+                "Port mappings in compose.yaml changed during the operation",
+            ))
         stack.up()
         base_path = stack.settings(roles)
         if stack.config(path, roles, after) != parsed:
-            raise ValueError("Публикации compose.yaml изменились во время проверки")
+            raise ValueError(tr(
+                "Публикации compose.yaml изменились во время проверки",
+                "Port mappings in compose.yaml changed during verification",
+            ))
         stack.app_bindings(parsed)
         stack.health(roles["panel"], base_path, after)
         stack.database(db)
@@ -676,42 +830,51 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
             recover(project, journal, roles, stack)
         except (Exception, KeyboardInterrupt) as rollback:
             raise RuntimeError(
-                f"Сбой операции ({failure}). Не удалось завершить откат ({rollback}). Повторите vps-port list."
+                tr(
+                    "Сбой операции ({failure}). Не удалось завершить откат ({rollback}). Повторите "
+                    "vps-port list.",
+                    "Operation failed ({failure}). Rollback failed ({rollback}). Run vps-port list again.",
+                ).format(failure=failure, rollback=rollback)
             ) from failure
         if isinstance(failure, KeyboardInterrupt):
             raise KeyboardInterrupt(
-                "Операция прервана. Прежние публикации восстановлены."
+                tr(
+                    "Операция прервана. Прежние публикации восстановлены.",
+                    "Operation interrupted. The previous port mappings have been restored.",
+                )
             ) from failure
-        raise RuntimeError(f"{failure}. Прежние публикации восстановлены.") from failure
+        raise RuntimeError(tr(
+            "{failure}. Прежние публикации восстановлены.",
+            "{failure}. The previous port mappings have been restored.",
+        ).format(failure=failure)) from failure
     return sorted(after)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="vps-port", description="Публикации VPN-портов 3x-ui на VPS"
+    parser = ArgumentParser(
+        prog="vps-port", description=tr(
+            "Публикации VPN-портов 3x-ui на VPS",
+            "Manage 3x-ui VPN port mappings on the VPS",
+        )
     )
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("list", help="показать управляемые публикации")
+    commands.add_parser("list", help=tr("показать управляемые публикации", "list managed port mappings"))
     for action in ("add", "remove"):
-        commands.add_parser(action).add_argument("port", metavar="PORT[/tcp|/udp]")
+        commands.add_parser(action).add_argument("port", metavar=tr("ПОРТ[/tcp|/udp]", "PORT[/tcp|/udp]"))
     args = parser.parse_args(argv)
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
-        raise ValueError("Запустите vps-port от root на установленном VPS")
-    import fcntl
-
+        raise ValueError(tr(
+            "Запустите vps-port от root на установленном VPS",
+            "Run vps-port as root on the installed VPS",
+        ))
     item = parse_port(args.port) if args.action != "list" else None
-    with (DATA / "install.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError(
-                "Установщик или другой процесс vps-port уже работает"
-            ) from None
+    with installation_lock(DATA):
         values = manage(PROJECT, DATA, Stack(PROJECT), args.action, item)
     sys.stdout.write(port_text(values))
 
 
 if __name__ == "__main__":
+    set_language(os.environ.get("SETUPVPS_LANGUAGE") or system_language())
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt
@@ -724,7 +887,10 @@ if __name__ == "__main__":
     except KeyboardInterrupt as error:
         print(
             str(error)
-            or "Операция прервана. Проверка или восстановление: vps-port list",
+            or tr(
+                "Операция прервана. Проверка или восстановление: vps-port list",
+                "Operation interrupted. Run vps-port list to check or recover the port mappings",
+            ),
             file=sys.stderr,
         )
         sys.exit(130)

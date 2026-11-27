@@ -1,0 +1,293 @@
+"""Windows desktop adapter for the shared SetupVPS installer."""
+
+import atexit
+import base64
+import contextlib
+import functools
+import ipaddress
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import setup_vps
+from provision import SUBSCRIPTION_PORT, normalize_panel_path
+from setup_i18n import tr
+from setup_log import RunLog
+
+
+class KeyUnlockRequired(ValueError):
+    """The desktop needs to ask for this profile's private key passphrase."""
+
+
+class _KeyPassphraseRejected(ValueError):
+    """ssh-add could not decrypt the private key with the supplied passphrase."""
+
+
+@functools.lru_cache(maxsize=1)
+def _askpass_helper():
+    bundled = setup_vps.HERE / "desktop_askpass.exe"
+    if bundled.is_file():
+        return bundled
+    framework = Path(os.environ["SystemRoot"]) / "Microsoft.NET"
+    compiler = next((p for folder in ("Framework64", "Framework")
+                     if (p := framework / folder / "v4.0.30319/csc.exe").is_file()), None)
+    if compiler is None:
+        raise ValueError(tr(
+            "Для работы OpenSSH с паролем требуется .NET Framework 4.8.",
+            "OpenSSH requires .NET Framework 4.8 for password authentication."
+        ))
+    folder = tempfile.TemporaryDirectory(prefix="setupvps-askpass-")
+    executable = Path(folder.name) / bundled.name
+    try:
+        result = subprocess.run(
+            [str(compiler), "/nologo", "/target:exe", "/reference:System.Security.dll",
+             "/out:" + str(executable), str(setup_vps.HERE / "desktop_askpass.cs")],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=45,
+            creationflags=setup_vps.NO_WINDOW,
+        )
+        if result.returncode:
+            raise ValueError(tr(
+                "Не удалось собрать помощник OpenSSH для ввода пароля.",
+                "Could not build the OpenSSH password helper."
+            ))
+    except BaseException:
+        folder.cleanup()
+        raise
+    atexit.register(folder.cleanup)
+    return executable
+
+
+def _secret(value):
+    if not isinstance(value, str) or any(c in value for c in "\x00\r\n") or len(value.encode()) > 1022:
+        raise ValueError(tr(
+            "Пароль и кодовая фраза должны помещаться в одну строку до 1022 байт UTF-8.",
+            "Passwords and passphrases must fit on one line of up to 1022 UTF-8 bytes."
+        ))
+    return value
+
+
+@contextlib.contextmanager
+def _askpass(kind, target, secret):
+    env = os.environ.copy()
+    env.pop("SSH_ASKPASS_PROMPT", None)
+    env.update(SSH_ASKPASS=str(_askpass_helper()), SSH_ASKPASS_REQUIRE="force", DISPLAY="setupvps",
+               SETUPVPS_ASKPASS_KIND=kind, SETUPVPS_ASKPASS_TARGET=str(target),
+               SETUPVPS_ASKPASS_DATA=base64.b64encode(setup_vps.dpapi(_secret(secret).encode(), True)).decode("ascii"))
+    try:
+        yield env
+    finally:
+        env.clear()
+
+
+def generate_key(path, passphrase):
+    if path.exists():
+        raise FileExistsError(path)
+    args = ["ssh-keygen", "-q", "-t", "ed25519", "-f", str(path), "-C", path.name]
+    if passphrase:
+        auth = _askpass("create", path, passphrase)
+    else:
+        args.extend(["-N", ""])
+        auth = contextlib.nullcontext(None)
+    with auth as env:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                                creationflags=setup_vps.NO_WINDOW, timeout=45)
+    if result.returncode:
+        raise ValueError(tr("OpenSSH не смог создать ключ Ed25519.", "OpenSSH could not create an Ed25519 key."))
+    if passphrase and setup_vps.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(path)).returncode == 0:
+        # Some older clients silently generate an unencrypted key if their askpass helper fails.
+        raise ValueError(tr(
+            "OpenSSH не применил кодовую фразу. Установите актуальный клиент OpenSSH.",
+            "OpenSSH did not protect the key with the passphrase. Install an up-to-date OpenSSH client."
+        ))
+
+
+def _unlock_key(path, fingerprint, passphrase, notify):
+    identity = setup_vps.agent_identity(fingerprint)
+    if identity:
+        return identity
+    if not passphrase:
+        raise KeyUnlockRequired(tr(
+            "Введите кодовую фразу SSH-ключа {filename}.",
+            "Enter the passphrase for SSH key {filename}."
+        ).format(filename=path.name))
+    if not setup_vps.ensure_agent(notify):
+        raise ValueError(tr(
+            "Не удалось запустить службу ssh-agent Windows для защищённого ключа.",
+            "Could not start the Windows ssh-agent service for the protected key."
+        ))
+    with _askpass("key", path, passphrase) as env:
+        result = subprocess.run(["ssh-add", str(path)], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, creationflags=setup_vps.NO_WINDOW, timeout=30)
+    if result.returncode:
+        message = tr(
+            "Не удалось открыть SSH-ключ {filename}. Проверьте его кодовую фразу.",
+            "Could not unlock SSH key {filename}. Check its passphrase."
+        ).format(filename=path.name)
+        # ssh-add exits silently with 1 when askpass declines its second passphrase prompt.
+        if result.returncode == 1 and not result.stderr.strip():
+            raise _KeyPassphraseRejected(message)
+        raise ValueError(message)
+    identity = setup_vps.agent_identity(fingerprint)
+    if identity is None:
+        raise ValueError(tr(
+            "ssh-agent не подтвердил загрузку ключа {filename}.",
+            "ssh-agent did not confirm that key {filename} was loaded."
+        ).format(filename=path.name))
+    return identity
+
+
+def unlock_profile(state, identity, progress=None, *, passphrase=None):
+    """Validate the saved key and make it usable by subsequent batch-mode SSH connections."""
+    identity = Path(identity)
+    if not identity.is_file():
+        raise ValueError(tr(
+            "Восстановите исходный SSH-ключ {identity}",
+            "Restore the original SSH key {identity}"
+        ).format(identity=identity))
+    saved = state.get("key", "").split()
+    if len(saved) < 2 or setup_vps.private_fingerprint(identity) != setup_vps.key_fingerprint(
+        base64.b64decode(saved[1], validate=True)
+    ):
+        raise ValueError(tr(
+            "SSH-ключ отличается от сохранённого ключа этой установки.",
+            "The SSH key differs from the key saved for this installation."
+        ))
+    use_saved_phrase = passphrase is None
+    if use_saved_phrase:
+        passphrase = state.get("desktop", {}).get("key_passphrase", "")
+    desktop = DesktopAuth({}, progress or (lambda _: None), passphrase)
+    try:
+        public = setup_vps.usable_public_key(identity, desktop=desktop)
+    except _KeyPassphraseRejected:
+        if use_saved_phrase:
+            raise KeyUnlockRequired(tr(
+                "Сохранённая фраза не подошла. Введите кодовую фразу SSH-ключа {filename}.",
+                "The saved passphrase was rejected. Enter the passphrase for SSH key {filename}."
+            ).format(filename=identity.name)) from None
+        raise
+    pub = Path(str(identity) + ".pub")
+    if public.split() != [part.encode("ascii") for part in saved[:2]] or (
+        pub.exists() and pub.read_bytes().split()[:2] != public.split()
+    ):
+        raise ValueError(tr(
+            "Публичный SSH-ключ отличается от ключа этой установки.",
+            "The public SSH key differs from the key saved for this installation."
+        ))
+
+
+class DesktopAuth:
+    def __init__(self, settings, notify, key_passphrase):
+        self.settings = settings
+        self.note = notify
+        self.key_passphrase = key_passphrase
+
+    def generate(self, staged):
+        generate_key(staged, self.key_passphrase)
+
+    def unlock(self, path, fingerprint):
+        return _unlock_key(path, fingerprint, self.key_passphrase, self.note)
+
+    def profile(self, state):
+        names = ["host", "alias", "username", "initial_port", "bootstrap_user", "auth",
+                 "bootstrap_key", "vpn_port", "panel_path", "remember"]
+        if self.settings["remember"]:
+            names.extend(["key_passphrase", self.provider_secret_name()])
+        profile = {key: self.settings[key] for key in names}
+        if state.get("ssh_secured"):
+            # The desktop hides the provider form once provisioning can only resume via the managed key.
+            previous = state.get("desktop", {})
+            for key in ("bootstrap_user", "initial_port", "auth", "bootstrap_key",
+                        "bootstrap_password", "bootstrap_key_passphrase"):
+                if key in previous and (key in names or self.settings["remember"]):
+                    profile[key] = previous[key]
+        return profile
+
+    def provider_secret_name(self):
+        return "bootstrap_password" if self.settings["auth"] == "password" else "bootstrap_key_passphrase"
+
+    def bootstrap_options(self):
+        common = ["NumberOfPasswordPrompts=1", "KbdInteractiveAuthentication=no", "IdentitiesOnly=yes",
+                  "IdentityAgent=none", "GlobalKnownHostsFile=none"]
+        if self.settings["auth"] == "password":
+            if not self.settings["bootstrap_password"]:
+                raise ValueError(tr(
+                    "Введите пароль SSH, выданный провайдером.",
+                    "Enter the SSH password supplied by your provider."
+                ))
+            return common + ["PreferredAuthentications=password", "PasswordAuthentication=yes", "PubkeyAuthentication=no"]
+        if not Path(self.settings["bootstrap_key"]).is_file():
+            raise ValueError(tr(
+                "Выберите файл закрытого SSH-ключа провайдера.",
+                "Select the provider's private SSH key file."
+            ))
+        return common + ["PreferredAuthentications=publickey", "PasswordAuthentication=no", "PubkeyAuthentication=yes"]
+
+    def bootstrap_environment(self):
+        mode = self.settings["auth"]
+        secret = self.settings[self.provider_secret_name()]
+        target = (self.settings["bootstrap_user"] + "@" + self.settings["host"]
+                  if mode == "password" else self.settings["bootstrap_key"])
+        return _askpass(mode, target, secret) if secret else contextlib.nullcontext(None)
+
+
+def _settings(values):
+    host = str(ipaddress.ip_address(values["host"]))
+    alias = values["alias"]
+    if not setup_vps.SAFE_ALIAS.fullmatch(alias):
+        raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
+    username = setup_vps.validate_username(values["username"])
+    bootstrap_user = values.get("bootstrap_user", "root")
+    if not setup_vps.LOGIN.fullmatch(bootstrap_user):
+        raise ValueError(tr("Недопустимый логин провайдера.", "Invalid provider username."))
+    initial_port = values.get("initial_port", 22)
+    vpn_port = values.get("vpn_port")
+    if type(initial_port) is not int or not 1 <= initial_port <= 65535:
+        raise ValueError(tr(
+            "Начальный SSH-порт должен быть от 1 до 65535.",
+            "The initial SSH port must be between 1 and 65535."
+        ))
+    if vpn_port is not None and (type(vpn_port) is not int or not 1 <= vpn_port <= 65535
+                                 or vpn_port in (initial_port, SUBSCRIPTION_PORT)):
+        raise ValueError(tr(
+            "Выберите свободный TCP-порт VPN от 1 до 65535.",
+            "Choose an available TCP port from 1 to 65535 for the VPN."
+        ))
+    mode = values.get("auth", "password")
+    if mode not in ("key", "password"):
+        raise ValueError(tr("Выберите способ входа провайдера.", "Choose a provider sign-in method."))
+    key = values.get("bootstrap_key") if mode == "key" else None
+    return dict(host=host, alias=alias, description=values.get("description"),
+                username=username, initial_port=initial_port,
+                bootstrap_user=bootstrap_user, auth=mode, bootstrap_key=str(Path(key).expanduser().absolute()) if key else "",
+                bootstrap_password=_secret(values.get("bootstrap_password", "")) if mode == "password" else "",
+                bootstrap_key_passphrase=_secret(values.get("bootstrap_key_passphrase", "")) if mode == "key" else "",
+                key_passphrase=_secret(values.get("key_passphrase", "")), vpn_port=vpn_port,
+                speedtest=values.get("speedtest"),
+                panel_path=normalize_panel_path(values["panel_path"]) if values.get("panel_path") else "",
+                remember=values.get("remember") is True, resume=values.get("resume") is True)
+
+
+def run_install(settings, progress):
+    if os.name != "nt":
+        raise ValueError(tr(
+            "Для установки из приложения требуется Windows с OpenSSH.",
+            "Installation from the desktop app requires Windows with OpenSSH."
+        ))
+    values = _settings(settings)
+    private = Path.home() / ".ssh/vps-setup"
+    with RunLog(private, values["alias"], progress, installation=True) as log:
+        log.hide(values["bootstrap_password"], values["bootstrap_key_passphrase"], values["key_passphrase"])
+        desktop = DesktopAuth(values, log.note, values["key_passphrase"])
+        args = SimpleNamespace(**{k: values[k] for k in ("host", "alias", "description", "username", "initial_port",
+                                                          "bootstrap_user", "bootstrap_key", "vpn_port", "panel_path",
+                                                          "speedtest", "resume")},
+                               desktop=desktop)
+        try:
+            setup_vps.install(args, log)
+        except Exception as exc:
+            log.failed(exc)
+            if isinstance(exc, KeyUnlockRequired):
+                raise
+            raise ValueError(log.clean(str(exc))) from None

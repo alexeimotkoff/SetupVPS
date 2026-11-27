@@ -25,31 +25,20 @@ def unix_tool(name):
 
 
 class SourcePreflightTests(unittest.TestCase):
-    def test_frontend_build_retries_only_transient_npm_failures(self):
+    def test_npm_returns_its_first_network_error_to_the_build_retry(self):
         shell = unix_tool("sh") if os.name == "nt" else unix_tool("bash")
         if not shell:
             self.skipTest("Requires a shell with pipefail")
         upstream = b"FROM node:26-alpine\nRUN npm ci\nRUN go build -o panel .\n"
         recipe = provision.panel_dockerfile(upstream).decode().replace("\\\n", " ")
         step = next(line for line in recipe.splitlines() if "target=/root/.npm" in line)
-        command = step.split(" ", 2)[2]
-        npm = """npm() {
-            echo call >> attempts
-            if [ "$(wc -l < attempts)" -eq 1 ]; then
-                echo "npm error code $FIRST_ERROR" >&2
-                return 31
-            fi
-            return "$RETRY_STATUS"
-        }
-        """
-        for error, second, expected, calls in (("EIDLETIMEOUT", 0, 0, 2), ("ECONNRESET", 7, 7, 2),
-                                                ("EINTEGRITY", 0, 31, 1), ("EUSAGE", 0, 31, 1)):
-            with self.subTest(error=error), tempfile.TemporaryDirectory() as folder:
-                env = dict(os.environ, FIRST_ERROR=error, RETRY_STATUS=str(second),
-                           PATH=str(Path(shell).parent) + os.pathsep + os.environ["PATH"])
-                result = subprocess.run([shell, "-c", npm + command], cwd=folder, env=env, capture_output=True)
-                self.assertEqual(result.returncode, expected, result.stderr)
-                self.assertEqual((Path(folder) / "attempts").read_text().splitlines(), ["call"] * calls)
+        npm = 'npm() { echo "$*" >> attempts; echo "npm error code ECONNRESET" >&2; return 31; }\n'
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run([shell, "-c", npm + step.split(" ", 2)[2]], cwd=folder, capture_output=True)
+            self.assertEqual(result.returncode, 31, result.stderr)
+            self.assertIn(b"ECONNRESET", result.stderr)
+            self.assertEqual((Path(folder) / "attempts").read_text().splitlines(),
+                             ["ci --prefer-offline --fetch-retries=0"])
 
     def setUp(self):
         events = patch.object(provision, "event")
@@ -176,23 +165,45 @@ class SourcePreflightTests(unittest.TestCase):
             provision.preflight_external_sources("amd64")
             self.assertEqual(len(list(Path(tmp).glob("*.deb"))), 1)
             self.assertEqual(next(Path(tmp).glob("*.deb")).read_bytes(), package)
-            installed = []
-            with patch.object(provision, "change_packages", side_effect=lambda *args: installed.append(Path(args[-1]).read_bytes())):
+            apt_calls = []
+
+            def apt(*args, **kwargs):
+                self.assertEqual(Path(args[-1]).read_bytes(), package)
+                apt_calls.append(args)
+
+            with patch.object(provision, "command", side_effect=apt):
                 provision.install_speedtest("amd64")
-            self.assertEqual(installed, [package])
+            self.assertEqual(len(apt_calls), 2)
+            download, install = apt_calls
+            self.assertIn("--download-only", download)
+            self.assertNotIn("--download-only", install)
+            self.assertNotIn("--no-download", install)
+            self.assertIn("--no-remove", install)
+            self.assertIn("DPkg::Pre-Invoke::=" + provision.DEBCONF_WAIT, install)
             self.assertFalse(list(Path(tmp).glob("*.deb")))
             self.assertEqual(len([c for c in fetch.call_args_list if isinstance(c.args[0], str)]), 1)
 
     def test_bad_speedtest_download_never_reaches_apt_or_cache(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(provision, "DATA", Path(tmp)), \
-                patch.object(provision, "installed", side_effect=lambda pkg: pkg != "speedtest"), \
-                patch.object(provision, "panel_source"), \
-                patch.object(provision, "urlopen", return_value=io.BytesIO(b"untrusted")), \
-                patch.object(provision, "change_packages") as install:
-            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+        for response, reason in ((io.BytesIO(b"untrusted"), "SHA-256"), (TimeoutError("read timed out"), "read timed out")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, patch.object(provision, "DATA", Path(tmp)), \
+                    patch.object(provision, "installed", side_effect=lambda pkg: pkg != "speedtest"), \
+                    patch.object(provision, "panel_source") as panel, \
+                    patch.object(provision.time, "sleep") as sleep, \
+                    patch.object(provision, "urlopen", side_effect=(
+                        [response, response, io.BytesIO(b"PK")] if isinstance(response, TimeoutError)
+                        else [response, io.BytesIO(b"PK")])) as fetch, \
+                    patch.object(provision, "change_packages") as install:
+                provision.event.reset_mock()
                 provision.preflight_external_sources("arm64")
-            self.assertFalse(list(Path(tmp).iterdir()))
-            install.assert_not_called()
+                warnings = [c.kwargs["speedtest"]["error"] for c in provision.event.call_args_list
+                            if "speedtest" in c.kwargs]
+                self.assertEqual(len(warnings), 1)
+                self.assertEqual([c.args for c in sleep.call_args_list], [(60,)] if isinstance(response, TimeoutError) else [])
+                self.assertIn(reason, warnings[0])
+                self.assertFalse(list(Path(tmp).iterdir()))
+                install.assert_not_called()
+                panel.assert_called_once()
+                self.assertIn("Xray-core", fetch.call_args.args[0].full_url)
 
     def test_github_failure_identifies_egress_before_source_build(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(provision, "PROJECT", Path(temporary)), \
@@ -212,6 +223,64 @@ class SourcePreflightTests(unittest.TestCase):
                 self.assertEqual(req.full_url, f"https://github.com/XTLS/Xray-core/releases/download/v{provision.XRAY_VERSION}/{filename}")
                 self.assertEqual(req.get_header("Range"), "bytes=0-0")
 
+    @unittest.skipUnless(unix_tool("sh"), "A POSIX shell is required")
+    def test_resolved_preflight_only_repairs_the_configured_resolver(self):
+        shell = unix_tool("sh")
+        stub = "/run/systemd/resolve/stub-resolv.conf"
+        uplink = "/run/systemd/resolve/resolv.conf"
+        manual = "/etc/resolv.conf"
+        provider = "nameserver 192.0.2.53\n"
+        local = "nameserver 127.0.0.53\n"
+        cases = [
+            (stub, "", "disabled", False, "enable --now", True),
+            (uplink, "", "enabled", False, "start", True),
+            (stub, local, "disabled", True, "enable --now", True),
+            (stub, local, "enabled-runtime", True, "enable --now", True),
+            (stub, local, "enabled", True, "", True),
+            ("/usr/lib/systemd/resolv.conf", local, "static", False, "start", True),
+            (manual, local, "disabled", False, "enable --now", True),
+            (manual, provider, "disabled", False, "", True),
+            (manual, "nameserver 127.0.0.1\n", "disabled", False, "", True),
+            ("/run/resolvconf/resolv.conf", provider, "not-found", False, "", True),
+            (stub, "", "masked", False, "", False),
+            (stub, "", "not-found", False, "", False),
+            (stub, "", "enabled", True, "", False),
+        ]
+        controls = r"""
+readlink() { test "$1" = -m && printf '%s\n' "$TARGET"; }
+systemctl() {
+    case "$*" in
+        'is-enabled systemd-resolved.service') cat state; grep -qxE 'enabled(-runtime)?' state;;
+        'is-active --quiet systemd-resolved.service') test -f active;;
+        'enable --now systemd-resolved.service'|'start systemd-resolved.service')
+            case "$(cat state)" in masked|not-found) return 1;; esac
+            printf '%s\n' "$*" >> actions
+            if [ "$1" = enable ]; then echo enabled > state; fi
+            touch active
+            test -s resolv.conf || echo 'nameserver 127.0.0.53' > resolv.conf;;
+        *) return 2;;
+    esac
+}
+"""
+        for target, content, state, active, action, success in cases:
+            with self.subTest(target=target, state=state, active=active, content=content), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "state").write_text(state + "\n", encoding="ascii")
+                if active:
+                    (root / "active").touch()
+                if content:
+                    (root / "resolv.conf").write_bytes(content.encode())
+                script = controls + provision.RESOLVED_SH.replace("/etc/resolv.conf", "./resolv.conf")
+                env = dict(os.environ, TARGET=target, PATH=os.pathsep.join([str(Path(shell).parent), os.environ["PATH"]]))
+                for _ in range(2 if success else 1):
+                    result = subprocess.run([shell, "-ec", script], cwd=root, env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, success, result.stderr)
+                trace = root / "actions"
+                expected = [action + " systemd-resolved.service"] if action else []
+                self.assertEqual(trace.read_text().splitlines() if trace.exists() else [], expected)
+                if content:
+                    self.assertEqual((root / "resolv.conf").read_bytes(), content.encode())
+
     @unittest.skipUnless(unix_tool("sh") and unix_tool("perl"), "A POSIX shell and Perl are required")
     def test_bootstrap_installs_missing_python_from_archive_and_stops_on_buster(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -219,16 +288,30 @@ class SourcePreflightTests(unittest.TestCase):
             shell = unix_tool("sh")
             for name, body in {
                 "flock": "exit 0",
+                "sleep": 'echo "$1" >> "$FIXTURE/waits"',
                 "python3": 'test -f "$FIXTURE/installed"',
+                "readlink": 'test "$1" = -m && echo /run/systemd/resolve/stub-resolv.conf',
+                "systemctl": """case "$*" in
+  'list-jobs '*) exit 0;;
+  'is-enabled systemd-resolved.service') echo disabled; exit 1;;
+  'enable --now systemd-resolved.service') echo 'nameserver 127.0.0.53' > "$FIXTURE/resolv.conf";;
+  'is-active --quiet systemd-resolved.service') test -s "$FIXTURE/resolv.conf";;
+  *) exit 2;;
+esac""",
                 "apt-config": """case "$2" in
 StateDir) printf "StateDir='%s'\\n" "$FIXTURE";;
 Main) printf "Main='%s'\\nParts='%s'\\n" "$FIXTURE/sources.list" "$FIXTURE/parts";;
 esac""",
-                "apt-get": """printf '%s\\n' "$*" >> "$FIXTURE/apt-trace"
+                "apt-get": """test -s "$FIXTURE/resolv.conf" || { echo 'DNS unavailable'; exit 100; }
+printf '%s\\n' "$*" >> "$FIXTURE/apt-trace"
 case " $* " in
-    *' update '*) exit 0;;
+    *' update '*)
+        if ! test -e "$FIXTURE/index-attempt"; then touch "$FIXTURE/index-attempt"; echo 'Temporary failure resolving mirror' >&2; exit 100; fi
+        exit 0;;
     *' --download-only '*)
-        case "$*" in *Dir::Etc::sourcelist=*) exit 0;; esac
+        case "$*" in *Dir::Etc::sourcelist=*)
+            if ! test -e "$FIXTURE/archive-attempt"; then touch "$FIXTURE/archive-attempt"; echo 'Connection reset by peer' >&2; exit 100; fi
+            exit 0;; esac
         echo 'E: Failed to fetch https://deb.debian.org/debian-security/pool/p.deb 404 Not Found' >&2
         exit 100;;
     *' --no-download '*)
@@ -243,7 +326,7 @@ esac""",
             (root / "sources.list").write_bytes(b"deb https://deb.debian.org/debian-security bullseye-security main\n")
             script = root / "bootstrap"
             fixture = {"etc/os-release": "release", "usr/lib/os-release": "other", "usr/bin/python3": "python3",
-                       "run/systemd/system": "."}
+                       "run/systemd/system": ".", "etc/resolv.conf": "resolv.conf"}
             bootstrap = setup_vps.BOOTSTRAP_SH
             for system_path, name in fixture.items():
                 bootstrap = bootstrap.replace("/" + system_path, '"$FIXTURE/' + name + '"')
@@ -262,6 +345,8 @@ esac""",
             self.assertEqual(bullseye.returncode, 0, (bullseye.stdout, bullseye.stderr))
             self.assertIn(b"SETUPVPS-READY", bullseye.stdout)
             self.assertTrue((root / "installed").is_file())
+            self.assertEqual((root / "waits").read_text().splitlines(), ["60", "60"])
+            self.assertEqual((root / "apt-trace").read_text().count("--no-download"), 1)
 
 
 if __name__ == "__main__":

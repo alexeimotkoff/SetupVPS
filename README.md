@@ -1,279 +1,324 @@
 # SetupVPS
 
-SetupVPS настраивает новый виртуальный сервер (VPS) и запускает на нём готовую к работе панель 3x-ui. Мастер задаёт вопросы на вашем ПК с Windows и сам выполняет установку на сервере.
+English · [Русский](README.ru.md)
 
-## Скачать и распаковать SetupVPS
+SetupVPS sets up a fresh virtual private server (VPS) and installs the 3x-ui panel. The wizard runs on your Windows PC and performs the installation on the server over SSH.
 
-1. Откройте [релизы SetupVPS на GitHub](https://github.com/alexeimotkoff/SetupVPS/releases). Выберите выпуск с пометкой **Latest**. Если список пуст, первый релиз ещё не опубликован.
-2. Внизу выпуска раскройте **Assets** и нажмите **Source code (zip)**. В этом архиве есть мастер и все файлы, которые он отправит на VPS.
-3. В Проводнике Windows откройте **Загрузки**. Щёлкните правой кнопкой по скачанному ZIP-файлу и выберите **Извлечь всё**.
-4. Откройте распакованную папку. Если внутри ещё одна папка, откройте и её. Сохраните папку целиком. Для запуска дважды щёлкните по `setup.cmd`, который лежит рядом с `setup_vps.py`.
+## Windows desktop app
 
-## Что вы получите
+Run **SetupVPS.exe**. The executable includes Python, Qt and the wizard. It uses the Windows OpenSSH client to connect. To run the desktop app from a source archive, double-click **desktop.cmd**. This requires Python 3.10 or later. On first launch the script creates a local `.venv` directory and downloads the app's dependencies. Use `setup.cmd` for the console wizard.
 
-- **VPS с входом по ключу.** На ПК появится короткое имя сервера, например `my-vps`. Команда `ssh my-vps` откроет защищённое соединение. Ваш ПК предъявит ключ автоматически. Вход по паролю и прямой SSH-вход под администратором `root` отключены.
-- **Готовую панель 3x-ui с PostgreSQL.** Вы получите логин, пароль и адрес для браузера. Панель доступна на вашем ПК, пока открыто SSH-соединение.
-- **Порт для первого VPN-подключения.** Первый TCP-порт уже открыт. После установки вы можете создать Trojan одной командой на VPS или настроить подключение в панели.
-- **Speedtest от Ookla.** Мастер устанавливает на VPS утилиту `speedtest` для проверки скорости интернет-соединения сервера.
+1. Click **Set up VPS**. Enter the IP address, an unused local SSH alias and the login details from your provider. An optional **Description** of up to 20 characters, such as “Backup server”, appears above the alias in the server list and on the VPS card. For the first login, use the provider's password or key file. The initial defaults are `root` and port `22`.
+2. Choose a username for the operating system and the panel. Leave the VPN port and panel path empty to let the wizard choose. Leave the new SSH key passphrase empty to create a key without one. With an encrypted key, Windows may ask for permission to enable `ssh-agent`. You can also select **Install Ookla Speedtest on the VPS**. Hover over the checkbox for remembering passwords and passphrases to see which values the wizard can reuse when you resume.
+3. The app records the server's host key on first connection and stops if that key changes. The installation log follows new output. Scroll up to read earlier messages and return to the bottom to follow new lines again. If the installation is interrupted, select the same profile to resume.
+4. Select a configured VPS and click **Connect**. The app checks the server tools, updates them if needed and loads the inbounds, clients and ports. It refreshes the lists after changes and after a command fails. If the next read also fails, the last lists stay on screen and the **↻** button beside the server name is highlighted. Click it to retry. The adjacent disconnect button closes the app's SSH connection and panel tunnel. The separate **SSH console** window can be closed independently.
+5. On the connected card you can create a Trojan inbound, add a client, attach it to multiple compatible inbounds, retrieve links and QR codes, and open or close TCP and UDP ports. A spinner appears during requests, including connection and refresh. The card blocks repeated commands until the request finishes. Use the header button to cancel connection or disconnect during a refresh. Changing a Docker port mapping briefly interrupts existing connections.
 
-## Совместимость и что подготовить
+**Login details** is available offline. Click the eye to reveal or hide a password, or the copy icon next to a field to copy its value. The copy button at the top copies the full wizard output, including passwords and commands. For the example profile `my-vps`, you can also run `.\setup.cmd --credentials-by-alias my-vps`. Manual password changes on the server do not update the saved local values. The app stores the initial provider password and key passphrases with Windows DPAPI only if you choose to remember them.
 
-| Где | Что подготовить |
+If Windows notifications are enabled for SetupVPS, the app shows a notification with its icon and the VPS name on success or failure. Click the notification to return to the running app. **Installation log** opens the most recent installation or resume log for the selected VPS.
+
+Use the theme button next to **SetupVPS** to choose the system, light or dark theme. By default the app follows changes to the Windows theme. Click the globe button to the right of the theme button to choose **English**, **Русский** or **Windows display language**. A Russian Windows display language selects Russian by default. All other display languages select English. The desktop language preference is stored in `HKEY_CURRENT_USER\Software\SetupVPS\Desktop` under `language` for the current Windows user.
+
+Right-click a configured VPS for **Connect** and **Delete VPS…**. You can also use the trash icon on the card. After confirmation, SetupVPS releases the SSH alias and moves the local installation data into `%USERPROFILE%\.ssh\vps-setup\rollback\`. The VPS continues running. Delete it separately in your provider's control panel when you are ready.
+
+Client and port commands travel through an SSH tunnel to a local socket on the VPS. The service verifies the signature on each request. The wizard uses the `root` password when installing or updating the server tools.
+
+To build the executable from source, run these commands in PowerShell from the project directory.
+
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements-desktop.txt "PyInstaller>=6.16,<7"
+.\.venv\Scripts\python -m PyInstaller --noconfirm SetupVPS.spec
+~~~
+
+The output is `dist\SetupVPS.exe`. The build uses the Windows .NET Framework 4.x compiler for the OpenSSH helper.
+
+## Download and extract SetupVPS
+
+1. Open the GitHub releases page and choose **Latest**. If the list is empty, the first release has yet to be published. [SetupVPS releases](https://github.com/alexeimotkoff/SetupVPS/releases)
+2. Expand **Assets**. If the release includes **SetupVPS.exe**, download that file for the desktop app. For the console wizard or the source code, download **Source code (zip)**. It includes the files the wizard sends to the VPS.
+3. In Windows File Explorer, open **Downloads**, right-click the ZIP and choose **Extract All**.
+4. Open the extracted folder. If it contains another folder, open that one too. Keep all the files together. Double-click the `setup.cmd` beside `setup_vps.py` to start the console wizard.
+
+## What you get
+
+- **Key-based SSH access.** The PC gets a short server name such as `my-vps`. Run `ssh my-vps` to connect with the generated key. The server disables SSH password login and direct SSH login as `root`.
+- **3x-ui with PostgreSQL.** The wizard provides the username, password and browser URL. The panel is accessible on your PC while the SSH tunnel is open.
+- **A port for your first VPN inbound.** The first TCP port is already open. Create a Trojan inbound with a server command or set up an inbound in the panel.
+- **Optional Ookla Speedtest.** Run `speedtest` on the VPS to measure its connection speed. New profiles skip installation by default. A download, installation or version-check failure produces a warning after **LOGIN DETAILS** in the console and on the desktop VPS card. The wizard continues and records the reason in the installation log.
+
+## Requirements
+
+| Where | What you need |
 | --- | --- |
-| На ПК с Windows | Установите Python 3.9 или новее. Скачайте и запустите установщик. Если он предложит **Add python.exe to PATH**, отметьте этот пункт. [Python для Windows](https://www.python.org/downloads/windows/) |
-| Для подключения с ПК | Нужен клиент OpenSSH. Если Windows не находит команду `ssh`, через поиск в меню «Пуск» откройте «Дополнительные компоненты» и добавьте «Клиент OpenSSH». [OpenSSH в Windows](https://learn.microsoft.com/ru-ru/windows-server/administration/openssh/openssh_install_firstuse) |
-| На VPS | Чистая Ubuntu от 20.04 LTS или Debian от 11 для `amd64` или `arm64`, с systemd, системным Python 3.8+ и доступным Docker Engine 28+. Мастер установит нужные пакеты. Debian 10 со штатными репозиториями не подходит. |
-| Память и диск | При доступной VPS памяти меньше 4 ГиБ нужен активный swap-файл или раздел размером не менее 2 ГиБ. Если потребуется, мастер создаст файл и проверит его подключение до смены SSH. Для исходников нужен минимум 1 ГиБ, для хранилища образов Docker — 6 ГиБ. На общем разделе это 7 ГиБ, а при создании swap на нём — 9 ГиБ. Перед сменой SSH и перед обновлением мастер проверяет также свободное место в `/boot` для ядра и initramfs. |
-| Исходящая сеть | VPS и сборке Docker нужен доступ к репозиториям пакетов, GitHub и реестрам образов и зависимостей. Для VPS только с IPv6 нужен доступ к внешним сервисам IPv4 через NAT64 или настроенный прокси. |
-| От провайдера | IP-адрес VPS, текущий SSH-порт, логин и пароль для первого входа либо выданный файл ключа. Эти данные обычно находятся в письме о создании VPS или в личном кабинете. Учётной записи провайдера нужны права `root` либо `sudo` без пароля. |
+| Windows PC | For the console wizard from source, install Python 3.9 or later. Select **Add python.exe to PATH** if offered. For the desktop app from source use Python 3.10 or later. The standalone exe includes Python. [Python for Windows](https://www.python.org/downloads/windows/) |
+| SSH client | Windows OpenSSH Client. If Windows cannot find `ssh`, open **Optional features** from Start and add **OpenSSH Client**. [OpenSSH on Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse) |
+| VPS | A fresh Ubuntu 20.04 LTS or later, or Debian 11 or later, on `amd64` or `arm64`, with systemd, system Python 3.8+ and Docker Engine 28+ available for the release. The wizard installs the required packages. Debian 10 with its stock repositories is unsupported. |
+| Memory and storage | With less than 4 GiB of available VPS memory, the wizard requires at least 2 GiB of active swap and can create and verify a swap file before changing SSH. Allow 1 GiB for sources and 6 GiB for Docker image storage. If these share a filesystem, allow 7 GiB, or 9 GiB if the swap file will also go there. The wizard checks `/boot` for kernel and initramfs space before SSH cutover and again before upgrading packages. |
+| Outbound network | The VPS and the Docker build need to reach package repositories, GitHub, image registries and dependency registries. An IPv6-only VPS needs NAT64 or a configured proxy to reach IPv4-only services. |
+| Provider access | Have the VPS IP, initial SSH port, username and initial password or private key ready. Check the provider's welcome email or control panel. The provider account needs `root` access or passwordless `sudo`. |
 
-На Ubuntu 20.04.6 и Debian 11.11 (`amd64`) проверена полная установка с перезагрузкой, входом в панель через SSH-туннель и подключением Trojan. Модульные тесты также прошли на Ubuntu 22.04, 24.04, 26.04, 26.10 и Debian 12 и 13.
+Full installation, reboot, panel access through the SSH tunnel and a Trojan connection have been tested on Ubuntu 20.04.6 and Debian 11.11 (`amd64`). Unit tests have also passed on Ubuntu 22.04, 24.04, 26.04, 26.10 and Debian 12 and 13.
 
-## Настроить новый VPS шаг за шагом
+## Set up a new VPS
 
-### Запустите мастер и ответьте на вопросы
+### Start the wizard
 
-Если провайдер выдал пароль, дважды щёлкните по `setup.cmd`. Если выдан файл ключа, откройте мастер по [инструкции для входа с ключом провайдера](#provider-key).
+If the provider supplied a password, double-click `setup.cmd`. For a key file, follow the instructions for [using a provider key](#provider-key).
 
-В окне мастера вводите ответы по очереди и нажимайте **Enter**. «Порт» в вопросах ниже означает номер, по которому программа принимает подключения.
+The console first asks which language to use. Press **Enter** to accept the default for the Windows display language, or enter `ru` or `en`. Run `.\setup.cmd --lang en` to open the English wizard directly. The desktop app's saved preference and the console language are independent.
 
-| Вопрос мастера | Что ввести |
+Enter one answer at a time and press **Enter**. A port is the number on which a service accepts connections.
+
+| Prompt | What to enter |
 | --- | --- |
-| IP нового VPS | Введите IP-адрес из кабинета провайдера. Пример записи — `203.0.113.10`. |
-| Новый SSH-алиас на этом ПК | Придумайте короткое свободное имя, например `my-vps`. Оно понадобится для подключения и повторного просмотра отчёта. |
-| Текущий SSH-порт провайдера | Нажмите **Enter**, если провайдер указал `22`. Если указан другой номер, введите его. Новый постоянный порт SSH мастер выберет сам. |
-| Логин SSH, выданный провайдером | Нажмите **Enter** для `root` или введите логин из письма, например `ubuntu`. Это учётная запись для первого входа. |
-| TCP-порт VPN | Нажмите **Enter**, чтобы мастер выбрал свободный порт. Если для первого подключения нужен определённый номер, введите его. |
-| Путь панели 3x-ui | Нажмите **Enter**, чтобы мастер создал путь из 20 случайных латинских букв. Можно задать свой, например `team/desk`. В отчёте он будет частью адреса, с косыми чертами `/team/desk/`. |
-| Как назвать нового пользователя ОС и 3x-ui | Придумайте свободный логин, например `vpsuser`. Под ним вы будете входить и на сервер, и в панель. Начните со строчной латинской буквы или `_`. Далее допустимы строчные латинские буквы, цифры, `_` и `-`, всего до 32 символов. Выберите имя, отличное от `root` и логина провайдера. |
+| New VPS IP address | The address from the provider, for example `203.0.113.10`. |
+| New SSH alias on this PC | Choose an unused short name such as `my-vps`. Use it to connect and display saved login details later. |
+| VPS description | Up to 20 characters to display in the app. Press **Enter** to skip or keep the existing description. |
+| Provider's current SSH port | Press **Enter** for `22`, or enter the number the provider supplied. The wizard chooses the new permanent SSH port. |
+| Provider's SSH username | Press **Enter** for `root`, or enter the initial account name, such as `ubuntu`. |
+| VPN TCP port | Press **Enter** for an available port, or enter a specific port for the first inbound. |
+| 3x-ui panel path | Press **Enter** for a random path of 20 ASCII letters, or enter a custom path such as `team/desk`. It appears in the panel URL as `/team/desk/`. |
+| New OS and 3x-ui username | Choose an unused name such as `vpsuser`. Start with a lowercase ASCII letter or `_`. Subsequent characters may include lowercase ASCII letters, digits, `_` and `-`, up to 32 characters in total. Choose a name distinct from `root` and the provider account. |
+| Install Ookla Speedtest | Enter **yes** or **no**. **Enter** means **no** for a new VPS and keeps the previous choice when resuming. |
 
-### Создайте ключ и подтвердите первый вход
+### Create the key and sign in for the first time
 
-1. При запросе `Enter passphrase` выберите, как защитить новый SSH-ключ на ПК. Для входа без кодовой фразы дважды нажмите **Enter**. Для защиты ключа введите придуманную фразу и повторите её. В этом случае мастер может попросить разрешить запуск службы `ssh-agent` и ещё раз ввести фразу. Служба запомнит разблокированный ключ для следующих подключений.
-2. При первом соединении SSH может показать отпечаток сервера — строку, начинающуюся с `SHA256:`. Сверьте её с данными провайдера. При совпадении введите `yes` и нажмите **Enter**.
-3. Когда SSH попросит пароль для логина провайдера, введите пароль от VPS и нажмите **Enter**. При вводе пароля и кодовой фразы символы на экране не появляются.
-4. Оставьте окно открытым. Мастер обновит ОС, один раз перезагрузит VPS, восстановит соединение и соберёт панель. Если у провайдера включён отдельный сетевой экран, разрешите в нём новый SSH-порт и TCP-порт VPN, которые покажет мастер.
+1. At `Enter passphrase`, decide whether to protect the new PC-side SSH key. Press **Enter** twice for an unencrypted key, or enter a passphrase twice. With a protected key the wizard may ask permission to start `ssh-agent` and prompt for the passphrase again. The agent keeps the unlocked key for subsequent connections.
+2. On first connection, SSH may display the server's `SHA256:` fingerprint. Compare it with the one from the provider. If it matches, enter `yes`.
+3. At the provider account's SSH password prompt, enter the VPS password. SSH hides passwords and passphrases while you type.
+4. Leave the window open while the wizard updates the OS, reboots the VPS once, reconnects and builds the panel. If your provider has a separate firewall, allow the new SSH and VPN TCP ports shown by the wizard.
 
-После установки найдите в консоли полосу **«ДАННЫЕ ДЛЯ ВХОДА»**. Под ней появится статус **«SetupVPS · Установка завершена»**, команда для подключения по SSH и адрес панели для браузера. В разделе **«Данные для входа»** вы найдёте логин, общий пароль пользователя и панели, а также отдельный пароль `root`. Сохраните пароли в менеджере паролей. Последняя команда позволяет снова показать данные по алиасу.
+After setup, find **LOGIN DETAILS** in the console. The completion status, SSH command and panel URL appear there, followed by the shared OS and panel username and password, and a separate `root` password. Store the passwords in a password manager. The last command displays these details again by alias.
 
-## Если установка прервалась
+## If installation is interrupted
 
-**Чтобы продолжить на том же VPS**, посмотрите в конце вывода этап, причину ошибки и путь к журналу. Устраните указанную причину и снова запустите мастер с того же ПК, под той же учётной записью Windows. Укажите прежние IP, алиас, исходный SSH-порт и логин провайдера. Если запускали командой с параметрами, повторите её. Мастер использует сохранённый ключ, порты и пароли.
+After a transient network failure, the wizard waits **60 seconds** and retries the download once. This covers APT indexes and packages, 3x-ui sources and dependencies, the PostgreSQL image and optional Speedtest. The log shows the wait. A second failure for a required download stops the wizard. A Speedtest failure produces a warning. Signature and checksum failures require immediate attention.
 
-Если в данных старой установки отсутствует путь панели, возьмите его из прежнего рабочего URL и добавьте к команде, например, `--panel-path /team/desk/`. Мастер сверит путь с настройками 3x-ui и проверит доступ к панели.
+**To resume on the same VPS**, check the stage, error and log path at the end of the output. Resolve the cause, then run the wizard from the same PC and Windows account. Enter the previous IP, alias, initial SSH port and provider username. If you originally passed command-line options, repeat the command. The wizard reuses the saved key, ports and passwords.
 
-Если связь прервалась во время первого переключения SSH или включения UFW, на VPS сработает четырёхминутный таймер. Он остановит незавершённое изменение и запустит восстановление прежнего доступа. Если VPS в это время перезагрузится, откат запустится при загрузке. Как только ПК подтвердит новый вход через UFW, мастер снимет таймер и продолжит установку.
+If an older profile is missing the panel path, take it from the last working URL and append it to the command, for example `--panel-path /team/desk/`. The wizard checks the path against the 3x-ui configuration and verifies access.
 
-Перед переключением мастер сохраняет действующие правила UFW и nftables и параметры ядра, которые применяет UFW. При откате команды восстановления ограничены по времени. Если UFW зависнет или вернёт ошибку, мастер всё равно попытается восстановить SSH и правила из снимка. После ошибки служба повторяет попытку.
+If connectivity drops during SSH cutover or UFW activation, a four-minute timer on the VPS stops the unfinished change and restores previous access. A reboot triggers recovery at startup. After the PC confirms the new login through UFW, the wizard cancels the timer and proceeds.
 
-До смены SSH мастер проверяет Docker Engine, Compose и Buildx, в том числе на образах с предустановленным клиентом Docker. Если при установке недостающих пакетов APT потребуется заменить уже установленные `nftables`, `ufw`, `iptables` или `openssh-server`, мастер остановится и укажет пакет.
+Before cutover it saves the current UFW and nftables rules and the kernel settings UFW applies. Recovery commands have time limits. If UFW hangs or fails, the wizard still attempts to restore SSH and the firewall snapshot. The recovery service retries after failure.
 
-Если мастер успел сохранить данные, откройте их в PowerShell командой `.\setup.cmd --credentials-by-alias my-vps` из папки SetupVPS. Подставьте свой алиас. Заголовок **«SetupVPS · Установка прервана · данные для восстановления»** означает, что мастер ещё не подтвердил доступ к панели. Порты и адрес панели появятся в отчёте, когда будут сохранены.
+Before using APT, the wizard checks whether the VPS uses `systemd-resolved` for DNS. It starts the service if stopped and enables it at boot if needed, including on resume. The log records this. Before package operations it waits for queued first-boot jobs such as `guestfs-firstboot` and `cloud-final`. If debconf is locked, it shows the filename and waits for the lock. The checks also cover installing Python itself.
 
-Если окно сразу закрылось, откройте папку с `setup.cmd` в Проводнике. Щёлкните адресную строку вверху, введите `powershell` и нажмите **Enter**. В открывшемся окне введите `.\setup.cmd` и нажмите **Enter**. Так сообщение об ошибке останется перед вами. Журналы запусков можно открыть, вставив `%USERPROFILE%\.ssh\vps-setup\logs` в адресную строку Проводника.
+Before changing SSH it checks Docker Engine, Compose and Buildx, including on images with a preinstalled Docker client. If APT would replace an existing `nftables`, `ufw`, `iptables` or `openssh-server` package to install missing dependencies, the wizard stops and names the package.
 
-**Если хотите начать заново с переустановкой ОС**, сначала закройте SSH-соединение с этим VPS. На ПК откройте PowerShell в папке мастера указанным выше способом и выполните команду со своим алиасом. Здесь и дальше `my-vps` — пример.
+If local data has already been saved, open PowerShell in the SetupVPS folder and run `.\setup.cmd --credentials-by-alias my-vps` with your alias. An interrupted-installation status indicates that panel access has yet to be confirmed. Ports and the panel URL appear once saved.
+
+If the console closes immediately, open the `setup.cmd` folder in File Explorer. Type `powershell` in the address bar and press **Enter**. Run `.\setup.cmd` there to keep the error on screen. Paste `%USERPROFILE%\.ssh\vps-setup\logs` into Explorer's address bar to open the logs.
+
+**To start over with a fresh OS**, close the SSH connection first. In PowerShell in the wizard folder, run the following with your alias. This guide uses `my-vps` as an example.
 
 ```powershell
 .\setup.cmd --rollback-local --alias my-vps
 ```
 
-Команда освободит алиас и перенесёт созданные для установки ключи и сохранённые данные в локальный архив. Этот откат действует только на ПК. Перед переустановкой сохраните нужные данные с VPS. Затем переустановите ОС в кабинете провайдера и снова запустите `setup.cmd`.
+This releases the alias and archives the keys and saved installation data on the PC. Back up any required server data, reinstall the OS from the provider's control panel, then start `setup.cmd` again.
 
-## Подключиться к VPS и открыть панель
+## Connect to the VPS and open the panel
 
-1. **На ПК** откройте папку с `setup.cmd` в Проводнике. В её адресной строке введите `powershell` и нажмите **Enter**. Чтобы увидеть адрес панели и пароль, выполните в открывшемся окне команду со своим алиасом. Отчёт доступен и при выключенном VPS.
+1. On your PC, open the folder containing `setup.cmd` in File Explorer. Type `powershell` in the address bar and press **Enter**. Display the saved panel URL and password with your alias. These details are available even when the VPS is offline.
 
    ```powershell
    .\setup.cmd --credentials-by-alias my-vps
    ```
 
-2. В том же окне выполните команду с алиасом из первого шага отчёта. Для подключения без алиаса скопируйте целиком команду из раздела **«Подключение по IP с туннелем к панели»**. Она приведена одной строкой и уже содержит путь к ключу, SSH-порт и параметры туннеля.
+2. In the same window run the SSH command from the first step of the saved login details. To connect by IP, copy the complete command from the section for IP access with a panel tunnel. The line includes the key path, port and tunnel options.
 
    ```powershell
    ssh my-vps
    ```
 
-3. **Оставьте окно SSH открытым.** На этом же ПК откройте браузер и вставьте адрес из второго шага отчёта. Скопируйте всю строку, начинающуюся с `http://127.0.0.1`, вместе с портом и путём. Для входа используйте значения **«Логин SSH и 3x-ui»** и **«Пароль пользователя и 3x-ui»**.
-4. Когда закончите, в окне SSH введите `exit`. **Панель открывается только при активном SSH-соединении.** Чтобы зайти снова, повторите `ssh my-vps` и откройте тот же адрес в браузере. Настроенные VPN-подключения продолжают работать после закрытия SSH.
+3. **Leave the SSH window open.** On the same PC, paste the entire panel URL beginning with `http://127.0.0.1` into a browser. Include the port and path. Sign in with the shared SSH and 3x-ui username and the user and 3x-ui password.
+4. When finished, type `exit` in the SSH window. Panel access requires an active tunnel. Reconnect with `ssh my-vps` and open the same URL next time. Configured VPN connections continue working when you close SSH.
 
-Если нужен только доступ из браузера, в PowerShell можно выполнить `ssh -N my-vps`. Окно останется пустым, пока работает туннель. Нажмите **Ctrl+C**, когда захотите его закрыть.
+For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stays blank while the tunnel is active. Press **Ctrl+C** to close it.
 
-## Обновить серверные утилиты
+## Update the server tools
 
-На том же ПК откройте PowerShell в папке нужного выпуска SetupVPS и укажите алиас завершённой установки.
+On the same PC, open PowerShell in the folder for the desired SetupVPS version. Supply the alias of a completed installation.
 
 ```powershell
 .\setup.cmd --update-tools --alias my-vps
 ```
 
-Мастер сверит SSH-ключ сервера и идентификатор установки, затем обновит `vps-port`, `vps-trojan`, `vps-client` и их модули `panel_api.py` и `ingress.py`. Он проверит полные контрольные суммы файлов и покажет первые 12 знаков SHA-256 до и после обновления. Панель и действующие подключения продолжают работать. При обрыве повторите ту же команду.
+The wizard checks the SSH host key and installation ID, updates `vps-port`, `vps-trojan`, `vps-client`, `vps-desktop` and their shared modules, and enables the local desktop management socket. It verifies file checksums and shows the first 12 characters of each SHA-256 hash before and after the update. The panel and its inbounds keep running. Repeat the command if it was interrupted.
 
-Для ранних установок мастер сначала проверит сохранённый IP сервера, `qrencode` и файлы сетевого экрана SetupVPS. Если чего-то не хватает, он перечислит недостающие компоненты до замены утилит. Действующие версии останутся доступны.
+In an SSH shell, you can choose the language for an individual server command, for example `SETUPVPS_LANGUAGE=en vps-port list`.
 
-## Добавить подключение, открыть или закрыть порт
+For older installations, the wizard first checks the saved public IP, `qrencode` and the SetupVPS firewall files. If components are missing, it lists them before replacing any installed utilities.
 
-### Создать Trojan одной командой
+## Add an inbound and manage its port
 
-Чтобы создать **trojan-connection** на первом VPN-порту, войдите на VPS по SSH, выполните `su -`, введите пароль `root` из отчёта и запустите команду без номера порта.
+### Create a Trojan inbound with one command
+
+Connect to the VPS over SSH, run `su -`, and enter the `root` password from your login details. To create `trojan-connection` with automatic port selection, run the command without a port number.
 
 ```sh
 vps-trojan create
 ```
 
-Команда возьмёт порт из строки **«Первое VPN-подключение»** в отчёте установщика. Если в 3x-ui на этом порту уже есть подключение, даже отключённое, команда покажет ошибку с номером порта. Для подключения на другом порту укажите его явно, например `vps-trojan create 24443`.
+The command first tries the port shown for the first VPN connection in your login details. If a local 3x-ui inbound already uses it, including a disabled inbound, it chooses a random available TCP port from 10001–31999. The desktop **Create Trojan** button does the same when the port is set to automatic. The link and QR code contain the actual port. For a specific port, enter it in the desktop dialog or run `vps-trojan create 24443`.
 
-Если название `trojan-connection` уже занято, новое подключение получит первое свободное название из ряда `trojan-connection2`, `trojan-connection3` и далее. Именно оно появится в клиентской ссылке и QR-коде. Для случайно сгенерированного имени клиента действует та же нумерация. Название подключения и имя клиента проверяются по отдельности, без учёта регистра.
+If `trojan-connection` is taken, the command uses the first available name in the sequence `trojan-connection2`, `trojan-connection3`, and so on. The name appears in the link and QR code. Generated client names follow the same rule. Inbound and client names are checked separately and case-insensitively.
 
-Введите пароль 3x-ui из отчёта. Команда создаст одного клиента без срока действия, лимита трафика и ограничения по числу IP. В карточке будут заполнены UUID, пароль Trojan, ID подписки и Hysteria Auth. Trojan использует свой пароль. Сниффинг включён, переключатели **«Только метаданные»** и **«Только маршрутизация»** выключены.
+Enter the 3x-ui password from your login details. The new client has no expiry date, traffic quota or IP count limit. Its record includes a UUID, Trojan password, subscription ID and Hysteria Auth. Trojan uses its own password. Sniffing is enabled. The metadata-only and route-only switches are off.
 
-При создании Trojan команда проверит общие правила блокировки в 3x-ui и дополнит их недостающими российскими доменами и IP. Эти правила действуют для всех подключений панели. Если все значения уже есть, команда использует готовые правила.
+When creating an inbound, the command checks the shared 3x-ui blocking rules and adds missing Russian domain and IP entries. The rules affect all inbounds in the panel. If all entries are present, it uses the existing rules.
 
-Если порт ещё не опубликован, команда опубликует его в Docker и разрешит в сетевом экране VPS. Если у провайдера свой сетевой экран, разрешите в нём тот же TCP-порт. При изменении маршрутов Xray перезапускается. Добавление новой публикации в Docker также ненадолго прерывает действующие соединения.
+If the port is unpublished, the command adds a Docker port mapping and allows the port through the VPS firewall. Allow the same TCP port in the provider's firewall if applicable. Route changes restart Xray. A new Docker port mapping briefly interrupts active connections.
 
-Отсканируйте QR-код в приложении клиента или импортируйте строку `trojan://…`. В ней указан публичный IP, введённый в мастере. Если VPS находится за NAT, при создании можно указать внешний адрес через `--public-ip`. Ссылка и QR-код дают доступ к подключению, как пароль.
+Scan the QR code in your client app or import the `trojan://…` link. It contains the public IP entered in the wizard. For a VPS behind NAT, you can specify the external address using `--public-ip` when creating the inbound. Treat the link and QR code as credentials.
 
-Чтобы снова показать ссылку и QR-код, выполните на VPS от `root` команду ниже. Вместо `24443` подставьте номер порта своего подключения.
+To show the link and QR code again, run the following as `root` on the VPS, replacing `24443` with the inbound's port.
 
 ```sh
 vps-trojan show 24443
 ```
 
-Если создание прервалось, повторите команду с явным номером порта, например `vps-trojan create 24443`. Так утилита сможет продолжить настройку уже созданного ею подключения с тем же клиентом. Пока команда присваивает название, в панели может быть видна отключённая запись с пометкой `[setup-vps]`.
+If creation was interrupted, retry with the explicit port, for example `vps-trojan create 24443`. This lets the tool finish the inbound it already created using the same client. While assigning the name, the panel may temporarily show a disabled record marked `[setup-vps]`.
 
-При обычном отказе создания входа маршруты действующих клиентов сохраняются. Новый порт открывается в firewall после проверки слушателя Xray в пересозданном контейнере. Если во время отката администратор изменил то же правило маршрутизации, команда сообщит о конфликте.
+An ordinary creation failure preserves existing clients' routes. The firewall opens the new port after confirming Xray is listening inside the recreated container. If an administrator edited the same route during rollback, the command reports the conflict.
 
-В 3x-ui у этого входа выбраны **TCP** и **Безопасность → Нет**. Соединение до VPS не получает дополнительного шифрования от Trojan. Подключение по выданной ссылке проверено в sing-box 1.14.4. Клиент Xray-core 26.10.21 отклоняет такой профиль с публичным IP при чтении конфигурации. [Проверка в Xray-core](https://github.com/XTLS/Xray-core/blob/v26.10.21/infra/conf/xray.go#L241-L247)
+This inbound uses **TCP** and **Security → None** in 3x-ui. Trojan adds no transport encryption on the way to the VPS. The generated link was tested with sing-box 1.14.4. Xray-core 26.10.21 rejects this public-IP profile when reading its configuration. [Xray-core configuration check](https://github.com/XTLS/Xray-core/blob/v26.10.21/infra/conf/xray.go#L241-L247)
 
-### Добавить клиента к готовому подключению
+### Add a client to an existing inbound
 
-В окне SSH выполните `su -`, затем `vps-client add`. Введите пароль панели 3x-ui из отчёта. Команда покажет включённые подключения, в том числе созданные вручную в панели.
+In the SSH window run `su -`, then `vps-client add`. Enter the 3x-ui password from your login details. The command lists enabled inbounds, including ones created manually in the panel.
 
-1. Выберите подключение по номеру. Чтобы дать одному клиенту доступ к нескольким, введите номера через запятую, например `1,2`. Если вариант один, он выберется автоматически.
-2. Введите имя клиента, например `phone`, или нажмите **Enter** для имени `client`. Если имя занято, команда выберет первое свободное с номером, например `phone2`, и выведет его перед созданием.
-3. Скопируйте ссылку нужного протокола или отсканируйте её QR-код. У клиента общий набор учётных данных и отдельные ссылки для выбранных подключений. Новый клиент получает доступ без срока действия и лимитов трафика или числа IP.
+1. Choose an inbound by number. To attach a client to multiple inbounds, enter comma-separated numbers such as `1,2`. A single available option is selected automatically.
+2. Enter a client name such as `phone`, or press **Enter** for `client`. If the name is taken, the command prints the first available numbered name, such as `phone2`, before creation.
+3. Copy the link for the required protocol or scan its QR code. The client shares one set of credentials across the selected inbounds, with separate links for each. New clients have no expiry, traffic quota or IP count limit.
 
-| Что хотите сделать | Команда на VPS |
+| Action | Command on the VPS |
 | --- | --- |
-| Создать нового клиента и выбрать подключения из списка | `vps-client add` |
-| Создать клиента с именем `phone` на известном порту | `vps-client add 24443 phone` |
-| Дать тому же клиенту доступ к ещё одному подключению | `vps-client attach phone` |
-| Снова показать ссылки и QR-коды клиента | `vps-client show phone` |
+| Create a client and select inbounds from a list | `vps-client add` |
+| Create `phone` on a known port | `vps-client add 24443 phone` |
+| Attach the same client to another inbound | `vps-client attach phone` |
+| Display the client's links and QR codes again | `vps-client show phone` |
 
-Если забыли имя, запустите `vps-client show` и выберите клиента из списка. Если привязка прервалась, проверьте `vps-client show phone`, затем выполните `vps-client attach phone` для оставшихся подключений. Подставьте имя, которое команда напечатала при создании. Уже выданные ссылки сохраняются.
+If you have forgotten the name, run `vps-client show` and select from the list. If attachment was interrupted, check `vps-client show phone`, then use `vps-client attach phone` for the remaining inbounds. Substitute the actual name printed at creation. Existing links remain valid.
 
-Во время привязки PostgreSQL защищает выбранную запись от удаления и переименования. После ответа панели команда снимает защиту. Если ответ потерялся и имя нужно изменить, после ближайшего перезапуска контейнера панели выполните `vps-client show`.
+During attachment, PostgreSQL protects the selected record against deletion or renaming. The command releases the protection after the panel responds. If the response was lost and the name needs changing, run `vps-client show` after the next panel container restart.
 
-Команда использует протокол и порт существующего подключения. Для MASQUE и транспорта XDRIVE панель выдаёт профиль через JSON-подписку. Для Shadowsocks 2022 AES-128 и AES-256 нужны отдельные клиенты из-за разной длины пароля.
+The command uses each inbound's protocol and port. For MASQUE and the XDRIVE transport, the panel supplies a profile through a JSON subscription. Shadowsocks 2022 AES-128 and AES-256 need separate clients because their password lengths differ.
 
-### Настроить подключение вручную
+### Configure an inbound manually
 
-**Для первого подключения по TCP** откройте в 3x-ui раздел **Входящие** (**Inbounds**) и нажмите **Создать подключение**. В отчёте найдите раздел **«Порты сервера»** и строку **«Первое VPN-подключение»**. Введите число перед `/tcp`, настройте выбранный протокол и сохраните подключение. Если нужна ещё одна клиентская ссылка для того же подключения, выберите **Добавить клиента**. Порт останется прежним.
+**For your first TCP inbound**, open **Inbounds** in 3x-ui and create an inbound. In the server ports section of your login details, find the first VPN connection and enter the number before `/tcp`. Choose the protocol and save. To issue another link on the same inbound, add a client to it. The port stays the same.
 
-**Для подключения на другом порту** сначала откройте порт на VPS, затем укажите его в 3x-ui. При добавлении или удалении порта утилита сама перезапускает контейнер. Панель и действующие VPN-соединения ненадолго прервутся.
+**To use a different port**, first open it on the VPS and then enter it in 3x-ui. Adding or removing a port recreates the container, briefly interrupting the panel and active VPN connections.
 
-1. В уже открытом окне SSH введите `su -` и нажмите **Enter**. Введите **новый пароль `root` из отчёта**. Теперь команды в этом окне выполняются на VPS с правами администратора.
-2. Посмотрите список открытых для VPN портов и добавьте нужный. В примере для нового подключения выбран `24443/tcp`. Для подключения по UDP укажите `24443/udp`. TCP и UDP для одного номера открываются отдельно.
+1. In your SSH window, run `su -` and enter the **new root password from your login details**. Commands in this shell now run on the VPS as `root`.
+2. List the published VPN ports and add the one you need. This example uses `24443/tcp`. For UDP, use `24443/udp`. TCP and UDP on the same number are separate mappings.
 
    ```sh
    vps-port list
    vps-port add 24443/tcp
    ```
 
-3. В браузере создайте входящее подключение на этом номере и выберите соответствующий транспорт. Если у провайдера есть свой сетевой экран, разрешите в нём тот же номер и протокол.
+3. In the browser, create the inbound on that port and select the matching transport. If the provider has a firewall, allow the same port and protocol there.
 
-### Удалить подключение и закрыть порт
+### Remove an inbound and close a port
 
-1. В 3x-ui откройте **Входящие**, запомните номер порта и имя клиента, затем удалите нужное подключение. Xray перестанет принимать на нём клиентов.
-2. Если порт больше не нужен, выполните в окне SSH от `root` команду `vps-port remove 24443/tcp`, подставив свой номер. Она закроет порт в сетевом экране VPS и ненадолго перезапустит контейнер, чтобы убрать публикацию из Docker. Проверьте результат командой `vps-port list`.
-3. В разделе **Клиенты** останется учётная запись. Удалите её, если клиент больше не нужен ни в одном подключении. При повторном создании Trojan на освободившемся порту команда выдаст новую ссылку и QR-код.
+1. Open **Inbounds** in 3x-ui, note the port and client name, and delete the inbound. Xray stops accepting its clients.
+2. If the port is no longer needed, run `vps-port remove 24443/tcp` as `root` in the SSH window, using your port and protocol. This closes the port in the VPS firewall and briefly recreates the container to remove the Docker mapping. Check with `vps-port list`.
+3. The account remains under **Clients**. Delete it if no other inbound uses it. Recreating Trojan on the released port generates a new link and QR code.
 
-Из сеанса `root` команда `exit` вернёт вас к обычному пользователю. Ещё один `exit` закроет SSH и туннель.
+Type `exit` to return from the root shell to the regular user. A second `exit` closes SSH and the tunnel.
 
-## Что именно настраивает мастер
+## What the wizard configures
 
 <details>
-<summary>Этапы установки, настройки защиты и расположение файлов</summary>
+<summary>Installation stages, security settings and file locations</summary>
 
-### Доступ к серверу и обновление ОС
+### Server access and OS updates
 
-1. До смены SSH мастер получает пакеты APT для обновления и установки, сверяет SHA-256 пакета Ookla и закреплённый коммит 3x-ui, проверяет загрузку Xray. На Debian 11 при недоступности пакетов `bullseye-security` мастер сначала проверяет подпись и загрузку из официального архива Debian, затем переключает соответствующий источник. При необходимости устанавливает системный Python и подключает компонент `universe` в Ubuntu.
-2. На ПК мастер создаёт для VPS отдельную пару ключей Ed25519. На сервере настраивает две интерактивные учётные записи, `root` и выбранного пользователя без административных прав, и генерирует для каждой пароль длиной 36 символов. Публичный ключ устанавливает только выбранному пользователю. Стандартной учётной записи облачного образа закрывает вход в командную оболочку после проверки доступа.
-3. Сохраняет настройки SSH, UFW и управляемой таблицы nftables. Заранее разрешает новый SSH-порт в UFW, даже если UFW пока выключен. Проверяет вход с ПК на новом порту, отключает в SSH вход по паролю и под `root`, затем проверяет вход по ключу. Учитывает, кто откроет порт при следующей загрузке, включая включённый, но пока неактивный `ssh.socket`. Перед перезагрузкой ещё раз проверяет порт после обновления пакетов.
-4. Настраивает UFW и nftables для IPv4 и IPv6. Из внешней сети разрешены SSH и опубликованные VPN-порты. Правила действуют до перенаправления трафика в Docker, загружаются до старта Docker и сохраняют служебный ICMP и ответы DHCP. После применения правил мастер открывает с ПК ещё одно SSH-соединение. Только после его подтверждения снимает откат. До переключения SSH мастер проверяет итоговое значение `MANAGE_BUILTINS` из `/etc/default/ufw` и `/etc/ufw/ufw.conf` и останавливается при `yes`. Перед ожиданием фонового APT мастер блокирует перезапуск и перечитывание правил службой `nftables.service` и сохраняет эту защиту до завершения своих пакетных операций.
-5. Обновляет списки APT и пакеты текущего выпуска ОС. Пока автоматическое обновление держит блокировку APT, терминал показывает отдельную строку «Ожидание фонового обновления APT» и прошедшее время. После освобождения блокировки мастер переходит к обновлению индексов. Затем мастер устанавливает официальный Speedtest CLI от Ookla, проверяет контрольную сумму и версию. Перезагружает VPS, ждёт SSH до восьми минут и сверяет идентификатор новой загрузки.
+1. Before changing SSH, the wizard downloads the APT packages needed for the upgrade and installation, verifies the pinned 3x-ui commit and checks the Xray download. If Speedtest was selected, it downloads the Ookla package and verifies its SHA-256. On Debian 11, if `bullseye-security` packages are unavailable, it verifies the signed packages can be downloaded from the official Debian archive before switching the affected source. It installs system Python and enables Ubuntu's `universe` component when needed.
+2. The wizard creates a separate Ed25519 key pair on the PC for each VPS. On the server it sets up `root` and the chosen unprivileged user with separate 36-character passwords. It installs the public key for the chosen user. Once access is verified, it disables shell access for the cloud image's default account.
+3. It saves SSH, UFW and the managed nftables table, and allows the new SSH port in UFW even if UFW is currently inactive. It verifies login from the PC on the new port, disables password and root SSH login, then checks key-based login. It accounts for the unit that will bind the port at the next boot, including an enabled but currently inactive `ssh.socket`. It checks the port again after package upgrades and before rebooting.
+4. UFW and nftables allow external traffic to SSH and published VPN ports on IPv4 and IPv6. The rules run before Docker forwards traffic and are loaded before Docker starts. They preserve required ICMP traffic and DHCP replies. The PC makes a fresh SSH connection after applying the rules and cancels rollback only after it succeeds. Before cutover the wizard reads the effective `MANAGE_BUILTINS` setting from `/etc/default/ufw` and `/etc/ufw/ufw.conf` and stops if it is `yes`. It prevents `nftables.service` from restarting or reloading the rules while it waits for background APT and completes its package operations.
+5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After upgrading packages it reboots the VPS, waits up to eight minutes for SSH and verifies that the boot ID changed. If selected, Speedtest is installed and its version checked after the required packages and Docker.
 
-### Панель, база данных и порты
+### Panel, database and ports
 
-- Мастер подбирает Docker Engine **28.0.0+**, Buildx и совместимый Compose. Предпочитает `docker compose`, поддерживает также отдельную команду `docker-compose` версии 2 и новее. Пакеты берёт из репозитория дистрибутива или подписанного репозитория Docker для того же выпуска ОС. Выбранная команда записывается в журнал. [Публикация портов Docker](https://docs.docker.com/engine/network/port-publishing/)
-- Для Ubuntu 20.04 последний пакет Docker CE в репозитории `focal` — **28.1.1**. [Архив Docker для Focal](https://download.docker.com/linux/ubuntu/dists/focal/pool/stable/amd64/) · [Поддерживаемые версии Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
-- При сборке 3x-ui мастер следит за загрузкой базовых образов. При остановке загрузки мастер один раз повторяет сборку через три минуты, в том числе если не пришёл первый байт. На повторе он ждёт десять минут. Слои в очереди могут ждать дольше, пока остальные скачиваются. Во время компиляции и экспорта отсчитываются 15 минут с последнего сообщения BuildKit.
-- На загрузку образа и запуск PostgreSQL мастер отводит 10 минут. Если это время истекло или Docker сообщил о сетевом тайм-ауте при скачивании образа, мастер делает вторую попытку. На неё отведён час.
-- Собирает 3x-ui **3.11.0** с Xray **26.10.21** из закреплённого коммита. npm сохраняет полученные пакеты в кэше BuildKit и один раз повторяет установку при сетевом тайм-ауте или сбросе соединения. Если нужен временный swap, мастер создаёт `/swapfile` либо `/swapfile.setup-vps`, когда первый путь занят. На Btrfs отключает копирование при записи. До сборки проверяет, что ядро подключило файл нужного размера. После успешной сборки удаляет свой файл и запись из `/etc/fstab`. При прерывании использует тот же файл при повторе. [Исходный код закреплённой версии](https://github.com/MHSanaei/3x-ui/tree/c621ba9014a6aa21fd7c9ecf45655e44e24ebf13)
-- Сохраняет `Dockerfile.setup` и `compose.yaml` в `/root/3x-ui`. Запускает профиль `postgres` в сети Docker типа `bridge` командой `docker compose --profile postgres up -d` или её вариантом с `docker-compose`. Ждёт готовности PostgreSQL **16** и проверяет администратора панели в базе. База хранится в `/root/3x-ui/pgdata` и доступна внутри этой сети. При продолжении ранней установки мастер переносит контейнеры со старого моста на `svps3xui0` и проверяет сеть работающей панели.
-- Выделяет четыре порта. SSH и первый VPN-порт доступны извне. Порт панели опубликован только на `127.0.0.1` VPS. Четвёртый порт находится на ПК и ведёт через SSH к панели. Сама панель внутри контейнера слушает `0.0.0.0`, принимает обращения к домену `127.0.0.1` и использует выбранный путь. Срок сессии — 360 минут, размер страницы — 25 записей. Внутренний TCP-порт `2096` занят подписками.
-- Проверяет фактические публикации Docker, отсутствие доступа к панели по публичному адресу и CSRF-токен панели по сохранённому адресу через SSH-туннель. Команда `vps-port` сверяет публикации с правилами firewall. При добавлении открывает доступ после проверки контейнера, при удалении закрывает его до пересоздания контейнера. После обрыва `vps-port list` восстанавливает прежнюю конфигурацию. При прерванном удалении сначала закрывает порт. Вернуть доступ к нему можно после проверки исходной базы PostgreSQL и панели. Перезапуск PostgreSQL допускается. Если контейнер базы пересоздан, новый журнал позволяет сверить идентификаторы кластера и базы. Для журнала старого формата требуется исходный контейнер.
+- The wizard selects Docker Engine **28.0.0+**, Buildx and a compatible Compose. It prefers `docker compose` and also supports standalone `docker-compose` version 2 or later. Packages come from the distribution or Docker's signed repository for the same OS release. The chosen command is recorded in the log. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+- The last Docker CE package in the Ubuntu 20.04 `focal` repository is **28.1.1**. [Docker Focal archive](https://download.docker.com/linux/ubuntu/dists/focal/pool/stable/amd64/) · [Supported Ubuntu versions](https://docs.docker.com/engine/install/ubuntu/)
+- If a Docker layer download stalls for three minutes or the build fails with a network error, the wizard waits one minute and retries. The second attempt allows ten minutes for a stalled layer. Queued layers may wait longer while others download. Compilation and export allow 15 minutes since the last BuildKit message.
+- If the PostgreSQL image is missing, the first download has ten minutes and the retry has one hour. After the download, the wizard starts its container once.
+- It builds 3x-ui **3.11.0** with Xray **26.10.21** from a pinned commit. Repeat builds use npm's package cache. For temporary swap it creates `/swapfile` or, if that path is occupied, `/swapfile.setup-vps`. On Btrfs it disables copy-on-write. Before building, it confirms the kernel activated the required swap size. After a successful build it removes its file and `/etc/fstab` entry. An interrupted build reuses the same file on retry. [Pinned 3x-ui source](https://github.com/MHSanaei/3x-ui/tree/c621ba9014a6aa21fd7c9ecf45655e44e24ebf13)
+- It saves `Dockerfile.setup` and `compose.yaml` in `/root/3x-ui` and starts the `postgres` profile on a Docker bridge with `docker compose --profile postgres up -d` or the equivalent `docker-compose` command. It waits for PostgreSQL **16** and verifies the panel administrator in the database. The database lives in `/root/3x-ui/pgdata` and is reachable within the bridge network. When resuming an older installation, the wizard migrates containers to `svps3xui0` and checks the network of the running panel.
+- Four ports have distinct roles. SSH and the first VPN port are accessible externally. The VPS publishes the panel port on `127.0.0.1`. A fourth port on the PC reaches the panel through SSH. Inside the container the panel listens on `0.0.0.0`, accepts the host name `127.0.0.1` and serves the chosen path. The session lifetime is 360 minutes and the page size is 25 records. Internal TCP port `2096` is reserved for subscriptions.
+- The wizard verifies the actual Docker mappings, confirms the public address cannot reach the panel, and checks the panel's CSRF token at its saved URL through the tunnel. `vps-port` compares port mappings with firewall rules. It allows a new port after checking the container and closes a removed port before recreating the container. After interruption, `vps-port list` recovers the prior configuration. An interrupted removal closes the port first. Access can be restored after verifying the original PostgreSQL database and panel. A database restart is allowed. If the database container was recreated, newer journals can verify the cluster and database IDs. Older journals require the original container.
 
-### Базовые соединения и маршруты
+### Default outbounds and routing
 
-После установки VPS в панели остаются заводские маршруты 3x-ui. Только команда `vps-trojan create` проверяет штатные выходы `direct` и `blocked` и дополняет правила в разделе **Маршрутизация → Базовые соединения**. Команда `vps-trojan show` только выводит ссылку и QR-код.
+A new installation keeps the default 3x-ui routes. Running `vps-trojan create` checks the built-in `direct` and `blocked` outbounds and updates routing rules under **Routing → Basic connections**. Running `vps-trojan show` displays the link and QR code.
 
-В существующем общем правиле заблокированных IP должны быть **Private IPs** и **Russia**, а в правиле протоколов — **BitTorrent**. Команда дописывает только недостающие значения. Домены также добавляются в существующее общее правило `domain → blocked`. На чистой панели такой строки ещё нет, поэтому команда добавляет её в конец таблицы. Порядок существующих правил и приоритет пользовательских исключений сохраняются. Если нужный штатный выход или базовое правило IP либо протоколов удалено или отключено, команда сообщит, что требуется восстановить в панели.
+The shared blocked-IP rule must include **Private IPs** and **Russia**, and the shared protocol rule must include **BitTorrent**. The command adds missing entries. It also adds domains to the shared `domain → blocked` rule, appending the rule if absent on a fresh panel. Existing rules retain their order and user exceptions keep their precedence. If a required default outbound or base IP or protocol rule was removed or disabled, the command tells you what to restore in the panel.
 
-В заблокированных доменах выбраны **Russia**, **.ru**, **.su** и **.рф** из списка панели. Также включены `geosite:category-ru` и зоны `.ру`, `.рус`, `.москва`, `.moscow`, `.tatar`, `.дети`, `.онлайн`, `.сайт`, `.орг` и `.yandex`. [Предустановки 3x-ui 3.11.0](https://github.com/MHSanaei/3x-ui/blob/v3.11.0/frontend/src/pages/xray/basics/constants.ts)
+The domain list includes the panel presets **Russia**, **.ru**, **.su** and **.рф**, plus `geosite:category-ru` and the zones `.ру`, `.рус`, `.москва`, `.moscow`, `.tatar`, `.дети`, `.онлайн`, `.сайт`, `.орг` and `.yandex`. [3x-ui 3.11.0 presets](https://github.com/MHSanaei/3x-ui/blob/v3.11.0/frontend/src/pages/xray/basics/constants.ts)
 
-Команда сохраняет выбранные в панели настройки DNS и стратегию маршрутизации. В заводском режиме `AsIs` Xray проверяет доменное имя по списку доменов, а адрес, переданный как IP, — по базе GeoIP. Имя вне списков может вести на российский IP и пройти через `direct`, поскольку Xray не запрашивает DNS для этой проверки. [Маршрутизация Xray](https://xtls.github.io/ru/config/routing.html)
+The command preserves the panel's DNS settings and routing strategy. With the default `AsIs` strategy, Xray matches domain names against domain rules and literal IP addresses against GeoIP. A domain outside the lists can resolve to a Russian IP and still use `direct` because Xray does not resolve it for this check. [Xray routing](https://xtls.github.io/en/config/routing.html)
 
-### Защита от перебора и журналы
+### Brute-force protection and logs
 
-Fail2ban для SSH блокирует адрес на 10 часов после трёх ошибок за 10 минут. Для VPN отдельное правило `setup-vps-auth` учитывает распознанные отказы на прямых TCP-подключениях с видимым IP клиента. Пять отказов с одного адреса за 10 минут закрывают ему доступ ко всем управляемым VPN-портам на 30 минут.
+Fail2ban blocks an SSH source address for ten hours after three failures within ten minutes. The `setup-vps-auth` rule counts recognizable authentication failures on direct TCP connections where the client's source IP is visible. Five failures from one address in ten minutes block that address from all managed VPN ports for 30 minutes.
 
-Распознаются неизвестные учётные данные Trojan без fallback, неизвестный UUID VLESS, попавший в журнал Xray, и неверный логин или пароль SOCKS5. Ошибки REALITY до проверки UUID, VMess и WireGuard это правило не учитывает. Если прокси или CDN скрывает исходный IP, защиту настраивают там, где этот адрес виден. За общим публичным IP блокировка затронет всех его пользователей.
+The rule recognizes unknown Trojan credentials without fallback, unknown VLESS UUIDs logged by Xray, and incorrect SOCKS5 usernames or passwords. It does not count REALITY failures before UUID validation, VMess or WireGuard. For traffic behind a proxy or CDN, configure protection where the source IP is visible. A ban on a shared public address affects everyone using that address.
 
-Журналы Xray в `/root/3x-ui/logs` содержат IP клиентов и могут содержать адреса назначения. Таймер проверяет файлы каждые 10 минут и запускает ротацию раз в сутки либо при размере свыше 8 МиБ. Между проверками файл может вырасти больше. Для каждого журнала сохраняются до трёх сжатых архивов, архивы старше семи дней удаляются при ротации. Для консольного журнала панели Docker хранит до трёх файлов по 10 МБ.
+Xray logs under `/root/3x-ui/logs` contain client IPs and may contain destination addresses. A timer checks every ten minutes. Rotation happens daily or when a file exceeds 8 MiB. Files can grow between checks. Each log keeps up to three compressed archives, with archives older than seven days removed during rotation. Docker retains up to three 10 MB files for the panel's console log.
 
-### Что хранится на ПК
+### Files on the PC
 
-| Расположение | Содержимое |
+| Location | Contents |
 | --- | --- |
-| `%USERPROFILE%\.ssh\config` | Алиасы SSH. Мастер учитывает локальные имена и подключённые файлы `Include`. В созданном алиасе указаны ключ этой установки, пересылка порта панели, `ForwardAgent yes` и `StrictHostKeyChecking no`. |
-| `%USERPROFILE%\.ssh\vps-setup\instances\<ID установки>\` | Закрытый ключ `ssh_<алиас>`, публичный ключ `.pub` и файл доверия `known_hosts`. |
-| `%USERPROFILE%\.ssh\vps-setup\<алиас>.state` | Данные для повторного запуска и вывода отчёта, зашифрованные Windows DPAPI для текущей учётной записи. |
-| `%USERPROFILE%\.ssh\vps-setup\logs\` | Отдельный файл для каждого запуска с этапами, временем и ошибками. Мастер скрывает сгенерированные пароли в журнале. |
-| `%USERPROFILE%\.ssh\vps-setup\rollback\` | Архивы локального отката. Мастер переносит сюда свой блок алиаса, ключи этой установки, файл доверия и сохранённое состояние. |
+| `%USERPROFILE%\.ssh\config` | SSH aliases, key paths and panel port forwarding. The wizard follows `Include` files. New desktop profiles use `StrictHostKeyChecking yes` and `ForwardAgent no`. Console-created aliases use `StrictHostKeyChecking no` and `ForwardAgent yes`. |
+| `%USERPROFILE%\.ssh\vps-setup\instances\<installation ID>\` | The `ssh_<alias>` private key, its `.pub` public key and the `known_hosts` file. |
+| `%USERPROFILE%\.ssh\vps-setup\<alias>.state` | Installation state and saved login details, encrypted with Windows DPAPI for the current account. |
+| `%USERPROFILE%\.ssh\vps-setup\logs\` | One log per run with stages, timestamps and errors. The wizard masks generated passwords. |
+| `%USERPROFILE%\.ssh\vps-setup\rollback\` | Local rollback archives containing the alias block managed by the wizard, the installation's keys, its host key file and saved state. |
 
 </details>
 
-## Параметры запуска
+## Command-line options
 
-Двойной щелчок по `setup.cmd` запускает мастер со всеми вопросами. Параметры ниже подходят для запуска из PowerShell в распакованной папке.
+Double-click `setup.cmd` to answer the wizard's questions. To use options, open PowerShell in the extracted folder.
 
-| Параметр | Для чего нужен |
+| Option | Purpose |
 | --- | --- |
-| `host` | IP нового VPS. Введите сам адрес сразу после `.\setup.cmd`. |
-| `--alias my-vps` | Короткое имя сервера на этом ПК. Нужно при запуске установки с параметрами. |
-| `--username vpsuser` | Новый логин ОС и панели. Если пропустить, при новой установке мастер спросит имя. |
-| `--initial-port 22` | SSH-порт, выданный провайдером для первого входа. По умолчанию `22`. |
-| `--bootstrap-user root` | Логин провайдера для первого входа. По умолчанию `root`. |
-| `--bootstrap-key "C:\Keys\vps.key"` | Путь к закрытому ключу для первого входа, если провайдер выдал файл. |
-| `--vpn-port 24443` | Первый публичный порт VPN по TCP. Если пропустить, мастер выберет свободный номер. |
-| `--panel-path /team/desk/` | Путь панели. Допустимы латинские буквы, цифры, `-`, `_`, `.`, `~` и один `/` между частями. Введите только путь, без пробелов и сегментов `.` или `..`. Для корня укажите `/`. По умолчанию — 20 случайных латинских букв. |
-| `--list-aliases` | Показать известные SSH-алиасы на ПК. |
-| `--credentials-by-alias my-vps` | Показать сохранённый отчёт с паролями и адресом панели без подключения к VPS. |
-| `--credentials --alias my-vps` | Другая форма команды просмотра того же отчёта. |
-| `--update-tools --alias my-vps` | Установить серверные утилиты из этой папки на ранее настроенный VPS и показать их версии. |
-| `--rollback-local --alias my-vps` | Освободить алиас и перенести локальные данные установки в архив. |
-| `--archive-legacy-key` | Вместе с `--rollback-local` перенести в архив выделенный ключ ранней версии мастера после проверки его принадлежности. |
-| `-h`, `--help` | Показать встроенную справку. |
+| `--lang ru` / `--lang en` | Choose the output language and skip the language prompt. A noninteractive command defaults to the system language. |
+| `host` | IP of the new VPS. Enter the address immediately after `.\setup.cmd`. |
+| `--alias my-vps` | Short server name on this PC. Required when starting setup with arguments. |
+| `--description "Backup server"` | Optional local profile description, up to 20 characters. Omitting it keeps an existing description. |
+| `--username vpsuser` | New OS and panel username. On a new installation the wizard asks for it if omitted. |
+| `--initial-port 22` | Provider's SSH port for the initial login. Defaults to `22`. |
+| `--bootstrap-user root` | Provider's username for the initial login. Defaults to `root`. |
+| `--bootstrap-key "C:\Keys\vps.key"` | Provider-issued private key for the initial login. |
+| `--vpn-port 24443` | First public VPN TCP port. The wizard chooses an available port if omitted. |
+| `--speedtest` / `--no-speedtest` | Install or skip Ookla Speedtest. Without a flag, the wizard uses the profile's previous choice. New profiles default to skipping it. |
+| `--panel-path /team/desk/` | Panel path. Use ASCII letters, digits, `-`, `_`, `.` or `~` and a single `/` between segments. Spaces and whole segments `.` or `..` are invalid. Use `/` for the root path. The default is 20 random ASCII letters. |
+| `--list-aliases` | Show known SSH aliases on the PC. |
+| `--credentials-by-alias my-vps` | Show saved passwords and the panel URL offline. |
+| `--credentials --alias my-vps` | Alternative form for displaying the same login details. |
+| `--update-tools --alias my-vps` | Install the server tools from this version on an already configured VPS and show their versions. |
+| `--rollback-local --alias my-vps` | Release the alias and archive the local installation data. |
+| `--archive-legacy-key` | With `--rollback-local`, also archive a dedicated key from an older wizard after verifying ownership. |
+| `-h`, `--help` | Show built-in help. |
 
 <a name="provider-key"></a>
 
-### Первый вход с ключом провайдера
+### First login with a provider key
 
-В Проводнике откройте папку с `setup.cmd`, введите `powershell` в адресную строку и нажмите **Enter**. В следующей команде замените IP, алиас, логин провайдера и путь к файлу своими значениями. Если провайдер указал порт, отличный от `22`, добавьте `--initial-port` с его номером.
+Open the `setup.cmd` folder in File Explorer, type `powershell` in the address bar and press **Enter**. Replace the sample IP, alias, provider username and key path below. For an initial port other than `22`, add `--initial-port` followed by its number.
 
 ```powershell
 .\setup.cmd 203.0.113.10 --alias my-vps --bootstrap-user ubuntu --bootstrap-key "C:\Keys\vps.key"
 ```
 
-В этом режиме мастер спросит имя нового пользователя. Если хотите сами задать порт VPN и путь панели, добавьте к команде, например, `--vpn-port 24443 --panel-path /team/desk/`. По умолчанию мастер выберет оба значения сам.
+In this mode the wizard asks for the new username. To specify the VPN port and panel path yourself, append options such as `--vpn-port 24443 --panel-path /team/desk/`. Otherwise the wizard chooses both.

@@ -18,6 +18,9 @@ import setup_vps
 
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
+        language = patch.dict(os.environ, SETUPVPS_LANGUAGE="ru")
+        language.start()
+        self.addCleanup(language.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         home = Path(directory.name)
@@ -40,7 +43,7 @@ class ReceiptTests(unittest.TestCase):
 
     def run_wizard(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(sys, "argv", ["setup_vps.py", *args]), \
+        with patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", *args]), \
                 redirect_stdout(out), \
                 redirect_stderr(err):
             code = setup_vps.main()
@@ -53,6 +56,29 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(lines[2], f"SetupVPS · {status}")
         self.assertEqual(lines[-1], "=" * len(lines[0]))
         self.assertNotIn("отчёт", report.casefold())
+
+    def test_speedtest_warning_is_outside_the_copyable_credentials(self):
+        self.state.update(ports=self.ports, verified=True, speedtest=True, speedtest_status="failed")
+        setup_vps.save_state(self.state_path, self.state)
+        credentials = setup_vps.saved_receipt("my-vps", self.state)
+        output = self.run_wizard("--credentials-by-alias", "my-vps")
+        self.assertNotIn("Speedtest", credentials)
+        self.assertIn("Установка завершена", credentials)
+        self.assertIn(credentials, output)
+        self.assertEqual(output.partition(credentials)[2].strip(), setup_vps.SPEEDTEST_WARNING)
+
+    def test_enabling_optional_package_preserves_an_already_verified_os_update(self):
+        self.state.update(ports=self.ports, cutover=True, verified=True, os_update_boot="confirmed-boot")
+        setup_vps.save_state(self.state_path, self.state)
+        with patch.object(setup_vps, "ssh_config", return_value={}), \
+                patch.object(setup_vps, "public_key", side_effect=ValueError("fixture stop")), \
+                patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", "203.0.113.10", "--alias", "my-vps", "--speedtest"]), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(setup_vps.main(), 1)
+        saved = setup_vps.read_state(self.state_path)
+        self.assertTrue(saved["speedtest"])
+        self.assertEqual(saved["speedtest_status"], "pending")
+        self.assertEqual(saved["os_update_boot"], "confirmed-boot")
 
     def test_completed_install_and_lookup_print_the_same_copyable_report(self):
         self.state.update(ports=self.ports, cutover=True, os_update_boot="updated-boot")
@@ -287,7 +313,7 @@ class ReceiptTests(unittest.TestCase):
             "hostname": ["203.0.113.10"], "user": ["vpsuser"], "port": ["27481"],
             "localforward": [f"127.0.0.1:18240 127.0.0.1:{server.server_port}"],
         }
-        argv = ["setup_vps.py", "203.0.113.10", "--alias", "my-vps"]
+        argv = ["setup_vps.py", "--lang", "ru", "203.0.113.10", "--alias", "my-vps"]
         if supplied is not None:
             argv.extend(["--panel-path", supplied])
         out, err = io.StringIO(), io.StringIO()
@@ -436,7 +462,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_first_install_retries_tunnel_timeouts_within_one_deadline(self):
         host = self.state["host"]
-        argv = ["setup_vps.py", host, "--alias", "my-vps", "--username", "vpsuser"]
+        argv = ["setup_vps.py", "--lang", "ru", host, "--alias", "my-vps", "--username", "vpsuser"]
         effective = {"hostname": [host], "user": ["vpsuser"], "port": ["27481"],
                      "localforward": ["18240 127.0.0.1:23170"]}
 

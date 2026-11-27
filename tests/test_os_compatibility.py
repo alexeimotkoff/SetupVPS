@@ -18,7 +18,7 @@ import setup_vps
 
 class OsCompatibilityTests(unittest.TestCase):
     def test_bootstrap_checks_full_python_before_deciding_to_install(self):
-        before_install = setup_vps.BOOTSTRAP_SH.split("apt-get -q update", 1)[0]
+        before_install = setup_vps.BOOTSTRAP_SH.split("if ! python_ready 2>/dev/null; then", 1)[0]
         probe = re.search(r"/usr/bin/python3 -I -c '([^']+)'", before_install)
         self.assertIsNotNone(probe, "Bootstrap must detect the minimal interpreter")
         minimal = "import sys; sys.modules['secrets'] = None; " + probe[1]
@@ -205,7 +205,7 @@ class OsCompatibilityTests(unittest.TestCase):
                 def command(*args, **kwargs):
                     if args[0] == "dpkg":
                         return "amd64"
-                    if "apt-get" in args and "install" in args and provide_tools:
+                    if "apt-get" in args and "--no-download" in args and "install" in args and provide_tools:
                         available.update("nft" if p == "nftables" else p for p in args[args.index("install") + 1:])
                     return ""
 
@@ -221,15 +221,18 @@ class OsCompatibilityTests(unittest.TestCase):
                         patch.object(provision.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n"))), \
                         patch.object(provision.shutil, "which", side_effect=available.__contains__), \
                         patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
-                        patch.object(provision, "preflight_os_packages") as preflight, \
+                        patch.object(provision, "ensure_resolved") as dns, \
+                        patch.object(provision, "preflight_os_packages",
+                                     side_effect=lambda *_: dns.assert_called_once_with()) as preflight, \
                         patch.object(provision, "preflight_external_sources"), \
                         patch.object(provision, "prepare_ssh", return_value=False) as switch, \
                         patch.object(provision, "command", side_effect=command) as run, \
                         contextlib.nullcontext() if provide_tools else self.assertRaisesRegex(RuntimeError, "ufw"):
                     provision.deploy(req)
                 self.assertEqual(switch.called, provide_tools)
-                installs = [call.args for call in run.call_args_list if "apt-get" in call.args and "install" in call.args]
-                self.assertEqual([cmd[cmd.index("install") + 1:] for cmd in installs], [packages] if packages else [])
+                for flag in ("--download-only", "--no-download"):
+                    calls = [c.args for c in run.call_args_list if "apt-get" in c.args and flag in c.args]
+                    self.assertEqual([cmd[cmd.index("install") + 1:] for cmd in calls], [packages] if packages else [])
                 self.assertIn(req["compose_yaml"], (*preflight.call_args.args, *preflight.call_args.kwargs.values()))
 
     def test_apt_hook_checks_actual_transitive_firewall_change_before_dpkg(self):

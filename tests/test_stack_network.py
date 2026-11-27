@@ -46,7 +46,7 @@ class StackNetworkTests(unittest.TestCase):
                     timer.cancel()
                     timer.join()
 
-    def test_build_retries_only_a_layer_that_has_stopped_downloading(self):
+    def test_build_retries_stalled_layers_and_transient_dependency_downloads(self):
         streams = contextlib.ExitStack()
         self.addCleanup(streams.close)
 
@@ -61,9 +61,14 @@ class StackNetworkTests(unittest.TestCase):
                 + transfer("8.10MB", 1050) + transfer("9.13MB", 1200)
                 + "#8 DONE 1400.2s\n#22 3500.0 compiling modules\n")
         zero = transfer("0B", 0) + transfer("0B", 181)
+        npm = "#6 12.0 npm error code ECONNRESET\nERROR: failed to solve: exit code: 1\n"
+        go = "#8 15.6 go: GET https://proxy.example/mod.zip: read: connection reset by peer\n"
+        registry = 'ERROR: failed to solve: failed to fetch anonymous token: 503 Service Unavailable'
         cases = (([(slow, 0)], True, 0), ([(stalled, -15), (slow, 0)], True, 1),
                  ([(zero, -15), (slow, 0)], True, 1),
-                 ([(slow, 1)], False, 0), ([(stalled, -15), (stalled_again, -15)], False, 2))
+                 ([(slow, 1)], False, 0), ([(stalled, -15), (stalled_again, -15)], False, 2),
+                 ([(npm, 1), (go, 1)], False, 0), ([(registry, 1), (slow, 0)], True, 0),
+                 ([("#6 npm error code EINTEGRITY\n", 1)], False, 0))
         for attempts, success, stopped in cases:
             processes = []
             for output, code in attempts:
@@ -73,6 +78,7 @@ class StackNetworkTests(unittest.TestCase):
                 process.wait.return_value = code
                 processes.append(process)
             with self.subTest(success=success, stopped=stopped), patch.object(provision, "event"), \
+                    patch.object(provision.time, "sleep") as sleep, \
                     patch.object(provision.sys, "stderr", new_callable=io.StringIO), \
                     patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \
                     patch.object(provision.os, "killpg", create=True) as kill, \
@@ -85,6 +91,7 @@ class StackNetworkTests(unittest.TestCase):
                         provision.build_panel_image(no_cache=True)
                 self.assertEqual(sum(call.args[1] == signal.SIGTERM for call in kill.call_args_list), stopped)
                 self.assertEqual(start.call_count, len(attempts))
+                self.assertEqual([c.args for c in sleep.call_args_list], [(60,)] if len(attempts) == 2 else [])
                 self.assertEqual(start.call_args.args[0][-3:], ("build", "--no-cache", "3xui"))
 
     def test_compose_that_closes_output_without_exiting_gets_only_one_retry(self):
@@ -94,6 +101,7 @@ class StackNetworkTests(unittest.TestCase):
                 proc.__enter__.return_value = proc
                 proc.wait.side_effect = subprocess.TimeoutExpired("compose", 1)
             with patch.object(provision.subprocess, "Popen", side_effect=processes), \
+                    patch.object(provision.time, "sleep"), \
                     patch.object(provision, "stop_image_build") as stop, patch.object(provision, "event"), \
                     self.assertRaisesRegex(RuntimeError, "закрыл поток вывода"):
                 provision.build_panel_image(no_cache=False)
@@ -118,8 +126,8 @@ class StackNetworkTests(unittest.TestCase):
         tcp = "failed to copy: read tcp 192.0.2.1:40000->198.51.100.2:443: read: connection timed out"
         registry = 'Error response from daemon: Head "https://registry.example/v2/library/postgres/manifests/16-alpine": '
         pull = "postgres Pulling\n"
-        timeout_error = "Истекло время запуска PostgreSQL"
-        compose_error = r"Docker Compose не запустил PostgreSQL \(код 1\)"
+        timeout_error = "загрузить образ PostgreSQL"
+        compose_error = r"\(код 1\)"
         cases = (
             ([(0, "")], False, None),
             ([(124, ""), (0, "")], True, None),
@@ -128,6 +136,7 @@ class StackNetworkTests(unittest.TestCase):
             ([(1, registry + "net/http: TLS handshake timeout"), (1, tcp)], False, timeout_error),
             ([(1, registry + "context deadline exceeded"), (0, "")], False, None),
             ([(1, registry + "504 Gateway Timeout"), (0, "")], False, None),
+            ([(1, registry + "read: connection reset by peer"), (0, "")], True, None),
             ([(1, pull + "dial tcp 198.51.100.2:443: i/o timeout"), (0, "")], False, None),
             ([(1, pull + tcp), (1, "pull access denied for postgres")], False, compose_error),
             ([(1, pull + "pull access denied for postgres")], False, compose_error),
@@ -154,6 +163,9 @@ class StackNetworkTests(unittest.TestCase):
 
             with self.subTest(attempts=attempts), tempfile.TemporaryFile("w+", encoding="utf8") as log, \
                     patch.object(provision.sys, "stderr", log), patch.object(provision, "event"), \
+                    patch.object(provision.time, "sleep") as sleep, \
+                    patch.object(provision, "command", return_value=""), \
+                    patch.object(provision, "compose", return_value='{"services":{"postgres":{"image":"postgres:16-alpine"}}}') as compose, \
                     patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \
                     patch.object(provision.subprocess, "Popen", side_effect=compose_process), \
                     patch.object(provision, "wait_database") as health:
@@ -165,14 +177,32 @@ class StackNetworkTests(unittest.TestCase):
                         provision.start_database(recreate=recreate)
                     health.assert_not_called()
                 self.assertEqual(len(calls), len(attempts))
+                self.assertEqual([c.args for c in sleep.call_args_list], [(60,)] if len(calls) == 2 else [])
+                starts = [c.args for c in compose.call_args_list if c.args[0] == "up"]
+                self.assertEqual(len(starts), int(expected_error is None))
+                if starts:
+                    self.assertEqual("--force-recreate" in starts[0], recreate)
                 log.seek(0)
                 output = log.read()
                 for attempt, argv in enumerate(calls):
-                    expected = ("up", "-d", "--force-recreate", "postgres") if recreate else ("up", "-d", "postgres")
+                    expected = ("pull", "postgres")
                     self.assertEqual(argv[:5], ("/usr/bin/timeout", "--kill-after=15", ("600", "3600")[attempt],
                                                 "docker", "compose"))
                     self.assertEqual(argv[-len(expected):], expected)
                     self.assertIn(attempts[attempt][1], output)
+
+    def test_cached_database_image_starts_once_even_if_container_start_times_out(self):
+        def compose(*args, **_):
+            if args[0] == "config":
+                return '{"services":{"postgres":{"image":"postgres:16-alpine"}}}'
+            raise RuntimeError("container start timed out")
+        with patch.object(provision, "compose", side_effect=compose) as calls, \
+                patch.object(provision, "command", return_value="cached-image"), \
+                patch.object(provision, "event"), patch.object(provision.time, "sleep") as sleep, \
+                self.assertRaisesRegex(RuntimeError, "container start timed out"):
+            provision.start_database(recreate=True)
+        self.assertEqual([c.args[0] for c in calls.call_args_list], ["config", "up"])
+        sleep.assert_not_called()
 
     def build(self, original):
         tmp = tempfile.TemporaryDirectory()

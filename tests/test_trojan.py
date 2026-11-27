@@ -369,7 +369,7 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(server.mock_calls, [])
         publish.assert_not_called()
 
-    def test_create_without_port_uses_the_installers_port_only_while_empty(self):
+    def test_create_without_port_prefers_the_installers_port_then_chooses_a_new_one(self):
         with tempfile.TemporaryDirectory() as temp, \
                 closing(sqlite3.connect(":memory:")) as db, \
                 patch.object(trojan, "DATA", Path(temp)), \
@@ -379,9 +379,12 @@ class ConnectionTests(unittest.TestCase):
                 patch.object(os, "geteuid", create=True, return_value=0), \
                 patch.object(trojan.shutil, "which", return_value="/usr/bin/qrencode"), \
                 patch.object(trojan, "Stack") as stack, \
-                patch.object(trojan, "manage", return_value=[(31567, "tcp")]) as manage, \
-                patch.object(trojan.getpass, "getpass") as password, \
-                patch.object(trojan, "Panel"), \
+                patch.object(trojan, "manage", return_value=[(31567, "tcp")]), \
+                patch.object(trojan.getpass, "getpass"), \
+                patch.object(trojan, "Panel") as panel, \
+                patch.object(trojan.Server, "listening", return_value=False), \
+                patch.object(trojan.secrets, "randbelow", return_value=0), \
+                patch.object(sys, "stderr", new_callable=io.StringIO) as status, \
                 patch.object(trojan, "create", return_value="test URI") as create, \
                 patch.object(trojan, "display") as display:
             data = Path(temp)
@@ -401,21 +404,30 @@ class ConnectionTests(unittest.TestCase):
 
             stack.return_value.compose.side_effect = query
             stack.return_value.settings.return_value = "/"
+            stack.return_value.config.return_value = {(31567, "tcp", 31567, "")}
+            panel.return_value.request.side_effect = lambda path, body=None: (
+                [{"port": p, "nodeId": node} for node, p in db.execute("SELECT node_id, port FROM inbounds")]
+                if path.endswith("/list/slim") else {"xraySetting": {"inbounds": []}}
+            )
             # A remote node may use the same port. The local published port is still free.
             trojan.main(["create"])
             self.assertEqual(create.call_args.args[0], 31567)
             self.assertFalse(create.call_args.kwargs["allow_resume"])
             display.assert_called_once_with("test URI")
+            allocated = {31567}
             for enabled in (False, True):
                 with self.subTest(enabled=enabled):
                     db.execute("DELETE FROM inbounds WHERE node_id IS NULL AND port = 31567")
                     db.execute("INSERT INTO inbounds VALUES (NULL, 31567, ?)", (enabled,))
-                    with self.assertRaisesRegex(ValueError, "31567"):
-                        trojan.main(["create"])
-            create.assert_called_once()
-            display.assert_called_once()
-            password.assert_called_once()
-            manage.assert_called_once()
+                    trojan.main(["create"])
+                    chosen = create.call_args.args[0]
+                    self.assertNotIn(chosen, allocated)
+                    allocated.add(chosen)
+                    self.assertFalse(create.call_args.kwargs["allow_resume"])
+                    self.assertFalse(create.call_args.kwargs["already_published"])
+                    self.assertIn(str(chosen), status.getvalue())
+            self.assertEqual(create.call_count, 3)
+            self.assertEqual(display.call_count, 3)
             trojan.main(["create", "31567"])
             self.assertEqual(create.call_args.args[0], 31567)
             self.assertTrue(create.call_args.kwargs["allow_resume"])
@@ -436,6 +448,49 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(len(panel.request.call_args_list), 1)
         self.assertEqual(server.mock_calls, [])
         publish.assert_not_called()
+
+    def test_random_port_skips_local_reservations_and_collisions_but_allows_remote_nodes_and_udp(self):
+        roles = {"ssh": 10001, "panel": 10002, "subscription": 10003, "inbound": 10004}
+        panel, server, stack = Mock(), Mock(), Mock()
+        panel.request.side_effect = lambda path, body=None: (
+            [{"port": 10005, "nodeId": 0, "enable": False}, {"port": 10016, "nodeId": 7}]
+            if path.endswith("/list/slim") else {"xraySetting": {"inbounds": [{"port": "10007-10009"}]}}
+        )
+        published = [(10006, "tcp"), (10016, "udp")]
+        stack.config.return_value = {
+            (10006, "tcp", 10006, ""), (10016, "udp", 10016, ""), (10014, "tcp", 10015, "127.0.0.1")
+        }
+        server.listening.side_effect = lambda port: port == 10013
+
+        def check_free(item):
+            if item[0] in (10011, 10012):
+                raise vps_ports.PortInUse("Адрес занят")
+
+        stack.free.side_effect = check_free
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trojan, "DATA", Path(tmp)), \
+                patch.object(trojan.secrets, "randbelow", return_value=0):
+            owner = Path(tmp) / "trojan-10010.json"
+            owner.write_bytes(b"existing owner")
+            self.assertEqual(trojan.random_trojan_port(stack, server, panel, roles, published), 10016)
+            self.assertEqual(owner.read_bytes(), b"existing owner")
+
+    def test_random_port_search_is_bounded_and_preserves_unrelated_errors(self):
+        roles = {"ssh": 22001, "panel": 22002, "inbound": 443}
+        panel, server, stack = Mock(), Mock(), Mock()
+        panel.request.side_effect = lambda path, body=None: [] if path.endswith("/list/slim") else {"xraySetting": {}}
+        stack.config.return_value = set()
+        server.listening.return_value = False
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trojan, "DATA", Path(tmp)):
+            stack.free.side_effect = vps_ports.PortInUse("Адрес занят")
+            with self.assertRaisesRegex(trojan.OperatorError, "свободный TCP-порт"):
+                trojan.random_trojan_port(stack, server, panel, roles, [])
+            self.assertLessEqual(stack.free.call_count, 256)
+            stack.free.reset_mock()
+            stack.free.side_effect = ValueError("Повреждён ответ Docker")
+            with self.assertRaisesRegex(ValueError, "Повреждён ответ Docker"):
+                trojan.random_trojan_port(stack, server, panel, roles, [])
+            stack.free.assert_called_once()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_two_new_inbounds_share_the_administrators_existing_routing(self):
         template = default_template()

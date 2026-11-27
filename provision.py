@@ -2,7 +2,9 @@
 
 import base64
 import contextlib
+import errno
 import hashlib
+import hmac
 import ipaddress
 import json
 import mmap
@@ -21,9 +23,11 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections import deque
 from functools import partial
+from http.client import IncompleteRead
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import unquote
 from urllib.request import (
     ProxyHandler,
@@ -40,10 +44,34 @@ XRAY_VERSION = "26.10.21"
 SUBSCRIPTION_PORT = 2096
 APT_DAILY_WAIT = "Ожидание фонового обновления APT"
 APT_DAILY_READY = "Блокировка фонового обновления APT освобождена."
+APT_DAILY_WAIT_EN = "Waiting for the background APT update"
+APT_DAILY_READY_EN = "The background APT update lock was released."
+DOWNLOAD_RETRY_DELAY = 60
+# Also used by grep -Ei before system Python is available. LC_ALL=C for APT and Git.
+TRANSIENT_TRANSFER = (
+    r"connection (was )?(reset|refused|aborted|timed out)|could not connect|couldn.t connect|"
+    r"failed to connect to|network is unreachable|no route to host|broken pipe|"
+    r"temporary failure (in name resolution|resolving)|could not resolve (host|proxy)|"
+    r"i/o timeout|timed out|tls handshake timeout|timeout awaiting response headers|client\.timeout exceeded|"
+    r"early eof|unexpected eof|remote end hung up unexpectedly|tls connection was non-properly terminated|"
+    r"transfer closed with .*remaining|empty reply from server|"
+    r"lookup .+: (server misbehaving|no such host)|toomanyrequests|"
+    r'(get "https?://|head "https?://|dial tcp|read tcp|net/http|failed to resolve reference).*context deadline exceeded|'
+    r"econnreset|econnrefused|etimedout|eidletimeout|eai_again|"
+    r"(408 +request timeout|429 +too many requests|500 +internal server error|502 +bad gateway|"
+    r"503 +service (temporarily )?unavailable|504 +gateway time.?out)|"
+    r"(http(/[0-9.]+)?|status( code)?|returned error:) (408|429|500|502|503|504)([^0-9]|$)"
+)
+INVALID_TRANSFER = (
+    r"hash sum mismatch|checksum mismatch|eintegrity|certificate verification failed|"
+    r"certificate verify failed|no_pubkey|badsig|is not signed|signatures? could(n.t| not) be verified|"
+    r"no space left on device|permission denied"
+)
 OS_UPGRADE = ("--with-new-pkgs", "--no-remove", "upgrade")
 BUILD_OUTPUT_TIMEOUT = 15 * 60
 PROJECT = Path("/root/3x-ui")
 DATA = Path("/var/lib/setup-vps")
+DESKTOP_SOCKET = "/run/setup-vps-desktop.sock"
 BOOTSTRAP_SOURCE = globals().get("BOOTSTRAP_SOURCE", b"")
 COMPOSE_CLI = ()
 SYSTEM_UPDATE_RECORD = Path("/etc/setup-vps-os-update-v1")
@@ -61,8 +89,9 @@ TOOL_COMMANDS = {
     "vps-port": "vps_ports.py",
     "vps-trojan": "vps_trojan.py",
     "vps-client": "vps_client.py",
+    "vps-desktop": "vps_desktop.py",
 }
-TOOL_FILES = (*TOOL_COMMANDS.values(), "panel_api.py", "ingress.py")
+TOOL_FILES = (*TOOL_COMMANDS.values(), "panel_api.py", "ingress.py", "setup_i18n.py")
 
 # Relative destinations are inside the root-owned Compose project.
 SERVER_ASSETS = {
@@ -71,7 +100,9 @@ SERVER_ASSETS = {
     "vps_ports.py": "/usr/local/libexec/setup-vps/vps_ports.py",
     "vps_trojan.py": "/usr/local/libexec/setup-vps/vps_trojan.py",
     "vps_client.py": "/usr/local/libexec/setup-vps/vps_client.py",
+    "vps_desktop.py": "/usr/local/libexec/setup-vps/vps_desktop.py",
     "panel_api.py": "/usr/local/libexec/setup-vps/panel_api.py",
+    "setup_i18n.py": "/usr/local/libexec/setup-vps/setup_i18n.py",
     "vpn_security/sshd.conf": "/etc/fail2ban/filter.d/setup-vps-sshd.conf",
     "vpn_security/filter.conf": "vpn_security/filter.conf",
     "vpn_security/fail2ban.local": "vpn_security/fail2ban.local",
@@ -89,8 +120,67 @@ XRAY_LOG = {
 }
 
 
+def get_language():
+    # Bootstrap and recovery run this file in isolation before any tools are installed.
+    return "en" if os.environ.get("SETUPVPS_LANGUAGE") == "en" else "ru"
+
+
+def tr(russian, english):
+    return english if get_language() == "en" else russian
+
+
 def event(**fields):
     print("SETUPVPS " + json.dumps(fields, ensure_ascii=True), flush=True)
+
+
+def transient_transfer(error):
+    if isinstance(error, HTTPError):
+        return error.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(error, URLError):
+        return transient_transfer(error.reason)
+    if isinstance(error, (TimeoutError, ConnectionError, IncompleteRead)):
+        return True
+    if isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, socket.EAI_AGAIN):
+        return True
+    detail = str(error)
+    return not re.search(INVALID_TRANSFER, detail, re.I) and bool(re.search(TRANSIENT_TRANSFER, detail, re.I))
+
+
+def wait_download_retry(label):
+    event(info=tr(
+        "{label}. Повтор через {delay} с (попытка 2 из 2).",
+        "{label}. Retrying in {delay} s (attempt 2 of 2).",
+    ).format(label=label, delay=DOWNLOAD_RETRY_DELAY))
+    time.sleep(DOWNLOAD_RETRY_DELAY)
+
+
+def retry_download(label, fetch, *args, **kwargs):
+    try:
+        return fetch(*args, **kwargs)
+    except (OSError, RuntimeError, IncompleteRead) as exc:
+        if not transient_transfer(exc):
+            raise
+    wait_download_retry(label)
+    return fetch(*args, **kwargs)
+
+
+def fetch_bytes(request, size, timeout, label):
+    def fetch():
+        try:
+            response = urlopen(request, timeout=timeout)
+        except HTTPError as exc:
+            exc.close()
+            raise
+        with response:
+            data = response.read(size) if size else b""
+            length = getattr(response, "headers", {}).get("Content-Length")
+            if size and (not data or (length and length.isdigit() and len(data) < min(size, int(length)))):
+                raise IncompleteRead(data)
+            return data
+    try:
+        return retry_download(label, fetch)
+    except (OSError, IncompleteRead) as exc:
+        raise RuntimeError(f"{label}: {exc}") from exc
 
 
 def timeout_command(args, seconds, kill_after=None):
@@ -98,20 +188,20 @@ def timeout_command(args, seconds, kill_after=None):
     return ["/usr/bin/timeout", stop, str(seconds), *args]
 
 
-def command(*args, data=None, capture=False, quiet=False, check=True, label=None, timeout=None, kill_after=None):
+def command(*args, data=None, capture=False, quiet=False, check=True, label=None, timeout=None, kill_after=None,
+            combined_output=False):
     # Command arguments can contain the panel password. Never interpolate argv into errors.
     stream = subprocess.PIPE if capture else (subprocess.DEVNULL if quiet else sys.stderr)
     argv = [str(v) for v in args]
     if timeout is not None:
         argv = timeout_command(argv, timeout, kill_after)
+    errors = subprocess.PIPE if quiet and check else (subprocess.DEVNULL if quiet else sys.stderr)
     p = subprocess.run(
         argv,
         input=data,
         stdin=subprocess.DEVNULL if data is None else None,
         stdout=stream,
-        stderr=subprocess.PIPE
-        if quiet and check
-        else (subprocess.DEVNULL if quiet else sys.stderr),
+        stderr=subprocess.STDOUT if combined_output else errors,
         check=False,
     )
     if check and p.returncode:
@@ -139,9 +229,13 @@ def command(*args, data=None, capture=False, quiet=False, check=True, label=None
                 verb = next((v for v in args[1:] if v in verbs), None)
                 if verb:
                     label += " " + verb
-        details = p.stderr.decode(errors="replace").strip()[-1600:] if p.stderr else ""
+        diagnostic = p.stdout if combined_output else p.stderr
+        details = diagnostic.decode(errors="replace").strip()[-1600:] if diagnostic else ""
         raise RuntimeError(
-            f"{label} завершился с кодом {p.returncode}" + (f"\n{details}" if details else "")
+            tr(
+                "{label} завершился с кодом {returncode}",
+                "{label} exited with code {returncode}",
+            ).format(label=label, returncode=p.returncode) + (f"\n{details}" if details else "")
         )
     return p.stdout.decode(errors="replace").strip() if capture else p.returncode
 
@@ -175,11 +269,92 @@ def tool_wrapper(module):
     return f'#!/bin/sh\nexec /usr/bin/python3 -EsB {SERVER_ASSETS[module]} "$@"\n'.encode()
 
 
+def desktop_access_key(root_password, installation):
+    identifier = str(uuid.UUID(installation)).encode("ascii")
+    return hmac.new(
+        root_password.encode("utf8"), b"SetupVPS/desktop-access/v1\0" + identifier, hashlib.sha256
+    ).hexdigest()
+
+
+def validate_desktop_key(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError(tr("Некорректный ключ управления SetupVPS", "Invalid SetupVPS management key"))
+
+
+def install_desktop_access(username, key, *, system_root=Path("/")):
+    import pwd
+
+    validate_desktop_key(key)
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username) or username == "root":
+        raise ValueError(tr(
+            "Недопустимый пользователь управления SetupVPS",
+            "Invalid SetupVPS management user",
+        ))
+    account = pwd.getpwnam(username)
+    if not 1000 <= account.pw_uid < 60000:
+        raise ValueError(tr(
+            "Для управления требуется обычная учётная запись установки",
+            "Management requires the installation's regular user account",
+        ))
+    if not (system_root / "usr/local/sbin/vps-desktop").is_file():
+        raise ValueError(tr(
+            "Отсутствует серверная команда vps-desktop",
+            "The vps-desktop command is missing on the server",
+        ))
+    units = system_root / "etc/systemd/system"
+    socket_unit = f"""[Unit]
+Description=SetupVPS local desktop management socket
+
+[Socket]
+ListenStream={DESKTOP_SOCKET}
+Accept=yes
+SocketUser=root
+SocketGroup={account.pw_gid:d}
+SocketMode=0660
+MaxConnections=4
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+"""
+    service_unit = """[Unit]
+Description=SetupVPS desktop management request
+
+[Service]
+User=root
+WorkingDirectory=/
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+ExecStart=/usr/local/sbin/vps-desktop --socket
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+LimitCORE=0
+RuntimeMaxSec=6min
+TimeoutStopSec=90s
+SuccessExitStatus=1
+"""
+    atomic(system_root / DATA.relative_to("/") / "desktop-access.key", key + "\n", 0o600)
+    atomic(units / "setup-vps-desktop@.service", service_unit, 0o644)
+    atomic(units / "setup-vps-desktop.socket", socket_unit, 0o644)
+    # Reapply even if a prior update wrote the units but lost power before rebinding.
+    command("systemctl", "daemon-reload", timeout=30)
+    command("systemctl", "enable", "setup-vps-desktop.socket", timeout=30)
+    command("systemctl", "restart", "setup-vps-desktop.socket", timeout=30)
+    command("systemctl", "is-active", "--quiet", "setup-vps-desktop.socket", timeout=15)
+
+
 def install_server_assets(assets, ports, *, system_root=Path("/")):
     if set(assets) != set(SERVER_ASSETS) or not all(
         isinstance(body, str) and body.strip() for body in assets.values()
     ):
-        raise ValueError("Неполный комплект файлов для управления портами и Fail2ban")
+        raise ValueError(tr(
+            "Неполный комплект файлов для управления портами и Fail2ban",
+            "The files for port management and Fail2ban are incomplete",
+        ))
     PROJECT.mkdir(parents=True, exist_ok=True, mode=0o700)
     for name, destination in SERVER_ASSETS.items():
         path = (
@@ -224,7 +399,10 @@ def tool_hashes(sources):
 
 def read_tool(path):
     if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError(f"Ожидается обычный файл SetupVPS: {path}")
+        raise ValueError(tr(
+            "Ожидается обычный файл SetupVPS: {path}",
+            "Expected a regular SetupVPS file at {path}",
+        ).format(path=path))
     return path.read_bytes() if path.is_file() else None
 
 
@@ -235,7 +413,10 @@ def stage_tools(lib, sources):
         if (release.is_symlink() or not release.is_dir()
                 or {p.name: read_tool(p) for p in release.iterdir()}
                 != {n: b for n, b in sources.items() if b is not None}):
-            raise ValueError(f"Повреждён сохранённый комплект утилит {release.name}")
+            raise ValueError(tr(
+                "Повреждён сохранённый комплект утилит {name}",
+                "The saved tool release {name} is damaged",
+            ).format(name=release.name))
     else:
         with tempfile.TemporaryDirectory(dir=lib) as staging:
             files = Path(staging) / "files"
@@ -258,32 +439,46 @@ def check_tool_requirements(system_root):
     missing = [name for name in firewall_files if not (system_root / name.lstrip("/")).is_file()]
     if missing:
         issues.append(
-            "Для vps-port настройте или восстановите управляемый firewall SetupVPS. "
-            "Не найдены файлы " + ", ".join(missing) + "."
+            tr(
+                "Для vps-port настройте или восстановите управляемый firewall SetupVPS. Не найдены файлы ",
+                "Configure or restore the SetupVPS managed firewall for vps-port. Missing files: ",
+            ) + ", ".join(missing) + "."
         )
     address_file = DATA / "public-ip"
     try:
         address = (system_root / address_file.relative_to("/")).read_text(encoding="ascii")
         ipaddress.ip_address(address.strip())
     except (OSError, ValueError):
-        issues.append(f"Для vps-client запишите IP установки одной строкой в {address_file}.")
+        issues.append(tr(
+            "Для vps-client запишите IP установки одной строкой в {address_file}.",
+            "For vps-client, write the installation IP on a single line in {address_file}.",
+        ).format(address_file=address_file))
     # vps-trojan uses this fixed root PATH, including for its show command.
     search_dirs = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
     search_path = os.pathsep.join(str(system_root / folder) for folder in search_dirs)
     if not shutil.which("qrencode", path=search_path):
-        issues.append("Для vps-trojan установите пакет qrencode.")
+        issues.append(tr(
+            "Для vps-trojan установите пакет qrencode.",
+            "Install the qrencode package for vps-trojan.",
+        ))
     if issues:
-        raise ValueError("Обновление утилит остановлено до замены файлов.\n" + "\n".join(issues))
+        raise ValueError(tr(
+            "Обновление утилит остановлено до замены файлов.\n",
+            "The tool update stopped before replacing any files.\n",
+        ) + "\n".join(issues))
 
 
-def update_tool_files(assets, *, system_root=Path("/")):
+def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
     if set(assets) != set(TOOL_FILES):
-        raise ValueError("Неполный или неизвестный комплект утилит SetupVPS")
+        raise ValueError(tr(
+            "Неполный или неизвестный комплект утилит SetupVPS",
+            "Incomplete or unknown SetupVPS tool bundle",
+        ))
     wanted = {}
     for name in TOOL_FILES:
         body = assets[name]
         if not isinstance(body, str) or not body.strip():
-            raise ValueError(f"Пустой модуль {name}")
+            raise ValueError(tr("Пустой модуль {name}", "Module {name} is empty").format(name=name))
         compile(body, name, "exec")
         wanted[name] = body.encode("utf8")
 
@@ -292,22 +487,30 @@ def update_tool_files(assets, *, system_root=Path("/")):
     pointer = lib / ".tools-current"
     active = read_tool(pointer)
     if active and not re.fullmatch(rb"\.tools-[0-9a-f]{64}\n", active):
-        raise ValueError("Повреждён указатель версии утилит SetupVPS")
+        raise ValueError(tr(
+            "Повреждён указатель версии утилит SetupVPS",
+            "The SetupVPS tool release pointer is damaged",
+        ))
+    active_sources = {}
+    if active:
+        current_dir = lib / active.decode("ascii").strip()
+        active_sources = {name: read_tool(current_dir / name) for name in TOOL_FILES}
     entries = {name: read_tool(lib / name) for name in TOOL_FILES}
     before = dict(entries)
     for name, body in entries.items():
         if body == TOOL_LOADER:
             if not active:
-                raise ValueError("Отсутствует указатель версии утилит SetupVPS")
-            before[name] = read_tool(lib / active.decode("ascii").strip() / name)
+                raise ValueError(tr(
+                    "Отсутствует указатель версии утилит SetupVPS",
+                    "The SetupVPS tool release pointer is missing",
+                ))
+            before[name] = active_sources[name]
 
     wrappers = {}
-    missing_commands = []
+    new_wrappers = {}
     for command_name, module in TOOL_COMMANDS.items():
         path = sbin / command_name
         body = read_tool(path)
-        if body is None:
-            missing_commands.append(module)
         wrapper = tool_wrapper(module)
         if body is not None and body != wrapper:
             # The first installer delivered vps-port as a standalone Python script.
@@ -316,51 +519,78 @@ def update_tool_files(assets, *, system_root=Path("/")):
             ):
                 before[module] = body
             else:
-                raise ValueError(f"Файл {path} отличается от команды SetupVPS")
-        if body != wrapper or (os.name == "posix" and not os.access(path, os.X_OK)):
+                raise ValueError(tr(
+                    "Файл {path} отличается от команды SetupVPS",
+                    "{path} differs from the SetupVPS command",
+                ).format(path=path))
+        if body is None:
+            new_wrappers[path] = wrapper
+        elif body != wrapper or (os.name == "posix" and not os.access(path, os.X_OK)):
             wrappers[path] = wrapper
 
     before_hashes = tool_hashes(before)
-    before_hashes.update(dict.fromkeys(missing_commands))
+    before_hashes.update({TOOL_COMMANDS[path.name]: None for path in new_wrappers})
     event(tools_before=before_hashes)
     check_tool_requirements(system_root)
     installed = before
-    if before != wanted or wrappers:
+    if before != wanted or wrappers or new_wrappers:
         lib.mkdir(parents=True, exist_ok=True, mode=0o755)
         next_release = stage_tools(lib, wanted)
-        previous_release = stage_tools(lib, before)
         # An interrupted migration still resolves every existing command to its old source.
-        if active != previous_release:
-            atomic(pointer, previous_release, 0o644)
+        if not active or before != active_sources:
+            atomic(pointer, stage_tools(lib, before), 0o644)
         for name in TOOL_FILES:
             if entries[name] != TOOL_LOADER:
                 atomic(lib / name, TOOL_LOADER, 0o644)
         for path, wrapper in wrappers.items():
             atomic(path, wrapper, 0o755)
         atomic(pointer, next_release, 0o644)
+        # A newly introduced command requires a module absent from older releases.
+        for path, wrapper in new_wrappers.items():
+            atomic(path, wrapper, 0o755)
         current_dir = lib / pointer.read_text(encoding="ascii").strip()
         installed = {name: read_tool(current_dir / name) for name in TOOL_FILES}
         if installed != wanted:
-            raise ValueError("Не удалось сверить установленные версии утилит")
+            raise ValueError(tr(
+                "Не удалось сверить установленные версии утилит",
+                "Could not verify the installed tool versions",
+            ))
+    if desktop_access is not None:
+        install_desktop_access(*desktop_access, system_root=system_root)
     event(tools_after=tool_hashes(installed))
 
 
-def update_server_tools(request):
+def update_server_tools(request, *, system_root=Path("/")):
     import fcntl
 
     installation = str(uuid.UUID(request["installation"]))
     if os.geteuid() != 0:
-        raise ValueError("Для обновления утилит нужны права root")
-    with (DATA / "install.lock").open("r+b") as handle:
+        raise ValueError(tr(
+            "Для обновления утилит нужны права root",
+            "Updating the tools requires root privileges",
+        ))
+    data = system_root / DATA.relative_to("/")
+    with (data / "install.lock").open("r+b") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError("На VPS уже работает мастер или команда SetupVPS") from None
-        if ((DATA / "installation").read_text().strip() != installation
-                or Path("/etc/setup-vps-install-id").read_text().strip() != installation
-                or (DATA / "username").read_text().strip() != request["username"]):
-            raise ValueError("Не подтверждены завершённая установка и её пользователь")
-        update_tool_files(request["tools"])
+            raise ValueError(tr(
+                "На VPS уже работает мастер или команда SetupVPS",
+                "A SetupVPS installer or command is already running on the VPS",
+            )) from None
+        if ((data / "installation").read_text().strip() != installation
+                or (system_root / "etc/setup-vps-install-id").read_text().strip() != installation
+                or (data / "username").read_text().strip() != request["username"]):
+            raise ValueError(tr(
+                "Не подтверждены завершённая установка и её пользователь",
+                "Could not verify the completed installation and its user",
+            ))
+        access = None
+        if "desktop_access_key" in request:
+            key = request["desktop_access_key"]
+            validate_desktop_key(key)
+            access = (request["username"], key)
+        update_tool_files(request["tools"], system_root=system_root, desktop_access=access)
 
 
 def compose_project(cli, folder, name):
@@ -381,7 +611,10 @@ def compose_project(cli, folder, name):
 
 def compose_args(*args):
     if not COMPOSE_CLI:
-        raise RuntimeError("Команда Docker Compose ещё не определена")
+        raise RuntimeError(tr(
+            "Команда Docker Compose ещё не определена",
+            "The Docker Compose command has not been determined yet",
+        ))
     return (*compose_project(COMPOSE_CLI, PROJECT, "3x-ui"), *args)
 
 
@@ -405,12 +638,18 @@ def assigned_ports(path, initial, vpn_port=None):
     if path.exists():
         ports = json.loads(path.read_text())
         if not valid_server_ports(ports, initial):
-            raise ValueError("Invalid saved port configuration")
+            raise ValueError(tr("Некорректная сохранённая конфигурация портов", "Invalid saved port configuration"))
         if vpn_port is not None and ports["inbound"] != vpn_port:
-            raise ValueError(f"На VPS уже сохранён порт VPN {ports['inbound']}/tcp.")
+            raise ValueError(tr(
+                "На VPS уже сохранён порт VPN {inbound}/tcp.",
+                "VPN port {inbound}/tcp was already saved on the VPS.",
+            ).format(inbound=ports['inbound']))
         return ports
     if vpn_port == SUBSCRIPTION_PORT:
-        raise ValueError(f"{vpn_port}/tcp уже используется для подписок 3x-ui.")
+        raise ValueError(tr(
+            "{vpn_port}/tcp уже используется для подписок 3x-ui.",
+            "3x-ui subscriptions already use {vpn_port}/tcp.",
+        ).format(vpn_port=vpn_port))
     # Prefer ports below the Linux ephemeral range. Reject existing IPv4 or IPv6 listeners.
     ports = {}
     for role in ("inbound", "ssh", "panel"):
@@ -445,15 +684,21 @@ def assigned_ports(path, initial, vpn_port=None):
             break
         else:
             if fixed:
-                raise ValueError(f"Не удалось занять порт VPN {vpn_port}/tcp.")
-            raise RuntimeError("Cannot allocate a free TCP port for " + role)
+                raise ValueError(tr(
+                    "Не удалось занять порт VPN {vpn_port}/tcp.",
+                    "Could not reserve VPN port {vpn_port}/tcp.",
+                ).format(vpn_port=vpn_port))
+            raise RuntimeError(tr(
+                "Не удалось выделить свободный TCP-порт для {role}",
+                "Cannot allocate a free TCP port for {role}",
+            ).format(role={"inbound": "VPN", "ssh": "SSH", "panel": tr("панели", "the panel")}[role]))
     atomic(path, json.dumps(ports))
     return ports
 
 
 def normalize_panel_path(path):
     if not isinstance(path, str) or not path:
-        raise ValueError("Не указан путь панели 3x-ui.")
+        raise ValueError(tr("Не указан путь панели 3x-ui.", "No 3x-ui panel path was provided."))
     if path == "/":
         return path
     # Decode per segment so an encoded slash cannot become a path separator.
@@ -463,8 +708,12 @@ def normalize_panel_path(path):
         for segment in segments
     ):
         raise ValueError(
-            "Некорректный путь панели 3x-ui. Используйте латинские буквы, цифры, -, _, . и ~. "
-            "Разделяйте сегменты одним /, исключите сегменты . и .."
+            tr(
+                "Некорректный путь панели 3x-ui. Используйте латинские буквы, цифры, -, _, . и ~. "
+                "Разделяйте сегменты одним /, исключите сегменты . и ..",
+                "Invalid 3x-ui panel path. Use Latin letters, digits, -, _, . and ~. Separate segments "
+                "with one / and avoid . or .. segments.",
+            )
         )
     return "/" + "/".join(segments) + "/"
 
@@ -526,7 +775,10 @@ def physical_memory():
         match = re.fullmatch(r"MemTotal:\s+(\d+)\s+kB", line)
         if match:
             return int(match[1]) * 1024
-    raise RuntimeError("Не удалось определить объём ОЗУ по /proc/meminfo.")
+    raise RuntimeError(tr(
+        "Не удалось определить объём ОЗУ по /proc/meminfo.",
+        "Could not determine the amount of RAM from /proc/meminfo.",
+    ))
 
 
 def cgroup_memory_limits():
@@ -585,7 +837,10 @@ def active_swaps():
 def owned_swap_name(record):
     name = record.get("path", "/swapfile")  # Older journals only stored the inode.
     if name not in SWAP_PATHS:
-        raise RuntimeError("Неизвестный путь в журнале временного swap.")
+        raise RuntimeError(tr(
+            "Неизвестный путь в журнале временного swap.",
+            "Unrecognized path in the temporary swap journal.",
+        ))
     return name
 
 
@@ -594,11 +849,14 @@ def swap_anchor(record, path):
     if token is None:
         return None
     if not re.fullmatch("[0-9a-f]{32}", token):
-        raise RuntimeError("Повреждён журнал временного swap.")
+        raise RuntimeError(tr("Повреждён журнал временного swap.", "The temporary swap journal is damaged."))
     anchor = path.parent / (".setup-vps-swap-" + token)
     if anchor.is_symlink() or (anchor.exists() and
             (not anchor.is_file() or ("inode" in record and record["inode"] != anchor.stat().st_ino))):
-        raise RuntimeError(f"Изменена контрольная ссылка временного swap: {anchor}.")
+        raise RuntimeError(tr(
+            "Изменена контрольная ссылка временного swap: {anchor}.",
+            "The temporary swap verification link has changed: {anchor}.",
+        ).format(anchor=anchor))
     return anchor
 
 
@@ -612,7 +870,10 @@ def check_swap_owner(record, path):
             st = path.stat()
             if record.get("id") == [st.st_dev, st.st_ino]:
                 return  # A journal from before the persistent hard link was introduced.
-    raise RuntimeError(f"Изменён временный swap-файл {path}. Проверьте его владельца.")
+    raise RuntimeError(tr(
+        "Изменён временный swap-файл {path}. Проверьте его владельца.",
+        "The temporary swap file {path} has changed. Check its owner.",
+    ).format(path=path))
 
 
 def planned_swap():
@@ -630,7 +891,10 @@ def planned_swap():
     if own is None and ram >= BUILD_RAM_WITHOUT_SWAP:
         return
     if ram < BUILD_RAM_WITHOUT_SWAP and min(swap_limit, combined_limit - ram) < minimum:
-        raise RuntimeError("Для сборки с ОЗУ меньше 4 ГиБ лимит swap в cgroup должен быть не меньше 2 ГиБ.")
+        raise RuntimeError(tr(
+            "Для сборки с ОЗУ меньше 4 ГиБ лимит swap в cgroup должен быть не меньше 2 ГиБ.",
+            "Building with less than 4 GiB of RAM requires a cgroup swap limit of at least 2 GiB.",
+        ))
     active = active_swaps()
     if own is not None:
         if path.exists() or path.is_symlink() or not own.get("anchor"):
@@ -649,9 +913,15 @@ def planned_swap():
             if name not in active and name not in reserved and not path.exists() and not path.is_symlink():
                 break
         else:
-            raise RuntimeError("Пути временного swap заняты. Предоставьте не менее 2 ГиБ активного swap.")
+            raise RuntimeError(tr(
+                "Пути временного swap заняты. Предоставьте не менее 2 ГиБ активного swap.",
+                "The temporary swap paths are already in use. Provide at least 2 GiB of active swap.",
+            ))
     if shutil.disk_usage(path.parent).free + allocated < SWAP_SIZE:
-        raise RuntimeError(f"Недостаточно места на {path.parent} для временного swap размером 2 ГиБ.")
+        raise RuntimeError(tr(
+            "Недостаточно места на {parent} для временного swap размером 2 ГиБ.",
+            "Insufficient space on {parent} for 2 GiB of temporary swap.",
+        ).format(parent=path.parent))
     return name
 
 
@@ -664,7 +934,10 @@ def ensure_swap_names(marker, owned, path):
     anchor = swap_anchor(owned, path)
     if not anchor.exists():
         if "inode" in owned:
-            raise RuntimeError(f"Пропала контрольная ссылка временного swap: {anchor}.")
+            raise RuntimeError(tr(
+                "Пропала контрольная ссылка временного swap: {anchor}.",
+                "The temporary swap verification link is missing: {anchor}.",
+            ).format(anchor=anchor))
         if "id" in owned:
             check_swap_owner(owned, path)
             os.link(path, anchor)
@@ -719,7 +992,10 @@ def create_swap():
             check_swap_owner(owned, path)
             command("swapon", path)
         if active_swaps().get(name, 0) < SWAP_SIZE - mmap.PAGESIZE:
-            raise RuntimeError(f"Ядро не подтвердило 2 ГиБ активного swap в {name}.")
+            raise RuntimeError(tr(
+                "Ядро не подтвердило 2 ГиБ активного swap в {name}.",
+                "The kernel did not confirm 2 GiB of active swap in {name}.",
+            ).format(name=name))
         fstab = Path("/etc/fstab")
         swap_line = f"{name} none swap sw 0 0"
         content = fstab.read_text()
@@ -825,7 +1101,10 @@ def image_storage_dirs(default_snapshotter=None):
                 root = json.loads(value) if value.startswith('"') else value[1:-1]
         paths.append(root)
     if not all(isinstance(p, str) and p.startswith("/") for p in paths):
-        raise RuntimeError("Не удалось определить каталог данных Docker/containerd.")
+        raise RuntimeError(tr(
+            "Не удалось определить каталог данных Docker/containerd.",
+            "Could not determine the Docker/containerd data directory.",
+        ))
     return [Path(p) for p in paths]
 
 
@@ -840,7 +1119,10 @@ def build_space_requirements(default_snapshotter=None):
         folder = target
         while not folder.exists():
             if folder == folder.parent:
-                raise RuntimeError(f"Не удалось определить файловую систему для {target}.")
+                raise RuntimeError(tr(
+                    "Не удалось определить файловую систему для {target}.",
+                    "Could not identify the filesystem for {target}.",
+                ).format(target=target))
             folder = folder.parent
         # Subvolumes of one Btrfs filesystem can have different st_dev values.
         # Pseudo filesystems (e.g. overlay) may have no UUID.
@@ -855,12 +1137,19 @@ def check_build_space(requirements):
     for target, folder, required in requirements:
         free = shutil.disk_usage(folder).free
         if free < required:
-            raise RuntimeError(f"Недостаточно места для сборки на файловой системе {target}. "
-                               f"Требуется {required / 1024**3:g} ГиБ, свободно {free / 1024**3:.2f} ГиБ.")
+            raise RuntimeError(tr(
+                "Недостаточно места для сборки на файловой системе {target}. Требуется {required_gib:g} "
+                "ГиБ, свободно {free_gib:.2f} ГиБ.",
+                "Insufficient build space on the filesystem for {target}. Required: {required_gib:g} GiB. "
+                "Available: {free_gib:.2f} GiB.",
+            ).format(target=target, required_gib=required / 1024**3, free_gib=free / 1024**3))
 
 
 def preflight_build_resources(default_snapshotter=None):
-    event(progress="Проверка места для проекта и Docker, ОЗУ и активного swap")
+    event(progress=tr(
+        "Проверка места для проекта и Docker, ОЗУ и активного swap",
+        "Checking project and Docker disk space, RAM and active swap",
+    ))
     requirements = build_space_requirements(default_snapshotter)
     check_build_space(requirements)
     create_swap()
@@ -904,9 +1193,12 @@ def check_boot_space():
     required += max(16 * mib, required // 8)
     free = shutil.disk_usage(boot).free
     if free < required:
-        raise RuntimeError(f"Недостаточно места в /boot для обновления ядра или initramfs. "
-                           f"По плану APT нужно около {(required + mib - 1) // mib} МиБ, "
-                           f"свободно {free // mib} МиБ. Освободите место в /boot и повторите запуск.")
+        raise RuntimeError(tr(
+            "Недостаточно места в /boot для обновления ядра или initramfs. По плану APT нужно около "
+            "{required_mib} МиБ, свободно {free_mib} МиБ. Освободите место в /boot и повторите запуск.",
+            "Insufficient space in /boot for the kernel or initramfs update. APT needs about "
+            "{required_mib} MiB and {free_mib} MiB is available. Free up space in /boot and try again.",
+        ).format(required_mib=(required + mib - 1) // mib, free_mib=free // mib))
 
 
 def read_release(text):
@@ -921,14 +1213,20 @@ def read_release(text):
     version = fields.get("VERSION_ID", "?")
     if distro not in ("ubuntu", "debian"):
         raise RuntimeError(
-            f"Обнаружена ОС {distro} {version}. Поддерживаются Ubuntu и Debian с APT и systemd."
+            tr(
+                "Обнаружена ОС {distro} {version}. Поддерживаются Ubuntu и Debian с APT и systemd.",
+                "Detected {distro} {version}. SetupVPS supports Ubuntu and Debian with APT and systemd.",
+            ).format(distro=distro, version=version)
         )
     suite = (fields.get("UBUNTU_CODENAME") if distro == "ubuntu" else None) or fields.get(
         "VERSION_CODENAME", ""
     )
     if not re.fullmatch(r"[a-z][a-z0-9-]*", suite):
         raise RuntimeError(
-            f"{distro} {version}: в os-release отсутствует корректное кодовое имя выпуска"
+            tr(
+                "{distro} {version}: в os-release отсутствует корректное кодовое имя выпуска",
+                "{distro} {version}: os-release does not contain a valid release codename",
+            ).format(distro=distro, version=version)
         )
     return distro, version, suite
 
@@ -961,7 +1259,10 @@ def find_compose(template=None, *, check_engine=True):
             if major_version(version) < 2:
                 if major_version(version) == 1:
                     event(
-                        info=f"Обнаружен {' '.join(cli)} {version}. Для проекта нужен Compose 2 или новее."
+                        info=tr(
+                            "Обнаружен {command} {version}. Для проекта нужен Compose 2 или новее.",
+                            "Found {command} {version}. This project requires Compose 2 or later.",
+                        ).format(command=' '.join(cli), version=version)
                     )
                 continue
             if template is not None:
@@ -969,7 +1270,10 @@ def find_compose(template=None, *, check_engine=True):
                     compose_probe(cli, template, check_engine=check_engine)
                 except RuntimeError as exc:
                     event(
-                        info=f"{' '.join(cli)} {version}: проверка совместимости не прошла. {exc}"
+                        info=tr(
+                            "{command} {version}: проверка совместимости не прошла. {exc}",
+                            "{command} {version}: compatibility check failed. {exc}",
+                        ).format(command=' '.join(cli), version=version, exc=exc)
                     )
                     continue
             return cli, version
@@ -998,10 +1302,53 @@ def boot_id():
 
 
 def speedtest_version():
-    version = command("/usr/bin/speedtest", "--version", capture=True).splitlines()
+    version = command("/usr/bin/speedtest", "--version", capture=True, timeout=5).splitlines()
     if not version or "Speedtest by Ookla" not in version[0]:
-        raise RuntimeError("Команда /usr/bin/speedtest не подтвердила версию Ookla CLI")
+        raise RuntimeError(tr(
+            "Команда /usr/bin/speedtest не подтвердила версию Ookla CLI",
+            "/usr/bin/speedtest did not report the Ookla CLI version",
+        ))
     return version[0]
+
+
+# The workstation embeds these scripts before the user chooses a language. Select it on the VPS.
+SHELL_MESSAGE = r'''
+setupvps_message() {
+    if [ "${SETUPVPS_LANGUAGE:-ru}" = en ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
+'''
+
+# A first-boot oneshot can already be queued behind network-online while no package lock is held.
+FIRSTBOOT_WAIT_SH = SHELL_MESSAGE + r"""
+firstboot_jobs() {
+    systemctl list-jobs --no-pager --no-legend '*firstboot*.service' cloud-config.service cloud-final.service
+}
+jobs=$(firstboot_jobs) || exit 1
+if [ -n "$jobs" ]; then
+    setupvps_message 'Ожидание первичной настройки VPS.' 'Waiting for VPS first-boot setup.' >&2
+    printf '%s\n' "$jobs" >&2
+    while [ -n "$jobs" ]; do
+        sleep 2
+        jobs=$(firstboot_jobs) || exit 1
+    done
+fi
+""".strip()
+
+
+# Use the same BSD flock as debconf's File driver. Its database can be replaced while we wait.
+DEBCONF_WAIT = "perl -MFcntl=:flock -e " + shlex.quote(r"""
+for my $name (qw(config passwords templates)) {
+    my $path = "/var/cache/debconf/$name.dat";
+    open my $db, "<", $path or do { next if $!{ENOENT}; die "$path: $!\n"; };
+    next if flock($db, LOCK_EX | LOCK_NB);
+    redo if $!{EINTR};
+    die "$path: $!\n" unless $!{EWOULDBLOCK};
+    print STDERR (($ENV{SETUPVPS_LANGUAGE} // '') eq 'en'
+        ? "Waiting for debconf to release $path.\n" : "Ожидание освобождения $path (debconf).\n");
+    while (!flock($db, LOCK_EX)) { die "$path: $!\n" unless $!{EINTR}; }
+    redo;
+}
+""".strip())
 
 
 @contextlib.contextmanager
@@ -1009,6 +1356,12 @@ def apt_daily_session():
     """Share apt.systemd.daily's own lock while running a batch of package operations."""
     import fcntl
 
+    command("sh", "-ec", FIRSTBOOT_WAIT_SH, label=tr(
+        "Проверка очереди первичной настройки VPS",
+        "Checking the VPS first-boot job queue",
+    ))
+    # An existing debconf owner may still need APT to finish its own transaction.
+    command("sh", "-ec", DEBCONF_WAIT, label=tr("Проверка блокировки debconf", "Checking the debconf lock"))
     setting = command("apt-config", "shell", "StateDir", "Dir::State/d", capture=True)
     (assignment,) = shlex.split(setting)
     state_dir = Path(assignment.split("=", 1)[1])
@@ -1016,17 +1369,35 @@ def apt_daily_session():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            event(info=APT_DAILY_WAIT)
+            event(info=tr(APT_DAILY_WAIT, APT_DAILY_WAIT_EN))
             fcntl.flock(lock, fcntl.LOCK_EX)
-            event(info=APT_DAILY_READY)
+            event(info=tr(APT_DAILY_READY, APT_DAILY_READY_EN))
         yield
 
 
-def change_packages(*args, before_ssh=False):
+def download_apt_packages(*args):
+    retry_download(tr(
+        "Загрузка пакетов APT",
+        "Downloading APT packages",
+    ), command, "apt-get", "-o", "Acquire::Retries=0",
+                   "-o", "DPkg::Lock::Timeout=-1", "--download-only", *args, quiet=True)
+
+
+def change_packages(*args, before_ssh=False, local_deb=None):
+    if local_deb is not None:
+        args += (str(local_deb),)
     # Other package managers may also use dpkg independently of the daily service.
-    apt = ("apt-get", "-o", "DPkg::Lock::Timeout=-1")
+    download_apt_packages(*args)
+    # Recheck under APT's frontend lock, before preconfiguration, in case a new owner appeared.
+    apt = ("apt-get", "-o", "DPkg::Lock::Timeout=-1", "-o", "DPkg::Pre-Invoke::=" + DEBCONF_WAIT)
+    if local_deb is None:
+        # APT also needs its acquire step to hand a local .deb to dpkg.
+        apt += ("--no-download",)
     if before_ssh:
-        command("env", "NEEDRESTART_SUSPEND=1", *apt, *args, label="Установка пакетов до сохранения SSH")
+        command("env", "NEEDRESTART_SUSPEND=1", *apt, *args, label=tr(
+            "Установка пакетов до сохранения SSH",
+            "Installing packages before saving the SSH configuration",
+        ))
     else:
         command(*apt, *args)
 
@@ -1034,23 +1405,31 @@ def change_packages(*args, before_ssh=False):
 def install_before_ssh(*packages):
     # APT supplies the actual archives to this hook under its frontend lock, before dpkg.
     # An upgrade of an active nftables.service may reload the provider's entire ruleset.
-    guard = r'''import subprocess
+    guard = r'''import os
+import subprocess
 import sys
+
+def tr(russian, english):
+    return english if os.environ.get("SETUPVPS_LANGUAGE") == "en" else russian
 
 protected = ("nftables", "ufw", "iptables", "openssh-server")
 query = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\n", *protected],
                        text=True, capture_output=True)
 if query.returncode not in (0, 1):  # 1 also means that a requested package is absent.
-    sys.exit("Не удалось проверить состояние пакетов SSH и сетевого экрана.")
+    sys.exit(tr("Не удалось проверить состояние пакетов SSH и сетевого экрана.",
+                "Could not check the state of SSH and firewall packages."))
 states = dict(line.split() for line in query.stdout.splitlines())
 for name, state in states.items():
     if state not in ("not-installed", "config-files", "installed"):
-        sys.exit(f"До сохранения SSH требуется завершить настройку пакета {name} ({state}).")
+        sys.exit(tr("До сохранения SSH требуется завершить настройку пакета {name} ({state}).",
+                    "Finish configuring package {name} ({state}) before saving SSH.").format(name=name, state=state))
 for archive in sys.stdin:
     name = subprocess.check_output(["dpkg-deb", "-f", archive.rstrip("\n"), "Package"], text=True).strip()
     if states.get(name) == "installed" or (name == "nftables" and
             subprocess.run(["systemctl", "is-active", "--quiet", "nftables.service"]).returncode == 0):
-        sys.exit(f"До сохранения SSH и правил firewall APT требует изменить {name}. Проверьте пакет через консоль VPS.")
+        sys.exit(tr("До сохранения SSH и правил firewall APT требует изменить {name}. Проверьте пакет через консоль VPS.",
+                    "APT needs to change {name} before SSH and firewall settings are saved. "
+                    "Check the package in the VPS console.").format(name=name))
 '''
     hook = "/usr/bin/python3 -IB -c " + shlex.quote(guard)
     change_packages(
@@ -1069,13 +1448,15 @@ def speedtest_package(arch):
         if len(package) < limit and hashlib.sha256(package).hexdigest() == SPEEDTEST_HASH[arch]:
             return cache, package
     url = f"https://packagecloud.io/ookla/speedtest-cli/packages/ubuntu/jammy/{filename}/download.deb"
-    try:
-        with urlopen(url, timeout=60) as response:
-            package = response.read(limit)
-    except OSError as exc:
-        raise RuntimeError(f"Не удалось загрузить пакет Ookla Speedtest с packagecloud.io для {arch}: {exc}") from exc
+    package = fetch_bytes(url, limit, 60, tr(
+        "Загрузка пакета Ookla Speedtest с packagecloud.io для {arch}",
+        "Downloading the Ookla Speedtest package from packagecloud.io for {arch}",
+    ).format(arch=arch))
     if len(package) >= limit or hashlib.sha256(package).hexdigest() != SPEEDTEST_HASH[arch]:
-        raise RuntimeError("SHA-256 пакета Ookla Speedtest не совпадает с опубликованным издателем")
+        raise RuntimeError(tr(
+            "SHA-256 пакета Ookla Speedtest не совпадает с опубликованным издателем",
+            "The Ookla Speedtest package SHA-256 does not match the publisher's checksum",
+        ))
     atomic(cache, package)
     return cache, package
 
@@ -1092,8 +1473,26 @@ def install_speedtest(arch):
         deb = folder / cache.name
         deb.write_bytes(package)
         deb.chmod(0o644)
-        change_packages("-y", "--no-remove", "install", str(deb))
+        change_packages("-y", "--no-remove", "install", local_deb=deb)
     cache.unlink()
+
+
+@contextlib.contextmanager
+def optional_speedtest():
+    try:
+        yield
+    except Exception as exc:  # Only package-specific operations belong inside this boundary.
+        event(speedtest={"error": str(exc) or type(exc).__name__})
+
+
+def install_optional_speedtest(arch):
+    event(progress=tr(
+        "Установка и проверка Ookla Speedtest CLI",
+        "Installing and verifying the Ookla Speedtest CLI",
+    ))
+    with optional_speedtest():
+        install_speedtest(arch)
+        event(speedtest={"version": speedtest_version()})
 
 
 def wait_for_apt_lists(path):
@@ -1104,12 +1503,74 @@ def wait_for_apt_lists(path):
         fcntl.lockf(lock, fcntl.LOCK_SH)
 
 
+# The same check runs in the bootstrap shell when APT must install Python first.
+RESOLVED_SH = SHELL_MESSAGE + r"""
+conf=/etc/resolv.conf
+unit=systemd-resolved.service
+# -m follows relative links even when the service has not created /run/systemd/resolve yet.
+case "$(readlink -m "$conf")" in
+    /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf|\
+    /usr/lib/systemd/resolv.conf|/lib/systemd/resolv.conf) ;;
+    *)
+        grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.(53|54)([[:space:]#;]|$)' "$conf" 2>/dev/null || exit 0 ;;
+esac
+state=$(systemctl is-enabled "$unit" 2>/dev/null) || :
+action=
+case "$state" in
+    enabled|static|indirect|generated|alias)
+        if ! systemctl is-active --quiet "$unit"; then
+            systemctl start "$unit"
+            action=$(setupvps_message 'Служба DNS systemd-resolved запущена.' 'Started the systemd-resolved DNS service.')
+        fi ;;
+    masked|masked-runtime|not-found)
+        setupvps_message "Для DNS требуется $unit. systemctl сообщает «$state»." \
+            "DNS requires $unit. systemctl reports '$state'." >&2
+        exit 1 ;;
+    *)
+        systemctl enable --now "$unit"
+        action=$(setupvps_message 'Служба DNS systemd-resolved запущена, автозапуск включён.' \
+            'Started the systemd-resolved DNS service and enabled it at boot.') ;;
+esac
+if ! systemctl is-active --quiet "$unit"; then
+    setupvps_message "Служба $unit не запустилась." "$unit failed to start." >&2
+    exit 1
+fi
+if [ ! -s "$conf" ]; then
+    setupvps_message "Служба $unit активна, но файл $conf отсутствует или пуст." \
+        "$unit is active, but $conf is missing or empty." >&2
+    exit 1
+fi
+[ -z "$action" ] || echo "$action"
+""".strip()
+
+
+def ensure_resolved():
+    event(progress=tr(
+        "Проверка службы DNS перед обращением к APT",
+        "Checking the DNS service before contacting APT",
+    ))
+    action = command("sh", "-ec", RESOLVED_SH, capture=True, quiet=True, label=tr(
+        "Проверка systemd-resolved",
+        "Checking systemd-resolved",
+    ))
+    if action:
+        event(info=action)
+
+
 def update_apt_indexes(*options):
+    retry_download(tr("Обновление индексов APT", "Updating APT package indexes"), _update_apt_indexes, *options)
+
+
+def _update_apt_indexes(*options):
     # DPkg::Lock::Timeout does not cover APT's separate package-list lock.
     while True:
         try:
-            output = command("apt-get", *options, "update", quiet=True, capture=True)
+            output = command("apt-get", "-o", "Acquire::Retries=0", "-o", "APT::Update::Error-Mode=any",
+                             *options, "update", quiet=True, capture=True, combined_output=True)
             if output:
+                warnings = [line for line in output.splitlines() if line.startswith("W: Failed to fetch ")]
+                if warnings:
+                    raise RuntimeError("\n".join(warnings))
                 print(output, file=sys.stderr, flush=True)
             return
         except RuntimeError as exc:
@@ -1119,8 +1580,45 @@ def update_apt_indexes(*options):
                 text in lock[0] for text in ("held by process", "Resource temporarily unavailable")
             ):
                 raise
-            print(f"Waiting for cache lock: {lock.group()}", file=sys.stderr, flush=True)
+            print(tr("Ожидание блокировки APT: ", "Waiting for cache lock: ") + lock.group(),
+                  file=sys.stderr, flush=True)
             wait_for_apt_lists(lock[1])
+
+
+# Used by the Python bootstrap and the staged archive check. Keep result available
+# to their lock/404 handlers and report the wait before sleeping.
+APT_FETCH_SH = SHELL_MESSAGE + (r'''
+apt_fetch() {
+    retried= waiting=
+    while :; do
+        if result=$(apt-get -o Acquire::Retries=0 "$@" 2>&1); then
+            if ! printf '%s\n' "$result" | grep -Eq '^W: Failed to fetch '; then return 0; fi
+            status=100
+        else
+            status=$?
+        fi
+        case "$result" in
+            *'Could not get lock '*'held by process'*|*'Could not get lock '*'Resource temporarily unavailable'*)
+                if [ -z "$waiting" ]; then
+                    setupvps_message 'Ожидание блокировки APT: другой процесс обновляет списки пакетов' \
+                        'Waiting for cache lock: another APT process is updating package lists' >&2
+                fi
+                waiting=yes; sleep 2 || return $?; continue ;;
+        esac
+        if [ -n "$retried" ] || printf '%s\n' "$result" | grep -Eiq 'INVALID_TRANSFER' ||
+           ! printf '%s\n' "$result" | grep -Eiq 'TRANSIENT_TRANSFER'; then
+            return "$status"
+        fi
+        printf '%s\n' "$result" >&2
+        setupvps_message 'Загрузка APT. Повтор через RETRY_DELAY с (попытка 2 из 2).' \
+            'APT download. Retrying in RETRY_DELAY s (attempt 2 of 2).' >&2
+        sleep RETRY_DELAY || return $?
+        retried=yes
+    done
+}
+'''.replace("INVALID_TRANSFER", INVALID_TRANSFER)
+   .replace("TRANSIENT_TRANSFER", TRANSIENT_TRANSFER)
+   .replace("RETRY_DELAY", str(DOWNLOAD_RETRY_DELAY)))
 
 
 # perl-base is Essential on Debian, including cloud images without Python. The
@@ -1134,6 +1632,8 @@ use warnings;
 use Cwd qw(abs_path);
 use File::Basename qw(basename dirname);
 use File::Temp qw(tempdir tempfile);
+
+sub message { return ($ENV{SETUPVPS_LANGUAGE} // '') eq 'en' ? $_[1] : $_[0]; }
 
 my ($main, $parts, @download) = @ARGV;
 my $official = qr{(?:deb[.]debian[.]org/debian-security|security[.]debian[.]org(?:/debian-security)?)/?}i;
@@ -1194,16 +1694,22 @@ for my $path (@sources) {
     close $out or die $!;
     push @changes, [abs_path($path), $original, $new] if $new ne $original;
 }
-die "No active official bullseye-security source to recover\n" unless @changes;
-my @apt = ('apt-get', '-o', "Dir::Etc::sourcelist=$staged_main", '-o', "Dir::Etc::sourceparts=$stage/parts");
+die message("Нет действующего официального источника bullseye-security для восстановления.\n",
+            "No active official bullseye-security source to recover\n") unless @changes;
+my @apt = ('sh', '-c', <<'APT_DOWNLOAD', 'setup-vps-apt', '-o', "Dir::Etc::sourcelist=$staged_main", '-o', "Dir::Etc::sourceparts=$stage/parts");
+APT_FETCH_FUNCTION
+apt_fetch "$@"; status=$?; printf '%s\n' "$result"; exit "$status"
+APT_DOWNLOAD
 system(@apt, '-o', 'APT::Get::List-Cleanup=0', '-o', 'APT::Update::Error-Mode=any', 'update') == 0
-    or die "Debian archive index check failed\n";
+    or die message("Не удалось проверить индексы архива Debian.\n", "Debian archive index check failed\n");
 if (@download) {
-    system(@apt, @download) == 0 or die "Debian archive package download failed\n";
+    system(@apt, @download) == 0 or die message("Не удалось скачать пакеты из архива Debian.\n",
+                                                "Debian archive package download failed\n");
 }
 for my $change (@changes) {
     my ($path, $original, $new) = @$change;
-    die "APT source changed during verification: $path\n" unless read_source($path) eq $original;
+    die message("Источник APT изменился во время проверки: $path\n", "APT source changed during verification: $path\n")
+        unless read_source($path) eq $original;
     my ($fh, $tmp) = tempfile('.setup-vps-XXXXXXXX', DIR => dirname($path), UNLINK => 1);
     my @st = stat($path);
     print {$fh} $new or die $!;
@@ -1211,9 +1717,10 @@ for my $change (@changes) {
     chown $st[4], $st[5], $tmp or die "$tmp: $!";
     chmod $st[2] & 07777, $tmp or die "$tmp: $!";
     rename $tmp, $path or die "$path: $!";
-    print STDERR "Using the verified Debian archive for bullseye-security in $path\n";
+    print STDERR message("Используется проверенный архив Debian для bullseye-security в $path\n",
+                         "Using the verified Debian archive for bullseye-security in $path\n");
 }
-'''
+'''.replace("APT_FETCH_FUNCTION", APT_FETCH_SH)
 BULLSEYE_ARCHIVE_SH = (
     'eval "$(apt-config shell Main Dir::Etc::sourcelist/f Parts Dir::Etc::sourceparts/d)"\n'
     + "perl -e " + shlex.quote(BULLSEYE_ARCHIVE) + ' -- "$Main" "$Parts" "$@"'
@@ -1221,22 +1728,31 @@ BULLSEYE_ARCHIVE_SH = (
 
 
 def preflight_apt(distro, suite, *packages):
-    args = ("-o", "DPkg::Lock::Timeout=-1", "-y", "--download-only", *packages) if packages else ()
     try:
-        if args:
-            command("apt-get", *args, quiet=True)
+        if packages:
+            download_apt_packages("-y", *packages)
         else:
-            update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+            update_apt_indexes()
     except RuntimeError as exc:
         if (distro, suite) != ("debian", "bullseye") or not re.search(BULLSEYE_MIRROR_404, str(exc)):
             raise
-        event(progress="Проверка подписанного архива Debian для bullseye-security")
-        command("sh", "-ec", BULLSEYE_ARCHIVE_SH, "setup-vps", *args, label="Проверка архива Debian bullseye-security")
+        event(progress=tr(
+            "Проверка подписанного архива Debian для bullseye-security",
+            "Checking the signed Debian archive for bullseye-security",
+        ))
+        args = ("-o", "DPkg::Lock::Timeout=-1", "-y", "--download-only", *packages) if packages else ()
+        command("sh", "-ec", BULLSEYE_ARCHIVE_SH, "setup-vps", *args, label=tr(
+            "Проверка архива Debian bullseye-security",
+            "Checking the Debian bullseye-security archive",
+        ))
 
 
 def write_firewall_dropin(path, content):
     if path.is_symlink() or (path.exists() and path.read_bytes() != content.encode()):
-        raise RuntimeError(f"Проверьте существующие настройки systemd в {path}")
+        raise RuntimeError(tr(
+            "Проверьте существующие настройки systemd в {path}",
+            "Check the existing systemd settings in {path}",
+        ).format(path=path))
     if not path.exists():
         atomic(path, content, 0o644)
 
@@ -1268,7 +1784,10 @@ def protect_package_firewall():
         if not (unavailable or guarded) or state.get("Job") or state.get("ActiveState") in (
             "activating", "deactivating", "reloading",
         ):
-            raise RuntimeError("Не удалось защитить правила активной nftables.service перед обновлением пакетов")
+            raise RuntimeError(tr(
+                "Не удалось защитить правила активной nftables.service перед обновлением пакетов",
+                "Could not protect the active nftables.service rules before updating packages",
+            ))
         yield
     finally:
         if (not NFT_PACKAGE_GUARD.is_symlink() and NFT_PACKAGE_GUARD.is_file()
@@ -1277,46 +1796,62 @@ def protect_package_firewall():
         command("systemctl", "daemon-reload")
 
 
-def prepare_system(installation, arch):
+def prepare_system(installation, arch, *, speedtest=True):
     """Return the boot that must end, or None after a verified reboot."""
     current = boot_id()
-    if SYSTEM_UPDATE_RECORD.exists():
-        record = SYSTEM_UPDATE_RECORD.read_text().splitlines()
-        if len(record) != 2 or record[0] != installation:
-            raise ValueError("Запись об обновлении ОС принадлежит другой установке или повреждена")
-        before = str(uuid.UUID(record[1]))
-        if before != current:
-            event(info=speedtest_version())
-            event(system_ready=current)
-            return None
-        order_firewall_boot()
-        return current
     os.environ.update(
         DEBIAN_FRONTEND="noninteractive",
         NEEDRESTART_MODE="l",
         UCF_FORCE_CONFFOLD="1",
         APT_LISTCHANGES_FRONTEND="none",
     )
+    if SYSTEM_UPDATE_RECORD.exists():
+        record = SYSTEM_UPDATE_RECORD.read_text().splitlines()
+        if len(record) != 2 or record[0] != installation:
+            raise ValueError(tr(
+                "Запись об обновлении ОС принадлежит другой установке или повреждена",
+                "The OS update record belongs to another installation or is damaged",
+            ))
+        before = str(uuid.UUID(record[1]))
+        if speedtest:
+            # Lock acquisition is optional here. Restoring the firewall guard must still succeed.
+            with contextlib.ExitStack() as locks, optional_speedtest():
+                if not installed("speedtest"):
+                    event(progress=tr(
+                        "Установка и проверка Ookla Speedtest CLI",
+                        "Installing and verifying the Ookla Speedtest CLI",
+                    ))
+                    locks.enter_context(protect_package_firewall())
+                    locks.enter_context(apt_daily_session())
+                    install_speedtest(arch)
+                event(speedtest={"version": speedtest_version()})
+        if before != current:
+            event(system_ready=current)
+            return None
+        order_firewall_boot()
+        return current
     with protect_package_firewall(), apt_daily_session():
-        event(progress="Обновление индексов APT")
-        update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+        event(progress=tr("Обновление индексов APT", "Updating APT package indexes"))
+        update_apt_indexes()
         check_boot_space()
-        event(progress="Обновление установленных пакетов ОС (apt upgrade)")
+        event(progress=tr(
+            "Обновление установленных пакетов ОС (apt upgrade)",
+            "Upgrading installed OS packages (apt upgrade)",
+        ))
         change_packages(
             "-o",
             "Dpkg::Options::=--force-confold",
             "-y",
             *OS_UPGRADE,
         )
-        event(progress="Установка и проверка Ookla Speedtest CLI")
-        install_speedtest(arch)
-    event(info=speedtest_version())
+        if speedtest:
+            install_optional_speedtest(arch)
     atomic(SYSTEM_UPDATE_RECORD, f"{installation}\n{current}\n", 0o644)
     return current
 
 
 def reboot_system(before, confirm):
-    event(progress="Проверка SSH перед перезагрузкой VPS")
+    event(progress=tr("Проверка SSH перед перезагрузкой VPS", "Checking SSH before rebooting the VPS"))
     port = json.loads((DATA / "ports.json").read_bytes())["ssh"]
     # After an OpenSSH upgrade ssh.socket can be listening before ssh.service creates its runtime directory.
     runtime = Path("/run/sshd")
@@ -1326,17 +1861,23 @@ def reboot_system(before, confirm):
         command("install", "-d", "-m", "0755", "-o", "root", "-g", "root", runtime)
     effective = command("/usr/sbin/sshd", "-T", capture=True)
     if {line for line in effective.splitlines() if line.startswith("port ")} != {f"port {port}"}:
-        raise RuntimeError(f"Порт sshd перед перезагрузкой не соответствует сохранённому порту {port}")
+        raise RuntimeError(tr(
+            "Порт sshd перед перезагрузкой не соответствует сохранённому порту {port}",
+            "The sshd port before reboot differs from the saved port {port}",
+        ).format(port=port))
     command("systemctl", "daemon-reload")
     validate_ssh_boot(port)
-    event(progress="Перезагрузка VPS после обновления ОС")
+    event(progress=tr("Перезагрузка VPS после обновления ОС", "Rebooting the VPS after the OS update"))
     event(reboot=before)
     if confirm and sys.stdin.buffer.readline().strip() != b"REBOOT OK":
-        raise RuntimeError("ПК не подтвердил сохранение состояния перед перезагрузкой")
+        raise RuntimeError(tr(
+            "ПК не подтвердил сохранение состояния перед перезагрузкой",
+            "The workstation did not confirm that it saved the state before reboot",
+        ))
     command("systemctl", "--no-block", "reboot")
 
 
-def update_installed(installation):
+def update_installed(installation, *, speedtest=True):
     """Run as root via su on a previously verified, key-only VPS."""
     import fcntl
 
@@ -1347,16 +1888,23 @@ def update_installed(installation):
         or (DATA / "installation").read_text().strip() != installation
         or Path("/etc/setup-vps-install-id").read_text().strip() != installation
     ):
-        raise ValueError("Идентификатор настроенного VPS или права root не подтверждены")
+        raise ValueError(tr(
+            "Идентификатор настроенного VPS или права root не подтверждены",
+            "Could not verify the configured VPS ID or root privileges",
+        ))
     os.environ.update(
         LC_ALL="C", PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     )
     with (DATA / "install.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         arch = command("dpkg", "--print-architecture", capture=True)
-        if arch not in SPEEDTEST_HASH:
-            raise RuntimeError(f"Архитектура {arch} не поддерживается")
-        before = prepare_system(installation, arch)
+        if arch not in ("amd64", "arm64"):
+            raise RuntimeError(tr(
+                "Архитектура {arch} не поддерживается",
+                "Unsupported architecture: {arch}",
+            ).format(arch=arch))
+        ensure_resolved()
+        before = prepare_system(installation, arch, speedtest=speedtest)
         if before:
             reboot_system(before, confirm=False)
 
@@ -1369,17 +1917,20 @@ def add_docker_repository(distro, suite, arch):
     if not installed("ca-certificates"):
         preflight_apt(distro, suite, "--no-upgrade", "--no-remove", "--no-install-recommends", "install", "ca-certificates")
         install_before_ssh("ca-certificates")
-    try:
-        with urlopen(Request(f"{base}/dists/{suite}/InRelease", method="HEAD"), timeout=20):
-            pass
-        with urlopen(f"{base}/gpg", timeout=20) as response:
-            key = response.read(65537)
-        if len(key) > 65536 or not key.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"):
-            raise RuntimeError("Некорректный открытый ключ репозитория Docker")
-    except (OSError, URLError) as exc:
-        raise RuntimeError(
-            f"Не удалось открыть официальный APT-репозиторий Docker для {distro}/{suite} ({arch}): {exc}"
-        ) from exc
+    fetch_bytes(Request(f"{base}/dists/{suite}/InRelease", method="HEAD"), 0, 20,
+                tr(
+                    "Проверка APT-репозитория Docker для {distro}/{suite} ({arch})",
+                    "Checking the Docker APT repository for {distro}/{suite} ({arch})",
+                ).format(distro=distro, suite=suite, arch=arch))
+    key = fetch_bytes(f"{base}/gpg", 65537, 20, tr(
+        "Загрузка открытого ключа репозитория Docker",
+        "Downloading the Docker repository public key",
+    ))
+    if len(key) > 65536 or not key.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"):
+        raise RuntimeError(tr(
+            "Некорректный открытый ключ репозитория Docker",
+            "Invalid Docker repository public key",
+        ))
     keyfile = Path("/etc/apt/keyrings/setup-vps-docker.asc")
     source = Path("/etc/apt/sources.list.d/setup-vps-docker.list")
     entry = f"deb [arch={arch} signed-by={keyfile}] {base} {suite} stable\n"
@@ -1388,7 +1939,10 @@ def add_docker_repository(distro, suite, arch):
         or keyfile.is_symlink()
         or (source.exists() and source.read_text() != entry)
     ):
-        raise RuntimeError(f"Неожиданная конфигурация APT в {source} или {keyfile}")
+        raise RuntimeError(tr(
+            "Неожиданная конфигурация APT в {source} или {keyfile}",
+            "Unexpected APT configuration in {source} or {keyfile}",
+        ).format(source=source, keyfile=keyfile))
     existing_source = source.exists()
     old_key = keyfile.read_bytes() if keyfile.exists() else None
     try:
@@ -1403,8 +1957,6 @@ def add_docker_repository(distro, suite, arch):
             "Dir::Etc::sourceparts=-",
             "-o",
             "APT::Get::List-Cleanup=0",
-            "-o",
-            "APT::Update::Error-Mode=any",
         )
     except (OSError, RuntimeError):
         if not existing_source:
@@ -1429,11 +1981,18 @@ def check_docker_replacements(plan, selected=(), engine=""):
     }
     extra = removed - expected
     if extra:
-        raise RuntimeError("APT предлагает удалить сторонние пакеты: " + ", ".join(sorted(extra)))
+        raise RuntimeError(tr(
+            "APT предлагает удалить сторонние пакеты: ",
+            "APT proposes removing third-party packages: ",
+        ) + ", ".join(sorted(extra)))
     if engine and (removed or "docker.io" in selected or "docker-ce" in selected):
         if command("docker", "ps", "-aq", capture=True):
             raise RuntimeError(
-                f"На VPS с Docker {engine} есть контейнеры. Для замены движка требуется чистый VPS."
+                tr(
+                    "На VPS с Docker {engine} есть контейнеры. Для замены движка требуется чистый VPS.",
+                    "This VPS with Docker {engine} has existing containers. Replacing the engine requires "
+                    "a fresh VPS.",
+                ).format(engine=engine)
             )
     return removed
 
@@ -1464,9 +2023,16 @@ def select_docker_packages(distro, suite, arch, template, *, start_service):
                 if match:
                     engine = match[1]
     elif binary and Path("/var/run/docker.sock").exists():
-        raise RuntimeError("Docker управляется вне docker.service. Требуется системный Docker на новом VPS.")
+        raise RuntimeError(tr(
+            "Docker управляется вне docker.service. Требуется системный Docker на новом VPS.",
+            "Docker is managed outside docker.service. This installation requires system Docker on a fresh "
+            "VPS.",
+        ))
     if engine:
-        event(info=f"Уже установлен Docker Engine {engine}")
+        event(info=tr(
+            "Уже установлен Docker Engine {engine}",
+            "Docker Engine {engine} is already installed",
+        ).format(engine=engine))
     # Even a client-side plugin probe must not activate an idle docker.socket.
     if not running:
         os.environ["DOCKER_HOST"] = "unix:///dev/null"
@@ -1510,11 +2076,18 @@ def docker_packages(distro, suite, arch, engine, cli, buildx):
         )
 
     if not have_official():
-        event(progress=f"Подключение официального репозитория Docker для {distro}/{suite} ({arch})")
+        event(progress=tr(
+            "Подключение официального репозитория Docker для {distro}/{suite} ({arch})",
+            "Configuring the official Docker repository for {distro}/{suite} ({arch})",
+        ).format(distro=distro, suite=suite, arch=arch))
         add_docker_repository(distro, suite, arch)
         if not have_official():
             raise RuntimeError(
-                f"Для {distro}/{suite} ({arch}) нет полного набора Docker Engine 28+, Compose и Buildx"
+                tr(
+                    "Для {distro}/{suite} ({arch}) нет полного набора Docker Engine 28+, Compose и Buildx",
+                    "Docker Engine 28+, Compose and Buildx are not all available for {distro}/{suite} "
+                    "({arch})",
+                ).format(distro=distro, suite=suite, arch=arch)
             )
     if has_engine and installed("docker-ce"):
         return [
@@ -1531,7 +2104,7 @@ def docker_packages(distro, suite, arch, engine, cli, buildx):
 def install_docker_packages(selected, engine):
     if not selected:
         return
-    event(progress="Установка пакетов Docker: " + ", ".join(selected))
+    event(progress=tr("Установка пакетов Docker: ", "Installing Docker packages: ") + ", ".join(selected))
     plan = command("apt-get", "-s", "install", *selected, capture=True)
     removed = check_docker_replacements(plan, selected, engine)
     change_packages("-yq", *([] if removed else ["--no-remove"]), "install", *selected)
@@ -1548,32 +2121,47 @@ def preflight_os_packages(distro, suite, arch=None, template=None):
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     preflight_apt(distro, suite)
     if distro == "ubuntu" and not all(apt_candidate(p) for p in ("fail2ban", "qrencode")):
-        event(progress="Подключение компонента universe в настроенных источниках Ubuntu")
+        event(progress=tr(
+            "Подключение компонента universe в настроенных источниках Ubuntu",
+            "Enabling the universe component in the configured Ubuntu sources",
+        ))
         if not shutil.which("add-apt-repository"):
             install_before_ssh("software-properties-common")
         command("add-apt-repository", "-y", "-n", "universe")
-        update_apt_indexes("-o", "APT::Update::Error-Mode=any")
+        update_apt_indexes()
         missing = [p for p in ("fail2ban", "qrencode") if not apt_candidate(p)]
         if missing:
-            raise RuntimeError(f"В источниках Ubuntu {suite} нет пакетов universe: {', '.join(missing)}")
+            raise RuntimeError(tr(
+                "В источниках Ubuntu {suite} нет пакетов universe: {packages}",
+                "The Ubuntu {suite} sources are missing these universe packages: {packages}",
+            ).format(suite=suite, packages=', '.join(missing)))
 
     if arch is None:
         arch = command("dpkg", "--print-architecture", capture=True)
     selected, engine, _ = select_docker_packages(distro, suite, arch, template, start_service=False)
     if distro == "ubuntu" and suite == "focal" and "docker-ce" in selected:
-        event(info=f"Ubuntu 20.04 использует архивный Docker CE {apt_candidate('docker-ce')} для focal.")
+        event(info=tr(
+            "Ubuntu 20.04 использует архивный Docker CE {version} для focal.",
+            "Ubuntu 20.04 uses the archived Docker CE {version} for focal.",
+        ).format(version=apt_candidate('docker-ce')))
     plan = command("apt-get", "-s", "install", *HOST_PACKAGES, *selected, capture=True)
     removed = check_docker_replacements(plan, selected, engine)
-    event(progress="Загрузка пакетов для обновления ОС до изменения SSH")
+    event(progress=tr(
+        "Загрузка пакетов для обновления ОС до изменения SSH",
+        "Downloading OS upgrade packages before changing SSH",
+    ))
     preflight_apt(distro, suite, *OS_UPGRADE)
-    event(progress="Загрузка пакетов для установки Docker и служб VPS")
+    event(progress=tr(
+        "Загрузка пакетов для установки Docker и служб VPS",
+        "Downloading packages for Docker and VPS services",
+    ))
     preflight_apt(distro, suite, *([] if removed else ["--no-remove"]), "install", *HOST_PACKAGES, *selected)
     for package in selected:
         if package in ("docker-ce", "docker.io"):
             return major_version(apt_candidate(package)) >= 29
 
 
-def packages(distro, suite, arch, template):
+def packages(distro, suite, arch, template, *, speedtest=False):
     global COMPOSE_CLI
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     update_apt_indexes("-q")
@@ -1591,7 +2179,11 @@ def packages(distro, suite, arch, template):
     engine = engine_version()
     if major_version(engine) < 28:
         raise RuntimeError(
-            f"Docker Engine {engine}: для публикации панели только на loopback требуется 28.0.0+"
+            tr(
+                "Docker Engine {engine}: для публикации панели только на loopback требуется 28.0.0+",
+                "Docker Engine {engine}: version 28.0.0 or later is required to publish the panel on "
+                "loopback only",
+            ).format(engine=engine)
         )
     verified = find_compose(template)
     if not verified and cli and selected:
@@ -1601,13 +2193,23 @@ def packages(distro, suite, arch, template):
             verified = find_compose(template)
     if not verified:
         raise RuntimeError(
-            "После установки не найдена рабочая команда docker compose или docker-compose версии 2+"
+            tr(
+                "После установки не найдена рабочая команда docker compose или docker-compose версии 2+",
+                "No working docker compose or docker-compose version 2 or later was found after "
+                "installation",
+            )
         )
     COMPOSE_CLI, version = verified
     command("docker", "buildx", "version", quiet=True)
     event(
-        info=f"Docker Engine {engine}, Compose {version}. Команда: {' '.join(COMPOSE_CLI)} --profile postgres up -d"
+        info=tr(
+            "Docker Engine {engine}, Compose {version}. Команда: {command} --profile postgres up -d",
+            "Docker Engine {engine}, Compose {version}. Command: {command} --profile postgres up -d",
+        ).format(engine=engine, version=version, command=' '.join(COMPOSE_CLI))
     )
+    # A failed optional .deb must not leave dpkg blocking a required installation.
+    if speedtest:
+        install_optional_speedtest(arch)
 
 
 BRIDGE_OPTION = "com.docker.network.bridge.name"
@@ -1620,7 +2222,10 @@ def stack_bridge():
     services = model["services"]
     networks = set(services["3xui"].get("networks") or ())
     if len(networks) != 1 or set(services["postgres"].get("networks") or ()) != networks:
-        raise RuntimeError(f"Для панели и PostgreSQL требуется общая сеть моста {INGRESS_BRIDGE}.")
+        raise RuntimeError(tr(
+            "Для панели и PostgreSQL требуется общая сеть моста {bridge}.",
+            "The panel and PostgreSQL require the shared bridge network {bridge}.",
+        ).format(bridge=INGRESS_BRIDGE))
     key = networks.pop()
     return key, model["networks"][key]
 
@@ -1635,7 +2240,10 @@ def prepare_stack_bridge(path):
             or set(network) - {"name", "driver", "ipam"}
             or network.get("driver", "bridge") != "bridge" or "# END SetupVPS VPN ports" not in original
             or re.search(r"(?m)^(?:['\"]?networks['\"]?\s*:|\.\.\.)", original)):
-        raise RuntimeError(f"Для VPN нужен Docker bridge {INGRESS_BRIDGE}. Проверьте networks в {path}.")
+        raise RuntimeError(tr(
+            "Для VPN нужен Docker bridge {bridge}. Проверьте networks в {path}.",
+            "The VPN requires Docker bridge {bridge}. Check the networks section in {path}.",
+        ).format(bridge=INGRESS_BRIDGE, path=path))
     # The first installer used Docker's implicit default network. Network driver options
     # are immutable. Migrate services to a separate network without deleting the old one.
     updated = (original.rstrip("\n") + "\n\nnetworks:\n  default:\n"
@@ -1646,7 +2254,10 @@ def prepare_stack_bridge(path):
         _, network = stack_bridge()
         if (network.get("name") != MIGRATED_NETWORK
                 or network.get("driver_opts", {}).get(BRIDGE_OPTION) != INGRESS_BRIDGE):
-            raise RuntimeError(f"Docker Compose не подтвердил мост {INGRESS_BRIDGE}.")
+            raise RuntimeError(tr(
+                "Docker Compose не подтвердил мост {bridge}.",
+                "Docker Compose did not confirm bridge {bridge}.",
+            ).format(bridge=INGRESS_BRIDGE))
     except BaseException:
         if path.read_text() == updated:
             atomic(path, original, path.stat().st_mode & 0o777)
@@ -1666,10 +2277,13 @@ def uses_ingress_bridge(container):
     return network.get("Driver") == "bridge" and (network.get("Options") or {}).get(BRIDGE_OPTION) == INGRESS_BRIDGE
 
 
-GITHUB_EGRESS = (
-    "Для VPS только с IPv6 проверьте исходящий IPv4, DNS64/NAT64 или HTTPS-прокси. "
-    "Для сборки доступ к GitHub потребуется также из Docker."
-)
+def github_egress():
+    return tr(
+        "Для VPS только с IPv6 проверьте исходящий IPv4, DNS64/NAT64 или HTTPS-прокси. "
+        "Для сборки доступ к GitHub потребуется также из Docker.",
+        "On an IPv6-only VPS, check outbound IPv4, DNS64/NAT64 or an HTTPS proxy. "
+        "The build also needs access to GitHub from Docker.",
+    )
 
 
 def panel_source():
@@ -1678,18 +2292,32 @@ def panel_source():
 
     def verify(path):
         if command("git", "-C", path, "rev-parse", "HEAD", capture=True) != COMMIT:
-            raise RuntimeError(f"Исходники в {path} отличаются от релиза {TAG}. Проверьте версию установки")
+            raise RuntimeError(tr(
+                "Исходники в {path} отличаются от релиза {tag}. Проверьте версию установки",
+                "The source in {path} differs from release {tag}. Check the installation version",
+            ).format(path=path, tag=TAG))
         if command("git", "-C", path, "diff", "--quiet", "HEAD", check=False):
-            raise RuntimeError("Tracked 3x-ui source files were modified")
+            raise RuntimeError(tr("Отслеживаемые исходные файлы 3x-ui изменены", "Tracked 3x-ui source files were modified"))
 
     if not src.exists():
         with tempfile.TemporaryDirectory(dir=PROJECT) as tmp:
-            checkout = Path(tmp) / "source"
-            try:
+            def clone():
+                # A failed Git process may leave a partially populated directory.
+                checkout = Path(tempfile.mkdtemp(dir=tmp)) / "source"
                 command("git", "clone", "--quiet", "--branch", TAG, "--depth", "1",
-                        "https://github.com/MHSanaei/3x-ui.git", checkout)
+                        "https://github.com/MHSanaei/3x-ui.git", checkout, quiet=True)
+                return checkout
+
+            try:
+                checkout = retry_download(tr(
+                    "Загрузка исходников 3x-ui",
+                    "Downloading the 3x-ui source",
+                ), clone)
             except RuntimeError as exc:
-                raise RuntimeError(f"Не удалось клонировать 3x-ui с github.com. {GITHUB_EGRESS}") from exc
+                raise RuntimeError(tr(
+                    "Не удалось клонировать 3x-ui с github.com: {exc}. {advice}",
+                    "Could not clone 3x-ui from github.com: {exc}. {advice}",
+                ).format(exc=exc, advice=github_egress())) from exc
             verify(checkout)
             checkout.rename(src)
     else:
@@ -1697,24 +2325,33 @@ def panel_source():
     return src
 
 
-def preflight_external_sources(arch):
+def preflight_external_sources(arch, *, speedtest=True):
     missing = [name for name in ("ca-certificates", "git") if not installed(name)]
     if missing:
         with apt_daily_session():
             install_before_ssh(*missing)
-    if not installed("speedtest"):
-        event(progress="Загрузка и проверка SHA-256 пакета Ookla Speedtest до изменения SSH")
-        speedtest_package(arch)
-    event(progress=f"Загрузка и проверка исходников 3x-ui {TAG} до изменения SSH")
+    if speedtest:
+        with optional_speedtest():
+            if not installed("speedtest"):
+                event(progress=tr(
+                    "Загрузка и проверка SHA-256 пакета Ookla Speedtest до изменения SSH",
+                    "Downloading and verifying the Ookla Speedtest package SHA-256 before changing SSH",
+                ))
+                speedtest_package(arch)
+    event(progress=tr(
+        "Загрузка и проверка исходников 3x-ui {tag} до изменения SSH",
+        "Downloading and verifying the 3x-ui {tag} source before changing SSH",
+    ).format(tag=TAG))
     panel_source()
     platform = {"amd64": "64", "arm64": "arm64-v8a"}[arch]
     url = f"https://github.com/XTLS/Xray-core/releases/download/v{XRAY_VERSION}/Xray-linux-{platform}.zip"
     try:
-        with urlopen(Request(url, headers={"Range": "bytes=0-0"}), timeout=30) as response:
-            if not response.read(1):
-                raise OSError("пустой ответ при загрузке Xray")
-    except OSError as exc:
-        raise RuntimeError(f"Не удалось скачать Xray с github.com для {arch}: {exc}. {GITHUB_EGRESS}") from exc
+        fetch_bytes(Request(url, headers={"Range": "bytes=0-0"}), 1, 30, tr(
+            "Загрузка Xray с github.com для {arch}",
+            "Downloading Xray from github.com for {arch}",
+        ).format(arch=arch))
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}. {github_egress()}") from exc
 
 
 def panel_dockerfile(upstream):
@@ -1722,24 +2359,13 @@ def panel_dockerfile(upstream):
     npm = b"\nRUN npm ci\n"
     go = b"RUN go build "
     if upstream.count(npm) != 1 or upstream.count(go) != 1:
-        raise RuntimeError("Unexpected build recipe in the pinned tag")
-    # A cache mount keeps verified downloads when npm or another parallel stage fails.
-    install = rb"""
-RUN --mount=type=cache,target=/root/.npm \
-    set -o pipefail; \
-    log=$(mktemp) || exit 1; \
-    npm ci --prefer-offline 2>&1 | tee "$log" || { \
-        status=$?; \
-        grep -Eq '^npm (error|ERR!) code (EIDLETIMEOUT|ETIMEDOUT|ECONNRESET|EAI_AGAIN)( |$)' "$log" || exit "$status"; \
-        echo 'Retrying npm ci after a registry connection error' >&2; \
-        npm ci --prefer-offline || exit $?; \
-    }; \
-    rm -f "$log"
-"""
+        raise RuntimeError(tr("В закреплённом теге изменился сценарий сборки", "Unexpected build recipe in the pinned tag"))
+    # BuildKit owns the retry budget for all stages; reuse npm's verified cache on its second build.
+    install = b"\nRUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --fetch-retries=0\n"
     return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")
 
 
-def stalled_build_layer(output, idle_seconds):
+def stalled_build_layer(output, idle_seconds, tail=None):
     # Only complete lines update a transfer. Reading chunks keeps a partial line from blocking the timer.
     progress = re.compile(r"^(#\d+ sha256:[0-9a-f]{64})\s+([\d.]+[a-zA-Z]+) / ([\d.]+[a-zA-Z]+) (\d+(?:\.\d+)?)s\b")
     layers = {}
@@ -1749,12 +2375,18 @@ def stalled_build_layer(output, idle_seconds):
     with selectors.DefaultSelector() as selector:
         selector.register(output, selectors.EVENT_READ)
         while True:
-            deadline, reason = output_deadline, "BuildKit перестал выводить сообщения"
+            deadline, reason = output_deadline, tr(
+                "BuildKit перестал выводить сообщения",
+                "BuildKit stopped producing output",
+            )
             for layer, (size, _, changed) in layers.items():
                 # BuildKit queues some layers at zero while another transfer makes progress.
                 since = max(changed, last_download) if size == "0B" else changed
                 if since + idle_seconds <= deadline:
-                    deadline, reason = since + idle_seconds, f"Остановилась загрузка слоя {layer}"
+                    deadline, reason = since + idle_seconds, tr(
+                        "Остановилась загрузка слоя {layer}",
+                        "Download stalled for layer {layer}",
+                    ).format(layer=layer)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return reason
@@ -1763,13 +2395,18 @@ def stalled_build_layer(output, idle_seconds):
             chunk = output.buffer.read1(65536)
             if not chunk:
                 if partial_line:
-                    print(partial_line.decode("utf8", errors="replace"), file=sys.stderr, flush=True)
+                    line = partial_line.decode("utf8", errors="replace")
+                    print(line, file=sys.stderr, flush=True)
+                    if tail is not None:
+                        tail.append(line[-1600:])
                 return None
             lines = (partial_line + chunk).split(b"\n")
             partial_line = lines.pop()
             for raw in lines:
                 line = raw.decode("utf8", errors="replace").rstrip("\r")
                 print(line, file=sys.stderr, flush=True)
+                if tail is not None:
+                    tail.append(line[-1600:])
                 now = time.monotonic()
                 # Give quiet compilation and layer exports more time than registry transfers.
                 output_deadline = now + BUILD_OUTPUT_TIMEOUT
@@ -1791,7 +2428,10 @@ def stalled_build_layer(output, idle_seconds):
                     if received != "0B":
                         last_download = now
                 elif seconds - first_elapsed >= idle_seconds:
-                    return f"Остановилась загрузка слоя {layer}"
+                    return tr(
+                        "Остановилась загрузка слоя {layer}",
+                        "Download stalled for layer {layer}",
+                    ).format(layer=layer)
 
 
 def stop_image_build(process):
@@ -1809,27 +2449,43 @@ def stop_image_build(process):
 def build_panel_image(*, no_cache):
     args = (*compose_project(COMPOSE_CLI, PROJECT, "3x-ui"), "build", *(["--no-cache"] if no_cache else []), "3xui")
     for idle_seconds in (180, 600):
+        tail = deque(maxlen=40)
         with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace", start_new_session=True,
                               env=dict(os.environ, BUILDKIT_PROGRESS="plain")) as process:
             try:
-                reason = stalled_build_layer(process.stdout, idle_seconds)
+                reason = stalled_build_layer(process.stdout, idle_seconds, tail)
                 if reason is None:
                     try:
                         code = process.wait(timeout=idle_seconds)
                     except subprocess.TimeoutExpired:
-                        reason = "Docker Compose закрыл поток вывода и не завершил сборку"
+                        reason = tr(
+                            "Docker Compose закрыл поток вывода и не завершил сборку",
+                            "Docker Compose closed its output stream without finishing the build",
+                        )
             except BaseException:
                 stop_image_build(process)
                 raise
             if reason is None:
-                if code:
-                    raise RuntimeError(f"Docker Compose не собрал 3x-ui (код {code})")
-                return
-            stop_image_build(process)
+                if not code:
+                    return
+                if not transient_transfer("\n".join(tail)):
+                    raise RuntimeError(tr(
+                        "Docker Compose не собрал 3x-ui (код {code})",
+                        "Docker Compose could not build 3x-ui (exit code {code})",
+                    ).format(code=code))
+                reason = tr(
+                    "Сетевая ошибка сборки Docker (код {code})",
+                    "Network error during the Docker build (exit code {code})",
+                ).format(code=code)
+            else:
+                stop_image_build(process)
         if idle_seconds == 180:
-            event(progress=f"{reason}. Повтор сборки")
-    raise RuntimeError(f"Повторная сборка Docker остановлена. {reason}.")
+            wait_download_retry(reason)
+    raise RuntimeError(tr(
+        "Повторная сборка Docker остановлена. {reason}.",
+        "The Docker build retry stopped. {reason}.",
+    ).format(reason=reason))
 
 
 def panel_image_versions_match():
@@ -1840,7 +2496,10 @@ def panel_image_versions_match():
     result = command("docker", "run", "--rm", "--pull=never", "--network", "none",
                      "--entrypoint", "/bin/sh", IMAGE, "-ec", probe, capture=True, quiet=True)
     if result not in ("ok", "mismatch"):
-        raise RuntimeError("Docker не вернул результат проверки версий 3x-ui и Xray")
+        raise RuntimeError(tr(
+            "Docker не вернул результат проверки версий 3x-ui и Xray",
+            "Docker did not return the 3x-ui and Xray version check results",
+        ))
     return result == "ok"
 
 
@@ -1856,7 +2515,7 @@ def build_stack(compose_yaml, state, ports):
     needs_build = not local_image or no_cache
     if needs_build:
         preflight_build_resources()
-    event(progress=f"Проверка исходников 3x-ui {TAG}")
+    event(progress=tr("Проверка исходников 3x-ui {tag}", "Verifying the 3x-ui {tag} source").format(tag=TAG))
     src = panel_source()
     atomic(PROJECT / "Dockerfile.setup", panel_dockerfile((src / "Dockerfile").read_bytes()))
     compose_file = PROJECT / "compose.yaml"
@@ -1867,24 +2526,31 @@ def build_stack(compose_yaml, state, ports):
     if not credentials.exists():
         atomic(credentials, env)
     if credentials.read_text() != env:
-        raise RuntimeError("Deployment environment differs from the saved installation")
-    event(progress="Проверка конфигурации Docker Compose")
+        raise RuntimeError(tr(
+            "Параметры развёртывания отличаются от сохранённых параметров установки",
+            "Deployment environment differs from the saved installation",
+        ))
+    event(progress=tr("Проверка конфигурации Docker Compose", "Validating the Docker Compose configuration"))
     migrating = prepare_stack_bridge(compose_file)
     if needs_build:
-        event(progress=f"Сборка Docker-образа 3x-ui {TAG}")
+        event(progress=tr(
+            "Сборка Docker-образа 3x-ui {tag}",
+            "Building the 3x-ui {tag} Docker image",
+        ).format(tag=TAG))
         built.unlink(missing_ok=True)
         build_panel_image(no_cache=no_cache)
         # A completed build can be checked again if Docker or the installer stops here.
         atomic(incomplete, COMMIT)
-        event(progress="Проверка версий в собранном образе")
+        event(progress=tr("Проверка версий в собранном образе", "Checking versions in the built image"))
         if not panel_image_versions_match():
-            raise RuntimeError(
-                "Incomplete built image; repeat the setup to rebuild without cached layers"
-            )
+            raise RuntimeError(tr(
+                "Образ собран не полностью. Повторите установку, чтобы пересобрать его без кэша слоёв",
+                "The built image is incomplete. Run setup again to rebuild without cached layers",
+            ))
     if needs_build or pending:
         atomic(built, COMMIT)
         incomplete.unlink(missing_ok=True)
-    event(progress="Удаление временного swap после сборки")
+    event(progress=tr("Удаление временного swap после сборки", "Removing temporary swap after the build"))
     remove_swap()
     start_panel(state, ports, migrating=migrating)
 
@@ -1892,7 +2558,10 @@ def build_stack(compose_yaml, state, ports):
 def wait_database():
     container = compose("ps", "-q", "postgres", capture=True)
     if not container:
-        raise RuntimeError("После запуска Compose контейнер PostgreSQL не работает")
+        raise RuntimeError(tr(
+            "После запуска Compose контейнер PostgreSQL не работает",
+            "The PostgreSQL container is not running after Compose startup",
+        ))
     deadline = time.monotonic() + 180
     while True:
         status = command(
@@ -1906,58 +2575,58 @@ def wait_database():
         if status == "running healthy":
             return
         if status not in ("created starting", "running starting") or time.monotonic() >= deadline:
-            raise RuntimeError(f"Проверка PostgreSQL: {status} (предел ожидания 180 с)")
+            raise RuntimeError(tr(
+                "Проверка PostgreSQL: {status} (предел ожидания 180 с)",
+                "Checking PostgreSQL: {status} (180 s timeout)",
+            ).format(status=status))
         time.sleep(2)
 
 
-def log_postgres_start(output):
-    """Forward Compose output and identify a registry timeout in its final diagnostic."""
-    pulling = False
+def log_image_pull(output):
+    """Forward progress; only the final diagnostic decides whether this pull can be retried."""
     last = ""
     for line in output:
         print(line, end="", file=sys.stderr, flush=True)
-        message = line.strip().lower()
-        if not message:
-            continue
-        last = message
-        if re.search(r"\bpulling\b", message):
-            pulling = True
-        elif message.endswith(" pulled") or message.startswith(("container ", "network ", "volume ",
-                                                                 "creating ", "recreating ", "starting ")):
-            pulling = False
-    # The daemon can report the registry request directly, without a Compose progress line.
-    registry_error = re.search(r'\b(?:get|head) "https?://[^"\s]+/v2/|\bfailed to (?:pull|resolve reference|'
-                               r'fetch (?:anonymous|oauth) token)\b|\bfailed to copy:.*\b(?:tcp|https?)\b', last)
-    if not (pulling or registry_error):
-        return False
-    if re.search(r"\b(?:i/o timeout|connection timed out|tls handshake timeout|timeout awaiting response headers|"
-                 r"client\.timeout exceeded|408 request timeout|504 gateway timeout)\b", last):
-        return True
-    # Unpacking a downloaded layer can also exceed a deadline. Require evidence of a transfer.
-    transfer = re.search(r'\b(?:tcp|udp|net/http|failed to resolve reference)\b|\b(?:get|head) "https?://', last)
-    return bool(transfer and re.search(r"\b(?:operation timed out|context deadline exceeded)\b", last))
+        if line.strip():
+            last = line.strip()[-1600:]
+    return last
 
 
-def start_database(*, recreate):
-    args = compose_args("up", "-d", *(["--force-recreate"] if recreate else []), "postgres")
+def pull_database_image():
+    args = compose_args("pull", "postgres")
     for attempt, minutes in enumerate((10, 60), 1):
-        event(progress=f"Загрузка образа и запуск PostgreSQL, попытка {attempt}/2 (до {minutes} мин)")
+        event(progress=tr(
+            "Загрузка образа PostgreSQL, попытка {attempt}/2 (до {minutes} мин)",
+            "Pulling the PostgreSQL image, attempt {attempt}/2 (up to {minutes} min)",
+        ).format(attempt=attempt, minutes=minutes))
         with subprocess.Popen(timeout_command(args, minutes * 60, kill_after=15), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace") as process:
             try:
-                pull_timeout = log_postgres_start(process.stdout)
+                detail = log_image_pull(process.stdout)
                 code = process.wait()
             except BaseException:
                 process.terminate()
                 raise
         if code == 0:
-            wait_database()
             return
-        # GNU timeout returns 124 on TERM, or SIGKILL if Compose ignored TERM.
-        if code not in (124, 137, -9) and not (code == 1 and pull_timeout):
-            raise RuntimeError(f"Docker Compose не запустил PostgreSQL (код {code})")
-    raise RuntimeError("Истекло время запуска PostgreSQL. Проверьте доступ VPS к реестру Docker и повторите установку.")
+        timed_out = code in (124, 137, -9)
+        if attempt == 2 or not (timed_out or (code == 1 and transient_transfer(detail))):
+            raise RuntimeError(tr(
+                "Не удалось загрузить образ PostgreSQL (код {code}). {detail}",
+                "Could not pull the PostgreSQL image (exit code {code}). {detail}",
+            ).format(code=code, detail=detail))
+        wait_download_retry(tr("Загрузка образа PostgreSQL", "Pulling the PostgreSQL image"))
+
+
+def start_database(*, recreate):
+    model = json.loads(compose("config", "--format", "json", capture=True))
+    image = model["services"]["postgres"]["image"]
+    if not command("docker", "image", "ls", "-q", image, capture=True):
+        pull_database_image()
+    event(progress=tr("Запуск PostgreSQL", "Starting PostgreSQL"))
+    compose("up", "-d", *(["--force-recreate"] if recreate else []), "postgres", timeout=600, kill_after=15)
+    wait_database()
 
 
 def start_panel(state, ports, *, migrating=False):
@@ -1972,7 +2641,10 @@ def start_panel(state, ports, *, migrating=False):
     start_database(recreate="postgres" in recreate)
     first = not (DATA / "panel-configured").exists()
     if first:
-        event(progress="Создание администратора 3x-ui в PostgreSQL")
+        event(progress=tr(
+            "Создание администратора 3x-ui в PostgreSQL",
+            "Creating the 3x-ui administrator in PostgreSQL",
+        ))
         # Keep the password out of Docker's stored command.
         set_admin = (
             'IFS= read -r pw && exec /app/x-ui setting -username "$1" -password "$pw" '
@@ -1995,36 +2667,54 @@ def start_panel(state, ports, *, migrating=False):
             data=(state["user_password"] + "\n").encode(),
             quiet=True,
         )
-    event(progress="Запуск контейнера 3x-ui и проверка версий")
+    event(progress=tr(
+        "Запуск контейнера 3x-ui и проверка версий",
+        "Starting the 3x-ui container and checking versions",
+    ))
     if "3xui" in recreate:
         compose("up", "-d", "--no-deps", "--force-recreate", "3xui")
     compose("up", "-d")
     if first:
         compose("restart", "3xui", quiet=True)
     if compose("exec", "-T", "3xui", "/app/x-ui", "-v", capture=True) != VERSION:
-        raise RuntimeError("Unexpected running 3x-ui version")
+        raise RuntimeError(tr("Версия запущенной 3x-ui отличается от ожидаемой", "Unexpected running 3x-ui version"))
     core = compose(
         "exec", "-T", "3xui", "/bin/sh", "-ec", "/app/bin/xray-linux-* version", capture=True
     )
     if not core.startswith(f"Xray {XRAY_VERSION} "):
-        raise RuntimeError(f"Проверка версии Xray {XRAY_VERSION} не прошла")
-    event(progress="Вход в веб-панель и проверка настроек")
+        raise RuntimeError(tr(
+            "Проверка версии Xray {version} не прошла",
+            "Xray {version} version check failed",
+        ).format(version=XRAY_VERSION))
+    event(progress=tr(
+        "Вход в веб-панель и проверка настроек",
+        "Signing in to the web panel and checking its settings",
+    ))
     panel = wait_panel(username, state["user_password"], ports["panel"], base_path)
     if first and configure_panel(panel, ports["panel"], base_path):
         compose("restart", "3xui", quiet=True)
         panel = wait_panel(username, state["user_password"], ports["panel"], base_path)
     if first:
-        event(progress="Настройка журналов Xray для защиты VPN-подключений")
+        event(progress=tr(
+            "Настройка журналов Xray для защиты VPN-подключений",
+            "Configuring Xray logs for VPN connection protection",
+        ))
         configure_access_log(panel)
     settings = panel.request("panel/api/setting/all", {})
     if any(
         settings.get(key) != value
         for key, value in panel_settings(ports["panel"], base_path).items()
     ):
-        raise RuntimeError("Panel configuration was not applied")
-    event(progress="Проверка администратора панели в PostgreSQL")
+        raise RuntimeError(tr("Настройки панели не применены", "Panel configuration was not applied"))
+    event(progress=tr(
+        "Проверка администратора панели в PostgreSQL",
+        "Checking the panel administrator in PostgreSQL",
+    ))
     check_database(username)
-    event(progress="Проверка журнала работающего Xray и правила Fail2ban")
+    event(progress=tr(
+        "Проверка журнала работающего Xray и правила Fail2ban",
+        "Checking the running Xray log and the Fail2ban rule",
+    ))
     verify_security()
     if first:
         atomic(DATA / "panel-configured", COMMIT)
@@ -2047,7 +2737,10 @@ def verify_security():
             pass
         time.sleep(1)
     else:
-        raise RuntimeError("Работающая конфигурация Xray не подтвердила пути журналов и полный IP")
+        raise RuntimeError(tr(
+            "Работающая конфигурация Xray не подтвердила пути журналов и полный IP",
+            "The running Xray configuration did not confirm the log paths and unmasked IP addresses",
+        ))
     compose("exec", "-T", "3xui", "fail2ban-client", "status", "setup-vps-auth", quiet=True)
 
 
@@ -2067,14 +2760,20 @@ def account(request):
         for g in grp.getgrall()
     ):
         raise RuntimeError(
-            f"{username}: требуется обычная учётная запись без административных групп"
+            tr(
+                "{username}: требуется обычная учётная запись без административных групп",
+                "{username}: a regular account without administrative groups is required",
+            ).format(username=username)
         )
     if any(g.gr_name == "users" for g in grp.getgrall()):
         command("usermod", "-aG", "users", username)
     ssh = Path(row.pw_dir) / ".ssh"
     auth = ssh / "authorized_keys"
     if ssh.is_symlink() or auth.is_symlink():
-        raise RuntimeError("Unexpected symlink in account SSH path")
+        raise RuntimeError(tr(
+            "В пути к настройкам SSH пользователя обнаружена посторонняя символьная ссылка",
+            "Unexpected symlink in account SSH path",
+        ))
     ssh.mkdir(exist_ok=True, mode=0o700)
     # This is a new managed account. Install exactly its intended login key.
     atomic(auth, request["pub"] + "\n")
@@ -2122,9 +2821,10 @@ def check_database(username):
         capture=True,
     )
     if result != f"xui:{username}":
-        raise RuntimeError(
-            "The PostgreSQL database does not contain the expected 3x-ui administrator"
-        )
+        raise RuntimeError(tr(
+            "В базе PostgreSQL отсутствует ожидаемый администратор 3x-ui",
+            "The PostgreSQL database does not contain the expected 3x-ui administrator",
+        ))
 
 
 def check_publications(ports):
@@ -2143,23 +2843,35 @@ def check_publications(ports):
     panel = str(ports["panel"])
     expected = [{"HostIp": "127.0.0.1", "HostPort": panel}]
     if bindings["3xui"].get(panel + "/tcp") != expected or any(bindings["postgres"].values()):
-        raise RuntimeError("Unexpected Docker publication of the panel or PostgreSQL")
+        raise RuntimeError(tr(
+            "Docker опубликовал посторонний порт панели или PostgreSQL",
+            "Unexpected Docker publication of the panel or PostgreSQL",
+        ))
     manifest = PROJECT / "security/ports/published"
     published = (
         manifest.read_text().splitlines() if manifest.is_file() else [f"{ports['inbound']}/tcp"]
     )
     actual = {key for key, rows in bindings["3xui"].items() if rows}
     if actual != set(published) | {panel + "/tcp"}:
-        raise RuntimeError("В 3x-ui обнаружены лишние или отсутствующие публикации Docker")
+        raise RuntimeError(tr(
+            "В 3x-ui обнаружены лишние или отсутствующие публикации Docker",
+            "Docker port mappings for 3x-ui are missing or unexpected",
+        ))
     for key in published:
         port = key.partition("/")[0]
         listeners = bindings["3xui"].get(key) or []
         if not listeners or not all(
             row["HostIp"] in ("0.0.0.0", "::") and row["HostPort"] == port for row in listeners
         ):
-            raise RuntimeError(f"Docker не подтвердил публикацию VPN-порта {key}")
+            raise RuntimeError(tr(
+                "Docker не подтвердил публикацию VPN-порта {key}",
+                "Docker did not confirm the VPN port mapping for {key}",
+            ).format(key=key))
     if not uses_ingress_bridge(containers["3xui"]):
-        raise RuntimeError(f"Работающий контейнер панели не подключён к мосту {INGRESS_BRIDGE}.")
+        raise RuntimeError(tr(
+            "Работающий контейнер панели не подключён к мосту {bridge}.",
+            "The running panel container is not connected to bridge {bridge}.",
+        ).format(bridge=INGRESS_BRIDGE))
 
 
 def report_ingress(ports):
@@ -2191,11 +2903,17 @@ def report_ingress(ports):
             for dest, mappings in (json.loads(row) or {}).items():
                 for mapping in mappings or ():
                     remember(mapping["HostIp"] or "*", mapping["HostPort"], dest.split("/")[1])
-    event(info="Разрешены входящие SSH/VPN: " + ", ".join(sorted(allowed)))
+    event(info=tr(
+        "Разрешены входящие SSH/VPN: ",
+        "Allowed incoming SSH/VPN ports: ",
+    ) + ", ".join(sorted(allowed)))
     blocked = sorted(observed - allowed - {"68/udp", "546/udp"})
     if blocked:
         event(
-            info="Дополнительные слушающие или опубликованные порты, закрытые firewall извне: "
+            info=tr(
+                "Дополнительные слушающие или опубликованные порты, закрытые firewall извне: ",
+                "Additional listening or published ports blocked by the firewall from outside: ",
+            )
             + ", ".join(blocked)
         )
 
@@ -2206,7 +2924,10 @@ def wait_key(port, hostkey, final):
         not select.select([sys.stdin.buffer], [], [], 135)[0]
         or sys.stdin.buffer.readline().strip() != b"OK"
     ):
-        raise RuntimeError("Workstation did not confirm a new key-only connection")
+        raise RuntimeError(tr(
+            "ПК не подтвердил новое SSH-подключение по ключу",
+            "The workstation did not confirm a new key-only connection",
+        ))
 
 
 def configure_fail2ban(ports):
@@ -2248,7 +2969,10 @@ def validate_sshd(conf, ssh_port, username):
             in ("kbdinteractiveauthentication", "challengeresponseauthentication")
         }
         if not expected <= lines or keyboard != {"no"}:
-            raise RuntimeError("Unexpected effective SSH authentication settings")
+            raise RuntimeError(tr(
+                "Фактические настройки аутентификации SSH отличаются от ожидаемых",
+                "Unexpected effective SSH authentication settings",
+            ))
 
 
 def ssh_config_text(auth_file, ssh_port, username):
@@ -2270,7 +2994,10 @@ def auth_rules():
         return AUTH_RULES + ("ChallengeResponseAuthentication no\n" if challenge else "")
     if challenge:
         return AUTH_RULES.replace("KbdInteractiveAuthentication", "ChallengeResponseAuthentication")
-    raise RuntimeError("sshd не сообщил параметр отключения клавиатурной аутентификации")
+    raise RuntimeError(tr(
+        "sshd не сообщил параметр отключения клавиатурной аутентификации",
+        "sshd did not report the setting for disabling keyboard-interactive authentication",
+    ))
 
 
 def probe_new_ssh(ports, hostkey, username):
@@ -2307,7 +3034,7 @@ def probe_new_ssh(ports, hostkey, username):
                 except OSError:
                     time.sleep(0.1)
             else:
-                raise RuntimeError("Temporary SSH listener did not start")
+                raise RuntimeError(tr("Временная служба SSH не запустилась", "The temporary SSH listener did not start"))
             wait_key(port, hostkey, final=False)
         finally:
             command("systemctl", "stop", unit + ".service", quiet=True, check=False)
@@ -2328,7 +3055,10 @@ def transaction_lock(folder, *, timeout=None):
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("Не удалось остановить предыдущее переключение доступа")
+                        raise RuntimeError(tr(
+                            "Не удалось остановить предыдущее переключение доступа",
+                            "Could not stop the previous access change",
+                        ))
                     time.sleep(0.1)
         yield
 
@@ -2349,11 +3079,17 @@ def validate_ssh_boot(port):
                             capture=True, check=False) for unit in ("ssh.service", "ssh.socket")}
     if not any(unit in boot_units and state in ("enabled", "static", "generated", "indirect")
                for unit, state in states.items()):
-        raise RuntimeError("Не подтверждён постоянный автозапуск ssh.service или ssh.socket")
+        raise RuntimeError(tr(
+            "Не подтверждён постоянный автозапуск ssh.service или ssh.socket",
+            "Could not verify that ssh.service or ssh.socket is enabled at boot",
+        ))
     if "ssh.socket" in boot_units and states["ssh.socket"] not in ("", "masked", "masked-runtime", "bad", "not-found"):
         listen = command("systemctl", "show", "-p", "Listen", "--value", "ssh.socket", capture=True)
         if set(listen.splitlines()) != {address + " (Stream)" for address in ssh_socket_addresses(port)}:
-            raise RuntimeError(f"Настройки ListenStream для ssh.socket не соответствуют SSH-порту {port}")
+            raise RuntimeError(tr(
+                "Настройки ListenStream для ssh.socket не соответствуют SSH-порту {port}",
+                "The ListenStream settings for ssh.socket do not match SSH port {port}",
+            ).format(port=port))
 
 
 def reload_ssh(socket_active, *, boot=False, timeout=None, verify_port=None):
@@ -2385,7 +3121,10 @@ def reload_ssh(socket_active, *, boot=False, timeout=None, verify_port=None):
         execute(*ctl, "restart", "ssh.socket")
         return
     if accept != "no":
-        raise RuntimeError("Не удалось определить параметр Accept для ssh.socket")
+        raise RuntimeError(tr(
+            "Не удалось определить параметр Accept для ssh.socket",
+            "Could not determine the Accept setting for ssh.socket",
+        ))
     service_active = (
         execute("systemctl", "is-active", "--quiet", "ssh.service", quiet=True, check=False) == 0
     )
@@ -2406,7 +3145,10 @@ def ssh_secured(installation):
     if not SSH_READY.exists():
         return False
     if SSH_READY.read_text().strip() != installation:
-        raise ValueError("Подтверждение SSH принадлежит другой установке")
+        raise ValueError(tr(
+            "Подтверждение SSH принадлежит другой установке",
+            "SSH confirmation belongs to another installation",
+        ))
     return True
 
 
@@ -2451,6 +3193,7 @@ def install_access_boot_unit(journal):
         "setup-vps-ingress.service ssh.socket ssh.service\n"
         f"ConditionPathExists={journal}\n\n"
         "[Service]\nType=oneshot\nTimeoutStartSec=4min\nTimeoutStopSec=5s\n"
+        f"Environment=SETUPVPS_LANGUAGE={get_language()}\n"
         f"ExecStart=/usr/bin/python3 -IB {journal.with_name('recover.py')} --restore-access-boot\n"
         "Restart=on-failure\nRestartSec=10s\n\n[Install]\nWantedBy=sysinit.target\n"
     )
@@ -2471,7 +3214,7 @@ def install_recovery_helpers(folder, request):
 def snapshot_ssh_files(originals, paths):
     for path in paths:
         if path.is_symlink():
-            raise RuntimeError("Unexpected symlink at " + str(path))
+            raise RuntimeError(tr("Обнаружена посторонняя символьная ссылка: ", "Unexpected symlink at ") + str(path))
         if str(path) not in originals:
             originals[str(path)] = (
                 [base64.b64encode(path.read_bytes()).decode(), path.stat().st_mode & 0o777]
@@ -2487,9 +3230,15 @@ def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
     recovery = folder / "recover.py"
     with transaction_lock(folder):
         if journal.exists():
-            raise RuntimeError("Предыдущее переключение доступа ещё не завершено")
+            raise RuntimeError(tr(
+                "Предыдущее переключение доступа ещё не завершено",
+                "The previous access change is still in progress",
+            ))
         if socket_active is None and not ssh_secured(request["state"]["installation"]):
-            raise RuntimeError("SSH уже был возвращён к исходной конфигурации")
+            raise RuntimeError(tr(
+                "SSH уже был возвращён к исходной конфигурации",
+                "SSH has already been restored to its original configuration",
+            ))
         originals = {}
         snapshot_ssh_files(originals, paths)
         install_recovery_helpers(folder, request)
@@ -2511,6 +3260,7 @@ def arm_access_rollback(request, paths=(), socket_active=None, shells=None):
                 "--on-active=4min", "--timer-property=AccuracySec=1s",
                 "--property=Restart=on-failure", "--property=RestartSec=10s",
                 "--property=RuntimeMaxSec=4min", "--property=TimeoutStopSec=5s",
+                "--setenv=SETUPVPS_LANGUAGE=" + get_language(),
                 "/usr/bin/python3", "-IB", recovery, "--restore-access", token,
             )
         except BaseException:
@@ -2527,7 +3277,10 @@ def access_step(token):
         journal = folder / "pending.json"
         record = json.loads(journal.read_bytes()) if journal.exists() else {}
         if record.get("id") != token or (folder / ("stopping-" + token)).exists():
-            raise RuntimeError("Проверка доступа истекла. Повторите установку со входа провайдера.")
+            raise RuntimeError(tr(
+                "Проверка доступа истекла. Повторите установку со входа провайдера.",
+                "Access verification expired. Restart the installation using the provider login.",
+            ))
         yield journal, record
 
 
@@ -2579,7 +3332,10 @@ def restore_access(token=None, *, boot=False, request=None):
     if token is not None and token != current:
         return
     if request is not None and pending["installation"] != request["state"]["installation"]:
-        raise RuntimeError("Журнал доступа принадлежит другой установке")
+        raise RuntimeError(tr(
+            "Журнал доступа принадлежит другой установке",
+            "The access journal belongs to another installation",
+        ))
     # Fence late launches before trying the lock held by a potentially stuck worker.
     # A delayed watchdog can only stop workers belonging to its own transaction.
     stopping = folder / ("stopping-" + current)
@@ -2628,12 +3384,13 @@ def run_access_change(token, action, **options):
         "--unit", f"setup-vps-change-{token}-{action}",
         "--property=RuntimeMaxSec=4min", "--property=TimeoutStopSec=5s",
         "--property=KillMode=control-group", "--setenv=LC_ALL=C", "--setenv=PATH=" + os.environ["PATH"],
+        "--setenv=SETUPVPS_LANGUAGE=" + get_language(),
         "--setenv=SSH_CONNECTION=" + os.environ.get("SSH_CONNECTION", ""),
         "/usr/bin/python3", "-IB", DATA / "access-rollback" / "recover.py",
         "--change-access", token, action, data=json.dumps(options).encode(), capture=True,
     )
     if completed != "OK":
-        raise RuntimeError("Этап переключения доступа прерван")
+        raise RuntimeError(tr("Этап переключения доступа прерван", "The access change was interrupted"))
 
 
 def apply_ssh_policy(journal, record, port, username, *, resume):
@@ -2682,7 +3439,10 @@ def change_access(token, action, options):
         elif action == "handoff":
             shadow = command("getent", "shadow", "root", capture=True, quiet=True).split(":")
             if len(shadow) != 9 or shadow[0] != "root":
-                raise RuntimeError("Не удалось подготовить откат учётной записи root")
+                raise RuntimeError(tr(
+                    "Не удалось подготовить откат учётной записи root",
+                    "Could not prepare rollback for the root account",
+                ))
             atomic(journal, json.dumps(dict(record, root_hash=shadow[1])))
             for user in cloud_shells(record):
                 command("usermod", "--shell", "/usr/sbin/nologin", user)
@@ -2697,7 +3457,7 @@ def change_access(token, action, options):
             command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
             command("/usr/bin/python3", "-IB", INGRESS, "--install")
         else:
-            raise ValueError("Неизвестный этап переключения доступа")
+            raise ValueError(tr("Неизвестный этап переключения доступа", "Unknown access configuration step"))
 
 
 def secure_ingress(request, ports, hostkey, *, install_assets):
@@ -2705,13 +3465,19 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
     if journal.exists():
         record = json.loads(journal.read_bytes())
         if record["installation"] != request["state"]["installation"]:
-            raise RuntimeError("Журнал доступа принадлежит другой установке")
+            raise RuntimeError(tr(
+                "Журнал доступа принадлежит другой установке",
+                "The access journal belongs to another installation",
+            ))
         token = record["id"]
         with access_step(token):
             # A resumed transition must use the current rollback code with its original snapshot.
             install_recovery_helpers(journal.parent, request)
             if not journal.with_name("firewall.json").is_file():
-                raise RuntimeError("Отсутствует исходный снимок firewall для незавершённого переключения SSH")
+                raise RuntimeError(tr(
+                    "Отсутствует исходный снимок firewall для незавершённого переключения SSH",
+                    "The original firewall snapshot is missing for the unfinished SSH change",
+                ))
             command("/usr/bin/python3", "-IB", journal.with_name("ingress.py"), "--snapshot", journal.parent,
                     timeout=10)
             install_access_boot_unit(journal)
@@ -2725,7 +3491,10 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
         if install_assets:
             run_access_change(token, "resume-ssh", port=ports["ssh"], username=request["state"]["username"])
         run_access_change(token, "firewall", ports=ports, assets=assets)
-        event(progress="Проверка нового входа по SSH с включённым firewall")
+        event(progress=tr(
+            "Проверка нового входа по SSH с включённым firewall",
+            "Testing a new SSH login with the firewall enabled",
+        ))
         wait_key(ports["ssh"], hostkey, final=True)
         with access_step(token) as (journal, _):
             finish_access_journal(journal)
@@ -2763,11 +3532,18 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
     token = arm_access_rollback(request, paths, active, shells)
     timer = "setup-vps-rollback-" + token + ".timer"
     try:
-        event(info="Откат SSH и firewall включён до проверки нового входа с ПК и при перезагрузке.")
+        event(info=tr(
+            "Откат SSH и firewall включён до проверки нового входа с ПК и при перезагрузке.",
+            "SSH and firewall rollback is armed until the workstation verifies the new login, including "
+            "across reboots.",
+        ))
         # A disabled UFW can already have user rules denying the new SSH port.
         run_access_change(token, "allow-ssh", port=ssh_port)
         probe_new_ssh(ports, hostkey, username)
-        event(progress="Применение и проверка нового sshd_config")
+        event(progress=tr(
+            "Применение и проверка нового sshd_config",
+            "Applying and checking the new sshd_config",
+        ))
         command("systemctl", "restart", timer)
         run_access_change(token, "switch-ssh", port=ssh_port, username=username)
         wait_key(ssh_port, hostkey, final=True)
@@ -2784,15 +3560,27 @@ def prepare_ssh(req, ports, provider_accounts):
     sealed = ssh_secured(req["state"]["installation"])
     if req.get("resume"):
         if not sealed:
-            raise RuntimeError("На VPS отсутствует подтверждение переключения SSH")
+            raise RuntimeError(tr(
+                "На VPS отсутствует подтверждение переключения SSH",
+                "SSH change confirmation is missing on the VPS",
+            ))
         return True
     if sealed:
-        raise RuntimeError("Продолжение установки требует входа выбранного пользователя по ключу")
+        raise RuntimeError(tr(
+            "Продолжение установки требует входа выбранного пользователя по ключу",
+            "To resume the installation, sign in as the selected user with the SSH key",
+        ))
     username = req["state"]["username"]
-    event(progress=f"Настройка учётной записи и публичного ключа {username}")
+    event(progress=tr(
+        "Настройка учётной записи и публичного ключа {username}",
+        "Configuring the account and public key for {username}",
+    ).format(username=username))
     account(req)
     hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
-    event(progress="Проверка нового SSH-ключа и подготовка отката доступа")
+    event(progress=tr(
+        "Проверка нового SSH-ключа и подготовка отката доступа",
+        "Checking the new SSH key and preparing access rollback",
+    ))
     ssh_switch(req, ports, hostkey, provider_accounts)
     # Close the provider session. All package installation uses a fresh key-only connection.
     return False
@@ -2803,7 +3591,10 @@ def deploy(req):
     import grp
     import pwd
 
-    event(progress="Проверка ОС, прав и идентификатора установки")
+    event(progress=tr(
+        "Проверка ОС, прав и идентификатора установки",
+        "Checking the OS, privileges and installation ID",
+    ))
     os.environ.update(
         PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C"
     )
@@ -2811,19 +3602,31 @@ def deploy(req):
     if not release.is_file():
         release = Path("/usr/lib/os-release")
     distro, version, suite = read_release(release.read_text())
-    event(info=f"Обнаружена ОС: {distro} {version} ({suite})")
+    event(info=tr(
+        "Обнаружена ОС: {distro} {version} ({suite})",
+        "Detected OS: {distro} {version} ({suite})",
+    ).format(distro=distro, version=version, suite=suite))
     if os.geteuid() != 0:
-        raise RuntimeError("Нужны права root или sudo без пароля для начальной учётной записи")
+        raise RuntimeError(tr(
+            "Нужны права root или sudo без пароля для начальной учётной записи",
+            "The initial account requires root access or passwordless sudo",
+        ))
     if not Path("/run/systemd/system").is_dir() or not all(
         shutil.which(name) for name in ("apt-get", "dpkg", "systemctl")
     ):
-        raise RuntimeError(f"{distro} {version}: нужны APT и работающий systemd")
+        raise RuntimeError(tr(
+            "{distro} {version}: нужны APT и работающий systemd",
+            "{distro} {version}: APT and a running systemd are required",
+        ).format(distro=distro, version=version))
     arch = command("dpkg", "--print-architecture", capture=True)
     if arch not in ("amd64", "arm64"):
         raise RuntimeError(
-            f"{distro} {version}: архитектура {arch}. Сборка поддерживает amd64 и arm64."
+            tr(
+                "{distro} {version}: архитектура {arch}. Сборка поддерживает amd64 и arm64.",
+                "{distro} {version} uses {arch}. The build supports amd64 and arm64.",
+            ).format(distro=distro, version=version, arch=arch)
         )
-    event(info=f"Архитектура VPS: {arch}")
+    event(info=tr("Архитектура VPS: {arch}", "VPS architecture: {arch}").format(arch=arch))
     os.umask(0o022)
     st = req["state"]
     username = st["username"]
@@ -2831,16 +3634,22 @@ def deploy(req):
         "root",
         req["bootstrap_user"],
     ):
-        raise ValueError("Недопустимое имя нового пользователя ОС и 3x-ui")
+        raise ValueError(tr(
+            "Недопустимое имя нового пользователя ОС и 3x-ui",
+            "Invalid name for the new OS and 3x-ui account",
+        ))
     if not re.fullmatch(
         r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}", req["pub"]
     ):
-        raise ValueError("Ожидается публичный SSH-ключ Ed25519, RSA или ECDSA")
+        raise ValueError(tr(
+            "Ожидается публичный SSH-ключ Ed25519, RSA или ECDSA",
+            "Expected an Ed25519, RSA or ECDSA public SSH key",
+        ))
     command("ssh-keygen", "-lf", "-", data=(req["pub"] + "\n").encode("ascii"), quiet=True)
     if not all(
         re.fullmatch(r"[A-Za-z0-9!@%+,._=\-]{36}", st[k]) for k in ("root", "user_password")
     ):
-        raise ValueError("Invalid credential format")
+        raise ValueError(tr("Некорректный формат учётных данных", "Invalid credential format"))
     provider_accounts = {distro, req["bootstrap_user"]} - {"root", username}
     humans = [
         p.pw_name
@@ -2851,24 +3660,34 @@ def deploy(req):
         and (p.pw_uid == 0 or p.pw_name not in provider_accounts)
     ]
     if humans:
-        raise RuntimeError("Extra interactive accounts on target: " + ", ".join(humans))
+        raise RuntimeError(tr("На VPS есть посторонние интерактивные учётные записи: ",
+                              "Extra interactive accounts on the VPS: ") + ", ".join(humans))
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (DATA / "install.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         owner = DATA / "installation"
         if owner.exists() and owner.read_text() != st["installation"]:
-            raise RuntimeError("This VPS belongs to a different installation")
+            raise RuntimeError(tr("Этот VPS принадлежит другой установке", "This VPS belongs to a different installation"))
         login_file = DATA / "username"
         if login_file.exists() and login_file.read_text() != username:
-            raise RuntimeError("Выбранный логин отличается от сохранённого на VPS")
+            raise RuntimeError(tr(
+                "Выбранный логин отличается от сохранённого на VPS",
+                "The selected login differs from the one saved on the VPS",
+            ))
         if not owner.exists():
             if PROJECT.exists():
-                raise RuntimeError("Existing deployment; use a fresh VPS")
+                raise RuntimeError(tr("Обнаружена существующая установка. Используйте чистый VPS",
+                                      "An existing deployment was found. Use a fresh VPS"))
             if any(p.pw_name == username for p in pwd.getpwall()) or any(
                 g.gr_name == username for g in grp.getgrall()
             ):
                 raise RuntimeError(
-                    f"Имя {username} уже занято пользователем или группой на VPS. Для новой установки выберите свободное имя."
+                    tr(
+                        "Имя {username} уже занято пользователем или группой на VPS. Для новой установки "
+                        "выберите свободное имя.",
+                        "A user or group named {username} already exists on the VPS. Choose an unused name "
+                        "for this installation.",
+                    ).format(username=username)
                 )
             atomic(owner, st["installation"])
         if not login_file.exists():
@@ -2877,15 +3696,19 @@ def deploy(req):
         ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"))
         event(ports=ports)
         if sys.stdin.buffer.readline().strip() != b"PORTS OK":
-            raise RuntimeError("Workstation did not save and confirm the ports")
+            raise RuntimeError(tr("ПК не подтвердил сохранение портов", "The workstation did not save and confirm the ports"))
         os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+        ensure_resolved()
         missing_firewall = {
             tool: package for tool, package in (("ufw", "ufw"), ("nft", "nftables")) if not shutil.which(tool)
         }
         if not req.get("resume") or missing_firewall:
             with apt_daily_session():
                 if not req.get("resume"):
-                    event(progress="Проверка доступности пакетов ОС до изменения SSH")
+                    event(progress=tr(
+                        "Проверка доступности пакетов ОС до изменения SSH",
+                        "Checking OS package availability before changing SSH",
+                    ))
                     default_snapshotter = preflight_os_packages(distro, suite, arch, req["compose_yaml"])
                     check_boot_space()
                 else:
@@ -2894,40 +3717,57 @@ def deploy(req):
                     install_before_ssh(*missing_firewall.values())
                     missing = [tool for tool in missing_firewall if not shutil.which(tool)]
                     if missing:
-                        raise RuntimeError("После установки APT отсутствуют команды firewall: " + ", ".join(missing))
+                        raise RuntimeError(tr(
+                            "После установки APT отсутствуют команды firewall: ",
+                            "Firewall commands missing after APT installation: ",
+                        ) + ", ".join(missing))
         if not req.get("resume"):
             preflight_build_resources(default_snapshotter)
-            preflight_external_sources(arch)
+            preflight_external_sources(arch, speedtest=req.get("speedtest", True))
         if not prepare_ssh(req, ports, provider_accounts):
             return
-        event(progress="Включение UFW и фильтра IPv4/IPv6 до публикаций Docker")
+        event(progress=tr(
+            "Включение UFW и фильтра IPv4/IPv6 до публикаций Docker",
+            "Enabling UFW and IPv4/IPv6 filtering before Docker publishes ports",
+        ))
         hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
         secure_ingress(req, ports, hostkey, install_assets=True)
         sys.path.insert(0, "/usr/local/libexec/setup-vps")
         atomic(DATA / "public-ip", str(ipaddress.ip_address(req["public_ip"])) + "\n")
-        before = prepare_system(st["installation"], arch)
+        before = prepare_system(st["installation"], arch, speedtest=False)
         if before:
             if req.get("expect_new_boot") == before:
                 raise RuntimeError(
-                    "Ядро VPS всё ещё в прежней загрузке. После перезагрузки повторите запуск мастера."
+                    tr(
+                        "Ядро VPS всё ещё в прежней загрузке. После перезагрузки повторите запуск мастера.",
+                        "The VPS is still running the previous boot. Run the installer again after the "
+                        "reboot.",
+                    )
                 )
             reboot_system(before, confirm=True)
             return
         with protect_package_firewall(), apt_daily_session():
-            event(progress="Установка пакетов, Docker и Docker Compose")
-            packages(distro, suite, arch, req["compose_yaml"])
-        event(progress="Настройка Fail2ban и ротации журналов")
+            event(progress=tr(
+                "Установка пакетов, Docker и Docker Compose",
+                "Installing packages, Docker and Docker Compose",
+            ))
+            packages(distro, suite, arch, req["compose_yaml"], speedtest=req.get("speedtest", True))
+        event(progress=tr("Настройка Fail2ban и ротации журналов", "Configuring Fail2ban and log rotation"))
         configure_fail2ban(ports)
         command("systemctl", "start", "setup-vps-xray-logrotate.service")
         command("systemctl", "enable", "--now", "setup-vps-xray-logrotate.timer")
         command("systemctl", "is-active", "--quiet", "setup-vps-xray-logrotate.timer")
         build_stack(req["compose_yaml"], st, ports)
-        event(progress="Сверка и восстановление правил firewall, проверка публикаций Docker")
+        event(progress=tr(
+            "Сверка и восстановление правил firewall, проверка публикаций Docker",
+            "Verifying and restoring firewall rules and checking Docker port mappings",
+        ))
         if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
             secure_ingress(req, ports, hostkey, install_assets=False)
         check_publications(ports)
         report_ingress(ports)
         validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
+        install_desktop_access(username, desktop_access_key(st["root"], st["installation"]))
         atomic(Path("/etc/setup-vps-install-id"), st["installation"] + "\n", 0o644)
         event(applied=True)
 
@@ -2943,8 +3783,13 @@ if __name__ == "__main__":
             print("OK", flush=True)
         elif len(sys.argv) == 3 and sys.argv[1] == "--restore-ssh":
             restore_ssh(DATA / "ssh-rollback", sys.argv[2])
-        elif len(sys.argv) == 3 and sys.argv[1] == "--update-installed":
-            update_installed(sys.argv[2])
+        elif len(sys.argv) >= 3 and sys.argv[1] == "--update-installed":
+            if sys.argv[3:] not in ([], ["--no-speedtest"]):
+                raise ValueError(tr(
+                    "Неизвестный параметр обновления настроенного VPS",
+                    "Unknown option for updating a configured VPS",
+                ))
+            update_installed(sys.argv[2], speedtest=not sys.argv[3:])
         else:
             deploy(json.loads(sys.stdin.buffer.readline()))
     except Exception as exc:  # noqa: BLE001 -- report every remote failure across the SSH protocol

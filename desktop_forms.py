@@ -1,0 +1,559 @@
+"""Qt forms for workstation setup and VPS management."""
+
+import base64
+import binascii
+import ipaddress
+from pathlib import Path
+
+from PySide6.QtCore import QRegularExpression, Qt, Signal
+from PySide6.QtGui import QPixmap, QRegularExpressionValidator
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+from provision import normalize_panel_path
+from setup_i18n import tr
+from setup_vps import LOGIN, MAX_DESCRIPTION_LENGTH, SAFE_ALIAS, normalize_description, validate_username
+
+
+def label(text="", role=None):
+    widget = QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    if role:
+        widget.setProperty("role", role)
+    return widget
+
+
+def button(text, name, action=None, primary=False):
+    widget = QPushButton(text)
+    widget.setObjectName(name)
+    if primary:
+        widget.setProperty("primary", True)
+    if action is not None:
+        widget.clicked.connect(action)
+    return widget
+
+
+def line(value="", hint="", secret=False):
+    widget = QLineEdit(str(value or ""))
+    widget.setPlaceholderText(hint)
+    if secret:
+        widget.setEchoMode(QLineEdit.EchoMode.Password)
+    return widget
+
+
+def port_entry(value=0, empty=None):
+    if empty is None:
+        empty = tr("Автоматически", "Automatic")
+    widget = QSpinBox()
+    widget.setRange(0 if empty else 1, 65535)
+    widget.setSpecialValueText(empty)
+    widget.setValue(value or 0)
+    return widget
+
+
+def fields():
+    form = QFormLayout()
+    form.setHorizontalSpacing(18)
+    form.setVerticalSpacing(10)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    return form
+
+
+class InstallForm(QWidget):
+    submitted = Signal(dict)
+
+    def __init__(self, profile=None, draft=None):
+        super().__init__()
+        self.profile = profile or {}
+        self.resume = bool(profile)
+        self.secured = bool(self.profile.get("ssh_secured"))
+        self.cutover = bool(self.profile.get("cutover") or self.profile.get("verified"))
+        options = dict(draft or {})
+        options.update(self.profile.get("desktop") or {})
+        for key in ("host", "alias", "description", "username", "panel_path", "vpn_port", "speedtest"):
+            if self.profile.get(key) is not None:
+                options[key] = self.profile[key]
+        ports = self.profile.get("ports") or {}
+        if ports.get("inbound"):
+            options["vpn_port"] = ports["inbound"]
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        resume_text = tr("Продолжить установку", "Resume installation")
+        title = resume_text if self.resume else tr("Настроить новый VPS", "Set up a new VPS")
+        layout.addWidget(label(title, "title"))
+        self.caption = label("", "muted")
+        layout.addWidget(self.caption)
+        self.steps = QStackedWidget()
+        layout.addWidget(self.steps)
+        self.message = label("", "error")
+        self.message.hide()
+        layout.addWidget(self.message)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        self.back = button(tr("Назад", "Back"), "previousStep", lambda: self.set_step(0))
+        actions.addWidget(self.back)
+        actions.addStretch()
+        self.next = button(tr("Далее", "Next"), "nextStep", self.advance, True)
+        start_text = resume_text if self.resume else tr("Начать установку", "Start installation")
+        self.start = button(start_text, "startInstall", self.submit, True)
+        actions.addWidget(self.next)
+        actions.addWidget(self.start)
+        layout.addStretch()
+
+        connection = QFrame()
+        connection.setProperty("card", True)
+        first = QVBoxLayout(connection)
+        first.setSpacing(14)
+        self.provider = fields()
+        first.addLayout(self.provider)
+        self.host = line(options.get("host"), "192.0.2.24")
+        self.alias = line(options.get("alias"), "my-vps")
+        self.description = line(options.get("description"), tr(
+            "Необязательно, до {limit} символов",
+            "Optional, up to {limit} characters"
+        ).format(limit=MAX_DESCRIPTION_LENGTH))
+        self.description.setValidator(QRegularExpressionValidator(
+            QRegularExpression(f".{{0,{MAX_DESCRIPTION_LENGTH}}}"), self.description
+        ))
+        self.host.setReadOnly(self.resume)
+        self.alias.setReadOnly(self.resume)
+        self.provider.addRow(tr("IP-адрес VPS *", "VPS IP address *"), self.host)
+        self.provider.addRow(tr("Алиас на этом ПК *", "Alias on this PC *"), self.alias)
+        self.provider.addRow(tr("Описание", "Description"), self.description)
+
+        self.bootstrap_user = line(options.get("bootstrap_user") or "root")
+        self.initial_port = port_entry(options.get("initial_port") or 22, empty="")
+        self.auth = QComboBox()
+        self.auth.addItem(tr("Пароль провайдера", "Provider password"), "password")
+        self.auth.addItem(tr("Файл SSH-ключа", "SSH key file"), "key")
+        self.auth.setCurrentIndex(1 if options.get("auth") == "key" else 0)
+        self.password = line(options.get("bootstrap_password"), secret=True)
+        key_field = QWidget()
+        key_layout = QHBoxLayout(key_field)
+        key_layout.setContentsMargins(0, 0, 0, 0)
+        self.key_path = line(options.get("bootstrap_key"), tr("Путь к закрытому ключу", "Path to private key"))
+        key_layout.addWidget(self.key_path, 1)
+        key_layout.addWidget(button(tr("Обзор…", "Browse…"), "browseKey", self.browse_key))
+        protected_hint = tr("Если ключ защищён", "If the key is protected")
+        self.provider_phrase = line(options.get("bootstrap_key_passphrase"), protected_hint, True)
+        self.provider.addRow(tr("Логин провайдера *", "Provider username *"), self.bootstrap_user)
+        self.provider.addRow(tr("Текущий SSH-порт *", "Current SSH port *"), self.initial_port)
+        self.provider.addRow(tr("Способ входа *", "Sign-in method *"), self.auth)
+        required = "" if self.cutover or self.secured else " *"
+        self.provider.addRow(tr("Пароль провайдера", "Provider password") + required, self.password)
+        self.provider.addRow(tr("Файл ключа", "Key file") + required, key_field)
+        self.provider.addRow(tr("Фраза ключа провайдера", "Provider key passphrase"), self.provider_phrase)
+        self.key_field = key_field
+        if self.secured:
+            for field in (self.bootstrap_user, self.initial_port, self.auth):
+                self.provider.setRowVisible(field, False)
+            first.addWidget(label(tr(
+                "Вход по новому SSH-ключу подтверждён. Мастер продолжит через сохранённый доступ.",
+                "The new SSH key has been verified. Setup will continue using the saved connection."
+            ), "hint"))
+        elif self.cutover:
+            first.addWidget(label(tr(
+                "Мастер сначала проверит новый ключ. Для запасного входа можно указать доступ провайдера.",
+                "Setup will check the new key first. You can enter the provider credentials as a fallback."
+            ), "hint"))
+        first.addWidget(label(tr("* Обязательное поле", "* Required field"), "muted"))
+        first.addStretch()
+        self.auth.currentIndexChanged.connect(self.show_auth)
+        self.show_auth()
+        self.steps.addWidget(connection)
+
+        settings = QFrame()
+        settings.setProperty("card", True)
+        second = QVBoxLayout(settings)
+        second.setSpacing(14)
+        account = fields()
+        second.addLayout(account)
+        self.username = line(options.get("username"), tr("Например, vpsuser", "For example, vpsuser"))
+        self.username.setReadOnly(self.resume)
+        phrase_hint = protected_hint if self.resume else tr("Необязательно", "Optional")
+        self.key_phrase = line(options.get("key_passphrase"), phrase_hint, True)
+        self.vpn_port = port_entry(options.get("vpn_port"))
+        self.vpn_port.setEnabled(not bool(ports.get("inbound")))
+        old_path_missing = self.resume and "panel_path" not in self.profile
+        path_hint = (tr("Путь из прежнего адреса панели", "Path from the previous panel URL") if old_path_missing
+                     else tr("Сгенерировать автоматически", "Generate automatically"))
+        self.panel_path = line(options.get("panel_path"), path_hint)
+        self.panel_path.setReadOnly(bool(self.profile.get("panel_path")))
+        account.addRow(tr("Логин ОС и 3x-ui *", "OS and 3x-ui username *"), self.username)
+        phrase_title = (tr("Фраза SSH-ключа VPS", "VPS SSH key passphrase") if self.resume
+                        else tr("Фраза нового SSH-ключа", "New SSH key passphrase"))
+        account.addRow(phrase_title, self.key_phrase)
+        account.addRow(tr("Первый VPN-порт, TCP", "First VPN port, TCP"), self.vpn_port)
+        account.addRow(tr("Путь панели 3x-ui", "3x-ui panel path") + (" *" if old_path_missing else ""), self.panel_path)
+        self.speedtest = QCheckBox(tr("Установить Ookla Speedtest на VPS", "Install Ookla Speedtest on the VPS"))
+        self.speedtest.setToolTip(
+            tr(
+                "Добавляет команду speedtest для проверки скорости соединения с самого VPS. Если установка "
+                "Speedtest не удастся, мастер продолжит настройку VPS.",
+                "Adds the speedtest command to measure the connection speed from the VPS. Setup will "
+                "continue if Speedtest cannot be installed."
+            )
+        )
+        self.speedtest.setChecked(bool(options.get("speedtest")))
+        second.addWidget(self.speedtest)
+        self.remember = QCheckBox(tr(
+            "Запомнить пароли и кодовые фразы на этом ПК",
+            "Remember passwords and passphrases on this PC"
+        ))
+        self.remember.setToolTip(
+            tr(
+                "<p>Windows сохранит в профиле этого VPS пароль провайдера или кодовую фразу его SSH-ключа, "
+                "а также фразу нового SSH-ключа. Данные зашифрованы для вашей учётной записи Windows в "
+                "файле <code>%USERPROFILE%\\.ssh\\vps-setup\\&lt;алиас&gt;.state</code>.</p><p>Если "
+                "установка прервётся, откройте тот же профиль и нажмите «Продолжить установку». Мастер "
+                "подставит сохранённые данные для входа. При следующих подключениях приложение также сможет "
+                "разблокировать новый ключ. В новом профиле с тем же IP поля заполняются заново.</p><p>При "
+                "снятой галочке вводите пароль или фразу, когда приложение их запросит. Созданные мастером "
+                "пароли root, пользователя ОС и панели, а также PostgreSQL сохраняются в профиле при любом "
+                "выборе.</p>",
+                "<p>Windows saves the provider password or SSH key passphrase and the new SSH key "
+                "passphrase in this VPS profile. The data is encrypted for your Windows account in "
+                "<code>%USERPROFILE%\\.ssh\\vps-setup\\&lt;alias&gt;.state</code>.</p><p>If setup is "
+                "interrupted, open the same profile and select “Resume installation”. Setup will fill in "
+                "the saved credentials and can unlock the new key for future connections. A new profile "
+                "with the same IP address needs its own credentials.</p><p>If you leave this box unchecked, "
+                "enter the password or passphrase when prompted. The profile always stores the passwords "
+                "generated for root, the OS and panel user, and PostgreSQL.</p>"
+            )
+        )
+        self.remember.setChecked(bool(options.get("remember")))
+        second.addWidget(self.remember)
+        second.addWidget(label(tr(
+            "При первом подключении мастер сохранит ключ сервера. Если сохранённый ключ изменится, "
+            "соединение остановится.",
+            "Setup saves the server's host key on the first connection. If the saved key changes, the "
+            "connection will stop."
+        ), "hint"))
+        second.addWidget(label(tr("* Обязательное поле", "* Required field"), "muted"))
+        second.addStretch()
+        self.steps.addWidget(settings)
+        self.set_step(0)
+
+    def retranslated(self):
+        form = InstallForm(self.profile)
+        # A draft can contain blank or partially typed values, including both provider sign-in methods.
+        for name in ("host", "alias", "description", "bootstrap_user", "password", "key_path", "provider_phrase",
+                     "username", "key_phrase", "panel_path"):
+            source, target = getattr(self, name), getattr(form, name)
+            target.setText(source.text())
+            target.setCursorPosition(source.cursorPosition())
+        form.auth.setCurrentIndex(self.auth.currentIndex())
+        form.initial_port.setValue(self.initial_port.value())
+        form.vpn_port.setValue(self.vpn_port.value())
+        form.speedtest.setChecked(self.speedtest.isChecked())
+        form.remember.setChecked(self.remember.isChecked())
+        step = self.steps.currentIndex()
+        form.set_step(step)
+        if not self.message.isHidden():
+            # Regenerate a visible validation message in the chosen language before connecting submitted.
+            if step == 0:
+                form.advance()
+                if form.steps.currentIndex() != step:
+                    form.set_step(step)
+            else:
+                form.submit()
+        return form
+
+    def set_step(self, index):
+        self.message.hide()
+        self.steps.setCurrentIndex(index)
+        self.caption.setText((tr("Шаг 1 из 3 · Подключение к VPS", "Step 1 of 3 · Connect to the VPS"),
+                              tr("Шаг 2 из 3 · Учётная запись и панель", "Step 2 of 3 · Account and panel"))[index])
+        self.back.setVisible(index == 1)
+        self.next.setVisible(index == 0)
+        self.start.setVisible(index == 1)
+
+    def show_auth(self):
+        key = self.auth.currentData() == "key"
+        self.provider.setRowVisible(self.password, not self.secured and not key)
+        self.provider.setRowVisible(self.key_field, not self.secured and key)
+        self.provider.setRowVisible(self.provider_phrase, not self.secured and key)
+
+    def browse_key(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("Закрытый ключ провайдера", "Provider private key"),
+                                              self.key_path.text() or str(Path.home() / ".ssh"),
+                                              options=QFileDialog.Option.DontUseNativeDialog)
+        if path:
+            self.key_path.setText(path)
+
+    def invalid(self, field, message):
+        self.message.setText(message)
+        self.message.show()
+        field.setFocus()
+
+    def advance(self):
+        try:
+            ipaddress.ip_address(self.host.text().strip())
+        except ValueError:
+            return self.invalid(self.host, tr(
+                "Введите IPv4- или IPv6-адрес сервера.",
+                "Enter the server's IPv4 or IPv6 address."
+            ))
+        if not SAFE_ALIAS.fullmatch(self.alias.text().strip()):
+            return self.invalid(self.alias, tr(
+                "Укажите SSH-алиас, например my-vps.",
+                "Enter an SSH alias, for example my-vps."
+            ))
+        try:
+            self.description.setText(normalize_description(self.description.text()))
+        except ValueError as error:
+            return self.invalid(self.description, str(error))
+        if not self.secured:
+            if not LOGIN.fullmatch(self.bootstrap_user.text().strip()):
+                return self.invalid(self.bootstrap_user, tr(
+                    "Укажите логин провайдера, например root.",
+                    "Enter the provider username, for example root."
+                ))
+            if self.auth.currentData() == "password":
+                if not self.cutover and not self.password.text():
+                    return self.invalid(self.password, tr("Введите пароль провайдера.", "Enter the provider password."))
+            else:
+                path = self.key_path.text().strip()
+                if (path or not self.cutover) and not Path(path).is_file():
+                    return self.invalid(self.key_path, tr(
+                        "Выберите существующий файл закрытого ключа.",
+                        "Select an existing private key file."
+                    ))
+        self.set_step(1)
+        self.username.setFocus()
+
+    def submit(self):
+        name = self.username.text().strip()
+        try:
+            validate_username(name)
+        except ValueError as error:
+            return self.invalid(self.username, str(error))
+        bootstrap = self.bootstrap_user.text().strip()
+        if not self.resume and name == bootstrap:
+            return self.invalid(self.username, tr(
+                "Выберите логин, отличный от логина провайдера.",
+                "Choose a username different from the provider username."
+            ))
+        path = self.panel_path.text().strip()
+        if path:
+            try:
+                path = normalize_panel_path(path)
+            except ValueError as error:
+                return self.invalid(self.panel_path, str(error))
+        elif self.resume and "panel_path" not in self.profile:
+            return self.invalid(self.panel_path, tr(
+                "Введите путь из прежнего адреса панели после номера порта.",
+                "Enter the path after the port number in the previous panel URL."
+            ))
+        auth = self.auth.currentData()
+        provider_key = auth == "key"
+        include_secret = not self.secured or self.remember.isChecked()
+        self.submitted.emit({
+            "host": self.host.text().strip(), "alias": self.alias.text().strip(),
+            "description": self.description.text(), "username": name,
+            "initial_port": self.initial_port.value(), "bootstrap_user": bootstrap, "auth": auth,
+            "bootstrap_key": self.key_path.text().strip() if provider_key else "",
+            "bootstrap_password": self.password.text() if auth == "password" and include_secret else "",
+            "bootstrap_key_passphrase": self.provider_phrase.text() if provider_key and include_secret else "",
+            "key_passphrase": self.key_phrase.text(), "vpn_port": self.vpn_port.value() or None,
+            "panel_path": path, "speedtest": self.speedtest.isChecked(),
+            "remember": self.remember.isChecked(), "resume": self.resume,
+        })
+
+
+class FormDialog(QDialog):
+    def __init__(self, parent, title):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(420)
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(22, 18, 22, 18)
+        self.body.setSpacing(12)
+        self.body.addWidget(label(title, "section"))
+
+    def add_buttons(self, submit, validate=None):
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button(tr("Отмена", "Cancel"), "cancel", self.reject))
+        self.submit = button(submit, "submit", validate or self.accept, True)
+        self.submit.setDefault(True)
+        row.addWidget(self.submit)
+        self.body.addLayout(row)
+
+
+def inbound_title(inbound):
+    parts = [inbound["protocol"], str(inbound["port"])]
+    if inbound.get("remark"):
+        parts.append(inbound["remark"])
+    if inbound.get("node"):
+        parts.append(tr("узел {node}", "node {node}").format(node=inbound["node"]))
+    return " · ".join(parts)
+
+
+class ClientDialog(FormDialog):
+    def __init__(self, parent, available, existing=None):
+        title = (tr("Привязать клиента к входам", "Attach client to inbounds") if existing
+                 else tr("Добавить клиента", "Add client"))
+        super().__init__(parent, title)
+        form = fields()
+        self.name = line(existing, tr("Автоматически · client, client2…", "Automatic · client, client2…"))
+        self.name.setReadOnly(existing is not None)
+        form.addRow(tr("Имя клиента", "Client name"), self.name)
+        self.body.addLayout(form)
+        self.body.addWidget(label(tr("Выберите один или несколько входов", "Select one or more inbounds")))
+        self.inbounds = QListWidget()
+        self.inbounds.setAlternatingRowColors(True)
+        for inbound in available:
+            title = inbound_title(inbound)
+            if "id" in inbound:
+                title += f"  (ID {inbound['id']})"
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, inbound)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.inbounds.addItem(item)
+        self.body.addWidget(self.inbounds)
+        self.add_buttons(tr("Привязать", "Attach") if existing else tr("Добавить", "Add"))
+        self.inbounds.itemChanged.connect(self.update_submit)
+        self.update_submit()
+
+    def targets(self):
+        items = (self.inbounds.item(i) for i in range(self.inbounds.count()))
+        selected = [item.data(Qt.ItemDataRole.UserRole) for item in items
+                    if item.checkState() == Qt.CheckState.Checked]
+        if not selected:
+            return {}
+        if all(type(entry.get("id")) is int for entry in selected):
+            return {"inbound_ids": [entry["id"] for entry in selected]}
+        return {"ports": [entry["port"] for entry in selected]}
+
+    def update_submit(self):
+        self.submit.setEnabled(bool(self.targets()))
+
+
+class PortDialog(FormDialog):
+    def __init__(self, parent, closing=None):
+        title = tr("Закрыть порт", "Close port") if closing else tr("Открыть порт", "Open port")
+        super().__init__(parent, title)
+        self.closing = closing
+        if closing:
+            self.body.addWidget(label(tr(
+                "Закрыть {port}/{protocol}? Внешние подключения через этот порт перестанут работать. "
+                "Перезапуск контейнера может кратко прервать и другие VPN-соединения.",
+                "Close {port}/{protocol}? External connections through this port will stop working. "
+                "Restarting the container may briefly interrupt other VPN connections."
+            ).format(port=closing["port"], protocol=closing["protocol"])))
+        else:
+            form = fields()
+            self.port = port_entry(empty=tr("Укажите порт", "Enter a port"))
+            self.protocol = QComboBox()
+            self.protocol.addItems(["TCP", "UDP"])
+            form.addRow(tr("Порт", "Port"), self.port)
+            form.addRow(tr("Протокол", "Protocol"), self.protocol)
+            self.body.addLayout(form)
+            self.body.addWidget(label(tr(
+                "Порт станет доступен извне. При изменении публикаций возможно краткое прерывание "
+                "VPN-соединений.",
+                "The port will be accessible from outside the VPS. Changing published ports may briefly "
+                "interrupt VPN connections."
+            ), "hint"))
+        self.add_buttons(title)
+        if not closing:
+            self.submit.setEnabled(False)
+            self.port.valueChanged.connect(lambda value: self.submit.setEnabled(value > 0))
+
+    def parameters(self):
+        return self.closing or {"port": self.port.value(), "protocol": self.protocol.currentText().lower()}
+
+
+class TrojanDialog(FormDialog):
+    def __init__(self, parent):
+        super().__init__(parent, tr("Создать вход Trojan", "Create Trojan inbound"))
+        form = fields()
+        self.port = port_entry()
+        self.public_ip = line(hint=tr("Использовать адрес VPS", "Use the VPS address"))
+        form.addRow(tr("Порт, TCP", "Port, TCP"), self.port)
+        form.addRow(tr("Публичный IP", "Public IP"), self.public_ip)
+        self.body.addLayout(form)
+        self.body.addWidget(label(tr(
+            "В режиме «Автоматически» мастер использует первый VPN-порт. Если на нём уже есть вход, мастер "
+            "выберет случайный свободный TCP-порт. Публикация нового порта может кратковременно прервать "
+            "действующие VPN-соединения.",
+            "Automatic mode uses the first VPN port. If it already has an inbound, setup chooses a random "
+            "free TCP port. Publishing a new port may briefly interrupt existing VPN connections."
+        ), "hint"))
+        self.error = label("", "error")
+        self.error.hide()
+        self.body.addWidget(self.error)
+        self.add_buttons(tr("Создать", "Create"), self.validate)
+
+    def validate(self):
+        address = self.public_ip.text().strip()
+        if address:
+            try:
+                ipaddress.ip_address(address)
+            except ValueError:
+                self.error.setText(tr("Введите IPv4- или IPv6-адрес.", "Enter an IPv4 or IPv6 address."))
+                self.error.show()
+                return
+        self.accept()
+
+    def parameters(self):
+        return {"port": self.port.value() or None, "public_ip": self.public_ip.text().strip() or None}
+
+
+class LinksDialog(FormDialog):
+    def __init__(self, parent, links, notes):
+        super().__init__(parent, tr("Ссылки и QR-коды", "Links and QR codes"))
+        self.links = links
+        self.setMinimumWidth(450)
+        if links:
+            self.choices = QComboBox()
+            for entry in links:
+                self.choices.addItem(entry["label"])
+            self.body.addWidget(self.choices)
+            self.qr = label()
+            self.qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.body.addWidget(self.qr)
+            self.url = line()
+            self.url.setReadOnly(True)
+            self.body.addWidget(self.url)
+            self.copy = button(tr("Скопировать ссылку", "Copy link"), "copyLink", self.copy_link)
+            self.body.addWidget(self.copy)
+            self.choices.currentIndexChanged.connect(self.show_link)
+            self.show_link(0)
+        if notes:
+            self.body.addWidget(label("\n".join(notes), "hint"))
+        close = button(tr("Закрыть", "Close"), "closeLinks", self.accept)
+        self.body.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+
+    def show_link(self, index):
+        entry = self.links[index]
+        self.url.setText(entry["url"])
+        self.url.setCursorPosition(0)
+        self.copy.setText(tr("Скопировать ссылку", "Copy link"))
+        try:
+            data = base64.b64decode(entry.get("qr") or "", validate=True)
+        except (ValueError, binascii.Error):
+            data = b""
+        picture = QPixmap()
+        if data and picture.loadFromData(data, "PNG"):
+            span = max(picture.width(), picture.height())
+            side = min(336, span * max(1, 336 // span))
+            self.qr.setPixmap(picture.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio,
+                                             Qt.TransformationMode.FastTransformation))
+        else:
+            self.qr.setText(tr("QR-код недоступен", "QR code unavailable"))
+
+    def copy_link(self):
+        QApplication.clipboard().setText(self.url.text())
+        self.copy.setText(tr("Скопировано", "Copied"))

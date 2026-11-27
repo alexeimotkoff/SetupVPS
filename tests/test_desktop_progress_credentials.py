@@ -1,0 +1,135 @@
+import importlib.util
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+
+QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
+if QT_AVAILABLE:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
+
+    from desktop_ui import InstallProgress, ProfilePage, stylesheet
+
+
+@unittest.skipUnless(QT_AVAILABLE, "Для проверки интерфейса требуется PySide6")
+class DesktopProgressCredentialsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def progress(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet(stylesheet(False))
+        scroll.resize(480, 400)
+        page = InstallProgress("demo", "192.0.2.10", lambda: None)
+        scroll.setWidget(page)
+        scroll.show()
+        self.addCleanup(scroll.close)
+        self.app.processEvents()
+        return scroll, page
+
+    def test_long_messages_fit_inside_the_window_and_follow_the_last_line(self):
+        scroll, page = self.progress()
+        for message in ("x" * 4000, "\n".join(f"Строка {i}" for i in range(100))):
+            page.append(message)
+            self.app.processEvents()
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
+            log = page.history
+            self.assertTrue(scroll.viewport().rect().contains(log.mapTo(scroll.viewport(), log.rect().bottomRight())))
+            self.assertGreater(log.verticalScrollBar().maximum(), 0)
+            self.assertEqual(log.verticalScrollBar().value(), log.verticalScrollBar().maximum())
+            self.assertTrue(log.toPlainText().endswith(message))
+
+    def test_scrolling_up_keeps_the_visible_text_as_old_blocks_expire(self):
+        _, page = self.progress()
+        for i in range(499):
+            page.append(f"Запись {i}")
+        page.append("Шаг длинного журнала " * 200)
+        self.app.processEvents()
+        log = page.history
+        bar = log.verticalScrollBar()
+        bar.setValue(bar.maximum() - 1)
+        corner = log.viewport().rect().topLeft()
+        first = log.cursorForPosition(corner)
+        text, offset = first.block().text(), first.positionInBlock()
+        self.assertGreater(offset, 0)
+        page.append("Новая запись\nЕщё одна запись\nТретья запись")
+        self.app.processEvents()
+        first = log.cursorForPosition(corner)
+        self.assertEqual((first.block().text(), first.positionInBlock()), (text, offset))
+        self.assertLess(bar.value(), bar.maximum())
+        bar.setValue(bar.maximum())
+        page.append("Последняя запись")
+        self.app.processEvents()
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(log.cursorForPosition(log.viewport().rect().bottomRight()).block().text(),
+                         "Последняя запись")
+
+    def test_appending_preserves_the_selected_text_and_keyboard_focus(self):
+        _, page = self.progress()
+        log = page.history
+        button = page.findChild(QPushButton, "openLog")
+        for backwards in (False, True):
+            with self.subTest(backwards=backwards):
+                page.append("Выделено")
+                cursor = log.document().find("Выделено", log.document().lastBlock().position())
+                if backwards:
+                    start = cursor.selectionStart()
+                    cursor.clearSelection()
+                    cursor.setPosition(start, QTextCursor.MoveMode.KeepAnchor)
+                log.setTextCursor(cursor)
+                button.setFocus()
+                page.append("Следующая строка")
+                self.app.processEvents()
+                self.assertEqual(log.textCursor().selectedText(), "Выделено")
+                self.assertEqual(log.textCursor().position() < log.textCursor().anchor(), backwards)
+                self.assertIs(self.app.focusWidget(), button)
+
+    @patch.dict(os.environ, SETUPVPS_LANGUAGE="ru")
+    def test_credential_icons_identify_actions_and_follow_the_page_theme(self):
+        owner = Mock()
+        owner.backend.credentials.return_value = [("Пароль", "проба", True)]
+        page = ProfilePage(owner, {"alias": "demo", "verified": False})
+        page.setStyleSheet(stylesheet(False))
+        page.tabs.setCurrentWidget(page.credentials_page)
+        page.show()
+        self.addCleanup(page.close)
+        self.app.processEvents()
+        reveal, copy, receipt = (page.findChild(QPushButton, name) for name in
+                                 ("revealCredential0", "copyCredential0", "copyReceipt"))
+
+        def icon_image(control):
+            self.assertFalse(control.icon().isNull(), control.objectName())
+            return control.icon().pixmap(control.iconSize()).toImage()
+
+        def ink_lightness(control):
+            image = icon_image(control)
+            pixels = (image.pixelColor(x, y) for y in range(image.height()) for x in range(image.width()))
+            ink = max(pixels, key=lambda color: color.alpha())
+            self.assertGreater(ink.alpha(), 200)
+            return ink.lightness()
+
+        for control, action, target in ((reveal, "Показать", "Пароль"), (copy, "Копировать", "Пароль"),
+                                        (receipt, "копировать", "вывод мастера")):
+            self.assertEqual(control.text(), "")
+            self.assertIn(action.casefold(), control.accessibleName().casefold())
+            self.assertIn(target.casefold(), control.accessibleName().casefold())
+            self.assertIn(target.casefold(), control.toolTip().casefold())
+            self.assertLess(ink_lightness(control), 128)
+        eye = icon_image(reveal)
+        self.assertNotEqual(eye, icon_image(copy))
+        reveal.click()
+        self.assertNotEqual(icon_image(reveal), eye)
+        self.assertIn("Скрыть", reveal.accessibleName())
+        self.assertIn("Скрыть", reveal.toolTip())
+        page.setStyleSheet(stylesheet(True))
+        self.app.processEvents()
+        for control in (reveal, copy, receipt):
+            self.assertGreater(ink_lightness(control), 128)
+        reveal.click()
+        self.assertIn("Показать", reveal.accessibleName())
+        self.assertGreater(ink_lightness(reveal), 128)

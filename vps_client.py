@@ -1,6 +1,5 @@
 """Manage clients of existing 3x-ui inbounds through the local panel API."""
 
-import argparse
 import base64
 import getpass
 import ipaddress
@@ -17,7 +16,8 @@ from http.client import HTTPException
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from panel_api import DuplicateClientEmail, Panel, PanelRejected
-from vps_ports import DATA, PROJECT, Stack
+from setup_i18n import ArgumentParser, set_language, system_language, tr
+from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock
 from vps_trojan import available_name, display
 
 CLIENTS = "panel/api/clients/"
@@ -48,7 +48,10 @@ def client_path(name):
         or name in (".", "..")
         or any(ch in "/\\" or ch.isspace() or not ch.isprintable() for ch in name)
     ):
-        raise ValueError("В имени клиента укажите печатные символы без пробелов и косых черт.")
+        raise OperatorError(tr(
+            "В имени клиента укажите печатные символы без пробелов и косых черт.",
+            "Use printable characters in the client name, without spaces or slashes.",
+        ))
     return quote(name, safe="")
 
 
@@ -66,14 +69,23 @@ def compatible(row):
 def numbers(text):
     fields = [field.strip() for field in text.split(",")]
     if not all(re.fullmatch("[0-9]+", field) for field in fields):
-        raise ValueError("Введите один номер или несколько через запятую, например 1,2.")
+        raise ValueError(tr(
+            "Введите один номер или несколько через запятую, например 1,2.",
+            "Enter one number or a comma-separated list, for example 1,2.",
+        ))
     return list(dict.fromkeys(map(int, fields)))
 
 
 def menu_choices(count, multiple=False):
     if count == 1:
         return [0]
-    prompt = "Номера подключений (например 1 или 1,2): " if multiple else "Номер клиента: "
+    prompt = tr(
+        "Номера подключений (например 1 или 1,2): ",
+        "Connection numbers (for example 1 or 1,2): ",
+    ) if multiple else tr(
+        "Номер клиента: ",
+        "Client number: ",
+    )
     while True:
         try:
             indexes = numbers(input(prompt))
@@ -81,40 +93,85 @@ def menu_choices(count, multiple=False):
             indexes = []
         if indexes and (multiple or len(indexes) == 1) and all(1 <= i <= count for i in indexes):
             return [i - 1 for i in indexes]
-        print(f"Введите {'номера' if multiple else 'один номер'} из списка от 1 до {count}.")
+        print(tr(
+            "Введите {choice} из списка от 1 до {count}.",
+            "Enter {choice} from 1 to {count}.",
+        ).format(
+            choice=tr("номера", "one or more numbers") if multiple else tr("один номер", "one number"),
+            count=count,
+        ))
 
 
 def inbound_label(row):
-    name = clean(row.get("remark") or row.get("tag") or "без названия")
-    node = f" · узел {row['nodeId']}" if row.get("nodeId") else ""
-    state = "" if row["enable"] else " (отключено)"
-    return f"{name} · {row['protocol']} · порт {row['port']}{node}{state}"
+    name = clean(row.get("remark") or row.get("tag") or tr("без названия", "unnamed"))
+    node = tr(
+        " · узел {node_id}",
+        " · node {node_id}",
+    ).format(node_id=row['nodeId']) if row.get("nodeId") else ""
+    state = "" if row["enable"] else tr(" (отключено)", " (disabled)")
+    return tr(
+        "{name} · {protocol} · порт {port}{node}{state}",
+        "{name} · {protocol} · port {port}{node}{state}",
+    ).format(name=name, protocol=row['protocol'], port=row['port'], node=node, state=state)
 
 
-def select_inbounds(rows, ports, counts):
+def select_inbounds(rows, ports, counts, *, interactive=True, inbound_ids=None):
     if not rows:
-        raise ValueError(
-            "Нет подходящих включённых подключений. Создайте вход в 3x-ui или выполните vps-trojan create."
+        raise OperatorError(
+            tr(
+                "Нет подходящих включённых подключений. Создайте вход в 3x-ui или выполните vps-trojan "
+                "create.",
+                "No compatible inbounds are enabled. Create an inbound in 3x-ui or run vps-trojan create.",
+            )
         )
+    if inbound_ids is not None:
+        by_id = {row["id"]: row for row in rows}
+        if any(key not in by_id for key in inbound_ids):
+            raise OperatorError(tr(
+                "Выбранный вход больше недоступен. Обновите список входов.",
+                "The selected inbound is no longer available. Refresh the inbound list.",
+            ))
+        return [by_id[key] for key in inbound_ids]
     if ports is not None:
         selected = []
-        for port in numbers(ports):
+        selected_ports = numbers(ports) if isinstance(ports, str) else ports
+        for port in selected_ports:
             matches = [row for row in rows if row["port"] == port]
             if len(matches) != 1:
-                raise ValueError(
-                    f"Порт {port} отсутствует или встречается несколько раз. Выберите подключение из списка."
+                raise OperatorError(
+                    tr(
+                        "Порт {port} отсутствует или встречается несколько раз. Выберите подключение из "
+                        "списка.",
+                        "Port {port} is missing or matches several inbounds. Select an inbound from the "
+                        "list.",
+                    ).format(port=port)
                 )
             selected.append(matches[0])
         return selected
 
+    if not interactive:
+        if len(rows) != 1:
+            raise OperatorError(tr("Выберите один или несколько входов.", "Select one or more inbounds."))
+        return rows
+
     for index, row in enumerate(rows, 1):
-        print(f"  {index}. {inbound_label(row)} · клиентов {counts[row['id']]}")
+        print(tr(
+            "  {index}. {inbound} · клиентов {count}",
+            "  {index}. {inbound} · clients: {count}",
+        ).format(index=index, inbound=inbound_label(row), count=counts[row['id']]))
     return [rows[i] for i in menu_choices(len(rows), multiple=True)]
 
 
-def choose_client(clients, name):
+def choose_client(clients, name, *, interactive=True):
     if not clients:
-        raise ValueError("В панели пока нет клиентов. Выполните vps-client add.")
+        raise OperatorError(tr(
+            "В панели пока нет клиентов. Выполните vps-client add.",
+            "The panel has no clients yet. Run vps-client add.",
+        ))
+    if name is None and not interactive:
+        if len(clients) != 1:
+            raise OperatorError(tr("Выберите клиента.", "Select a client."))
+        name = next(iter(clients))
     if name is None:
         choices = sorted(clients, key=str.casefold)
         for i, label in enumerate(choices, 1):
@@ -124,10 +181,16 @@ def choose_client(clients, name):
     elif name not in clients:
         matches = [label for label in clients if name.casefold() == label.casefold()]
         if not matches:
-            raise ValueError("Клиент с таким именем не найден. Список клиентов: vps-client show.")
+            raise OperatorError(tr(
+                "Клиент с таким именем не найден. Список клиентов: vps-client show.",
+                "No client with this name was found. Run vps-client show to list clients.",
+            ))
         if len(matches) > 1:
-            raise ValueError(
-                "Несколько имён различаются только регистром. Выберите клиента из списка."
+            raise OperatorError(
+                tr(
+                    "Несколько имён различаются только регистром. Выберите клиента из списка.",
+                    "Several names differ only in capitalization. Select a client from the list.",
+                )
             )
         name = matches[0]
     client_path(name)
@@ -143,8 +206,13 @@ def ss_key_size(row):
 def password_size(rows, existing=""):
     sizes = set(map(ss_key_size, rows)) - {None}
     if len(sizes) > 1:
-        raise ValueError(
-            "Shadowsocks 2022 AES-128 и AES-256 требуют пароли разной длины. Создайте отдельных клиентов."
+        raise OperatorError(
+            tr(
+                "Shadowsocks 2022 AES-128 и AES-256 требуют пароли разной длины. Создайте отдельных "
+                "клиентов.",
+                "Shadowsocks 2022 AES-128 and AES-256 require different password lengths. Create separate "
+                "clients.",
+            )
         )
     if sizes and existing:
         try:
@@ -152,8 +220,13 @@ def password_size(rows, existing=""):
         except ValueError:
             size = 0
         if size not in sizes:
-            raise ValueError(
-                "Текущий пароль клиента не подходит для этого Shadowsocks 2022. Создайте отдельного клиента."
+            raise OperatorError(
+                tr(
+                    "Текущий пароль клиента не подходит для этого Shadowsocks 2022. Создайте отдельного "
+                    "клиента.",
+                    "The current client password is incompatible with this Shadowsocks 2022 inbound. "
+                    "Create a separate client.",
+                )
             )
     return next(iter(sizes), 32)
 
@@ -172,10 +245,10 @@ def local_address(host):
 def endpoint_link(link, replacement=None):
     """Return the advertised host, port and link, changing only the endpoint if requested."""
     if not isinstance(link, str) or not link.isprintable():
-        raise ValueError("Некорректная ссылка панели.")
+        raise ValueError(tr("Некорректная ссылка панели.", "Invalid panel link."))
     scheme, _, data = link.partition("://")
     if scheme not in SCHEMES:
-        raise ValueError("Неизвестный формат ссылки панели.")
+        raise ValueError(tr("Неизвестный формат ссылки панели.", "Unrecognized panel link format."))
     authority = f"[{replacement}]" if replacement and ":" in replacement else replacement
     if scheme == "vmess":
         obj = json.loads(
@@ -194,7 +267,10 @@ def endpoint_link(link, replacement=None):
             r"(?mi)^[ \t]*Endpoint[ \t]*=[ \t]*(\[[^\]]+\]|[^:\s]+):(\d+)[ \t]*\r?$", config
         )
         if not match:
-            raise ValueError("В профиле AmneziaWG отсутствует Endpoint.")
+            raise ValueError(tr(
+                "В профиле AmneziaWG отсутствует Endpoint.",
+                "The AmneziaWG profile is missing its Endpoint.",
+            ))
         host, port = match[1].strip("[]"), int(match[2])
         if replacement:
             config = config[: match.start(1)] + authority + config[match.end(1) :]
@@ -218,7 +294,10 @@ def endpoint_link(link, replacement=None):
             userinfo, sep, _ = parts.netloc.rpartition("@")
             link = parts._replace(netloc=f"{userinfo}{sep}{authority}:{port}").geturl()
     if not isinstance(host, str) or not host or not port:
-        raise ValueError("В ссылке панели отсутствует адрес или порт.")
+        raise ValueError(tr(
+            "В ссылке панели отсутствует адрес или порт.",
+            "The panel link is missing its address or port.",
+        ))
     return host, port, link
 
 
@@ -227,14 +306,20 @@ def public_link(link, address):
     if not local_address(host):
         return link
     if not address or local_address(address):
-        raise ValueError("Для этого подключения задайте внешний адрес в 3x-ui.")
+        raise ValueError(tr(
+            "Для этого подключения задайте внешний адрес в 3x-ui.",
+            "Set an external address for this inbound in 3x-ui.",
+        ))
     address = address.strip("[]")
     try:
         address = str(ipaddress.ip_address(address))
     except ValueError:
         address = address.encode("idna").decode()
         if not re.fullmatch(r"[a-zA-Z0-9.-]+", address):
-            raise ValueError("Некорректный внешний адрес подключения.") from None
+            raise ValueError(tr(
+                "Некорректный внешний адрес подключения.",
+                "Invalid external address for this inbound.",
+            )) from None
     return endpoint_link(link, address)[2]
 
 
@@ -261,10 +346,13 @@ class ClientAttachPins:
     def generation(self):
         info = self.stack.inspect("3xui")
         if not re.fullmatch("[a-f0-9]{64}", info["id"]) or not info["started"]:
-            raise RuntimeError("Docker не подтвердил запущенный экземпляр панели 3xui.")
+            raise RuntimeError(tr(
+                "Docker не подтвердил запущенный экземпляр панели 3xui.",
+                "Docker did not confirm a running instance of the 3xui panel.",
+            ))
         return info["id"], info["started"]
 
-    def recover(self):
+    def recover(self, notify=print):
         rows = self.sql(r"""
             SELECT to_regclass('setup_vps.client_attach_pins') IS NOT NULL AS installed \gset
             \if :installed
@@ -274,19 +362,29 @@ class ClientAttachPins:
         for row in rows.splitlines():
             container, started = row.split("|")
             if not re.fullmatch("[a-f0-9]{64}", container):
-                raise ValueError("Некорректный идентификатор контейнера в защите привязки.")
+                raise ValueError(tr(
+                    "Некорректный идентификатор контейнера в защите привязки.",
+                    "Invalid container ID in the client assignment record.",
+                ))
             # Inspect the recorded container even if Compose now points at a replacement.
             running = self.stack.run(
                 ["docker", "ps", "--no-trunc", "-q", "--filter", "id=" + container]
             )
             if running and running != container:
-                raise RuntimeError("Docker не подтвердил состояние контейнера 3xui.")
+                raise RuntimeError(tr(
+                    "Docker не подтвердил состояние контейнера 3xui.",
+                    "Docker did not confirm the state of the 3xui container.",
+                ))
             if running and self.stack.run(
                 ["docker", "inspect", "--format", "{{.State.StartedAt}}", container]
             ) == started:
-                print(
-                    "После обрыва привязки имя клиента защищено до перезапуска контейнера 3xui. "
-                    "После перезапуска выполните vps-client show."
+                notify(
+                    tr(
+                        "После обрыва привязки имя клиента защищено до перезапуска контейнера 3xui. После "
+                        "перезапуска выполните vps-client show.",
+                        "After the interrupted assignment, the client name is reserved until the 3xui "
+                        "container restarts. Then run vps-client show.",
+                    )
                 )
                 continue
             self.sql(
@@ -297,7 +395,10 @@ class ClientAttachPins:
 
     def acquire(self, client, generation):
         if type(client.get("id")) is not int or client["id"] <= 0:
-            raise ValueError("Панель не вернула числовой идентификатор клиента.")
+            raise ValueError(tr(
+                "Панель не вернула числовой идентификатор клиента.",
+                "The panel did not return a numeric client ID.",
+            ))
         token = str(uuid.uuid4())
         # The two referenced columns are independently unique in 3x-ui 3.11.0.
         # Take the key lock before inserting either FK and commit it before HTTP.
@@ -324,7 +425,10 @@ class ClientAttachPins:
             container=generation[0], started=generation[1],
         )
         if result != "1":
-            raise RuntimeError(f"Запись {client['email']} изменилась во время операции.")
+            raise RuntimeError(tr(
+                "Запись {email} изменилась во время операции.",
+                "The record for {email} changed during the operation.",
+            ).format(email=client['email']))
         return token
 
     def release(self, token):
@@ -334,19 +438,23 @@ class ClientAttachPins:
         )
 
 
-def show_links(panel, record, rows, public_address, selected=None):
+def client_links(panel, record, rows, public_address, selected=None):
     name = record["client"]["email"]
     attached = [row for row in rows if row["id"] in (record.get("inboundIds") or [])]
     shown = attached if selected is None else selected
-    print(f"Клиент {clean(name)}" + ("" if record["client"].get("enable", True) else " (отключён)"))
+    result = {"name": name, "enabled": record["client"].get("enable", True), "links": [], "notes": []}
+    notes = result["notes"]
     if not shown:
-        print("У клиента пока нет подключений.")
-        return
+        notes.append(tr("У клиента пока нет подключений.", "The client has no connections yet."))
+        return result
     try:
         links = panel.request(CLIENTS + "links/" + client_path(name)) or []
     except API_ERRORS:
         raise RuntimeError(
-            f"Не удалось получить ссылки. Повторите {command('show', name)}."
+            tr(
+                "Не удалось получить ссылки. Повторите {command}.",
+                "Could not retrieve the links. Run {command} again.",
+            ).format(command=command('show', name))
         ) from None
     if links:
         # The links endpoint is keyed by email, which may be reassigned in the web UI.
@@ -368,8 +476,11 @@ def show_links(panel, record, rows, public_address, selected=None):
                 if not ids.intersection(shown_ids):
                     continue
                 if not ids.issubset(shown_ids):
-                    print(
-                        f"Ссылка подходит нескольким подключениям. Все ссылки: {command('show', name)}."
+                    notes.append(
+                        tr(
+                            "Ссылка подходит нескольким подключениям. Все ссылки: {command}.",
+                            "This link matches several inbounds. Run {command} to see all links.",
+                        ).format(command=command('show', name))
                     )
                     accounted.update(ids)
                     continue
@@ -384,22 +495,34 @@ def show_links(panel, record, rows, public_address, selected=None):
             label = (
                 inbound_label(matches[0])
                 if len(matches) == 1
-                else f"{protocol} · порт ссылки {port}"
+                else tr(
+                    "{protocol} · порт ссылки {port}",
+                    "{protocol} · link port {port}",
+                ).format(protocol=protocol, port=port)
             )
-            print(f"\n{label}")
-            display(link)
+            result["links"].append({"label": label, "url": link})
         except (ValueError, TypeError, KeyError, IndexError):
-            print(
-                "Не удалось определить внешний адрес или прочитать формат ссылки. Проверьте профиль в 3x-ui."
+            notes.append(
+                tr(
+                    "Не удалось определить внешний адрес или прочитать формат ссылки. Проверьте профиль в "
+                    "3x-ui.",
+                    "Could not determine the external address or read the link format. Check the profile "
+                    "in 3x-ui.",
+                )
             )
-        except (OSError, subprocess.SubprocessError):
-            print("QR-код недоступен. Скопируйте напечатанную ссылку.")
     for row in shown:
         if row["id"] not in accounted:
             if row["protocol"] == "masque" or row.get("network") == "xdrive":
-                print(f"{inbound_label(row)}. Профиль доступен через JSON-подписку 3x-ui.")
+                notes.append(tr(
+                    "{inbound}. Профиль доступен через JSON-подписку 3x-ui.",
+                    "{inbound}. The profile is available through a 3x-ui JSON subscription.",
+                ).format(inbound=inbound_label(row)))
             else:
-                print(f"{inbound_label(row)}. Проверьте в 3x-ui, доступна ли ссылка для импорта.")
+                notes.append(tr(
+                    "{inbound}. Проверьте в 3x-ui, доступна ли ссылка для импорта.",
+                    "{inbound}. Check 3x-ui for an import link.",
+                ).format(inbound=inbound_label(row)))
+    return result
 
 
 def command(action, name):
@@ -407,33 +530,51 @@ def command(action, name):
     return f"vps-client {action} {prefix}{shlex.quote(name)}"
 
 
-def verified(panel, name, identity, targets, failed):
+def verified(panel, name, identity, targets, failed, notify=print):
     """Resolve a lost response or partial fan-out by reading the panel, never by replaying add."""
     try:
         record = panel.request(CLIENTS + "get/" + client_path(name))
     except API_ERRORS:
         raise RuntimeError(
-            f"Не удалось подтвердить результат для {name}. Проверьте {command('show', name)}."
+            tr(
+                "Не удалось подтвердить результат для {name}. Проверьте {command}.",
+                "Could not confirm the result for {name}. Check with {command}.",
+            ).format(name=name, command=command('show', name))
         ) from None
     client = record["client"]
     if client["email"] != name or any(client.get(k) != v for k, v in identity.items()):
         raise RuntimeError(
-            f"Запись {name} изменилась во время операции. Проверьте клиента в панели."
+            tr(
+                "Запись {name} изменилась во время операции. Проверьте клиента в панели.",
+                "The record for {name} changed during the operation. Check the client in the panel.",
+            ).format(name=name)
         )
     attached = set(record.get("inboundIds") or [])
     missing = [str(row["port"]) for row in targets if row["id"] not in attached]
     if missing:
         done = [str(row["port"]) for row in targets if row["id"] in attached]
         raise RuntimeError(
-            f"Клиент {name}. Подтверждённые порты: {', '.join(done) or 'нет'}. "
-            f"Не привязаны: {', '.join(missing)}. Для продолжения: {command('attach', name)}."
+            tr(
+                "Клиент {name}. Подтверждённые порты: {confirmed}. Не привязаны: {missing}. Для "
+                "продолжения: {command}.",
+                "Client {name}. Confirmed ports: {confirmed}. Still unassigned: {missing}. To continue, "
+                "run {command}.",
+            ).format(
+                name=name,
+                confirmed=", ".join(done) or tr("нет", "none"),
+                missing=', '.join(missing),
+                command=command('attach', name),
+            )
         )
     if failed:
-        print("Панель вернула ошибку, но при повторном чтении подтвердила выбранные привязки.")
+        notify(tr(
+            "Панель вернула ошибку, но при повторном чтении подтвердила выбранные привязки.",
+            "The panel reported an error, but a follow-up check confirmed the selected assignments.",
+        ))
     return record
 
 
-def add_client(panel, targets, base, occupied):
+def add_client(panel, targets, base, occupied, notify=print):
     client_path(base)
     client = {
         "id": str(uuid.uuid4()),
@@ -449,7 +590,10 @@ def add_client(panel, targets, base, occupied):
     failed = False
     while True:
         name = available_name(base, occupied)
-        print(f"Создание клиента {name} для портов {ports}.", flush=True)
+        notify(tr(
+            "Создание клиента {name} для портов {ports}.",
+            "Creating client {name} for ports {ports}.",
+        ).format(name=name, ports=ports))
         try:
             panel.request(
                 CLIENTS + "add",
@@ -464,16 +608,19 @@ def add_client(panel, targets, base, occupied):
         except API_ERRORS:
             failed = True
         break
-    return verified(panel, name, {"subId": client["subId"]}, targets, failed)
+    return verified(panel, name, {"subId": client["subId"]}, targets, failed, notify)
 
 
-def attach_client(panel, record, targets, pins):
+def attach_client(panel, record, targets, pins, notify=print):
     client = record["client"]
     name = client["email"]
     attached = set(record.get("inboundIds") or [])
     pending = [row for row in targets if row["id"] not in attached]
     if not pending:
-        print("Клиент уже привязан к выбранным подключениям.")
+        notify(tr(
+            "Клиент уже привязан к выбранным подключениям.",
+            "The client is already assigned to the selected inbounds.",
+        ))
         return record
     password = client.get("password") or ""
     password_size(pending, password)
@@ -489,9 +636,15 @@ def attach_client(panel, record, targets, pins):
         if current.get("email") != name or any(
             current.get(k) != v for k, v in saved_credentials(client).items()
         ):
-            raise RuntimeError(f"Запись {name} изменилась во время операции. Проверьте клиента в панели.")
+            raise RuntimeError(tr(
+                "Запись {name} изменилась во время операции. Проверьте клиента в панели.",
+                "The record for {name} changed during the operation. Check the client in the panel.",
+            ).format(name=name))
         if generation != pins.generation():
-            raise RuntimeError("Контейнер 3xui перезапустился. Повторите привязку.")
+            raise RuntimeError(tr(
+                "Контейнер 3xui перезапустился. Повторите привязку.",
+                "The 3xui container restarted. Retry the assignment.",
+            ))
         token = pins.acquire(client, generation)
         try:
             for row in pending:
@@ -501,69 +654,144 @@ def attach_client(panel, record, targets, pins):
         except API_ERRORS:
             failed = True
             token = None
-            print(
-                f"Ответ панели потерян. Имя {name} защищено от замены до перезапуска "
-                "контейнера 3xui. После перезапуска выполните vps-client show."
+            notify(
+                tr(
+                    "Ответ панели потерян. Имя {name} защищено от замены до перезапуска контейнера 3xui. "
+                    "После перезапуска выполните vps-client show.",
+                    "The panel response was lost. The name {name} is reserved until the 3xui container "
+                    "restarts. Then run vps-client show.",
+                ).format(name=name)
             )
         if token is not None:
             pins.release(token)
-    return verified(panel, name, saved_credentials(client), targets, failed)
+    return verified(panel, name, saved_credentials(client), targets, failed, notify)
 
 
-def run(panel, public_address, action, name=None, ports=None, *, pins=None):
+def inventory(panel):
     options = panel.request("panel/api/inbounds/options") or []
     rows = sorted(options, key=lambda row: (row["port"], row["id"]))
     clients = panel.request(CLIENTS + "list") or []
+    return rows, clients
+
+
+def client_profiles(panel, public_address, action, name, ports, *, pins, interactive, notify,
+                    inbound_ids=None, client_id=None):
+    rows, clients = inventory(panel)
     listed = {c["email"]: c["id"] for c in clients}
     names = set(listed)
     counts = Counter(i for c in clients for i in (c.get("inboundIds") or []))
     eligible = [row for row in rows if compatible(row)]
+    explicit = ports is not None or inbound_ids is not None
+
+    def select(choices):
+        return select_inbounds(choices, ports, counts, interactive=interactive, inbound_ids=inbound_ids)
+
     if action == "add":
-        targets = select_inbounds(eligible, ports, counts)
-        if name is None:
-            name = input("Имя нового клиента [client]: ").strip()
-        record = add_client(panel, targets, name or "client", names)
+        targets = select(eligible)
+        if name is None and interactive:
+            name = input(tr("Имя нового клиента [client]: ", "New client name [client]: ")).strip()
+        record = add_client(panel, targets, name or "client", names, notify)
     else:
-        name = choose_client(names, name)
+        if client_id is not None and name is None:
+            name = next((label for label, saved_id in listed.items() if saved_id == client_id), None)
+            if name is None:
+                raise OperatorError(tr(
+                    "Выбранный клиент изменился. Обновите список клиентов.",
+                    "The selected client has changed. Refresh the client list.",
+                ))
+        name = choose_client(names, name, interactive=interactive)
+        if client_id is not None and listed[name] != client_id:
+            raise OperatorError(tr(
+                "Выбранный клиент изменился. Обновите список клиентов.",
+                "The selected client has changed. Refresh the client list.",
+            ))
         record = panel.request(CLIENTS + "get/" + client_path(name))
         if record["client"]["email"] != name or record["client"].get("id") != listed[name]:
-            raise RuntimeError(f"Запись {name} изменилась во время выбора. Проверьте клиента в панели.")
+            raise RuntimeError(tr(
+                "Запись {name} изменилась во время выбора. Проверьте клиента в панели.",
+                "The record for {name} changed during selection. Check the client in the panel.",
+            ).format(name=name))
         attached = set(record.get("inboundIds") or [])
         if action == "show":
-            targets = None
-            if ports is not None:
-                targets = select_inbounds([r for r in rows if r["id"] in attached], ports, counts)
-            return show_links(panel, record, rows, public_address, targets)
+            targets = select([r for r in rows if r["id"] in attached]) if explicit else None
+            return client_links(panel, record, rows, public_address, targets)
         if action != "attach":
-            raise ValueError("Неизвестная команда.")
-        choices = (
-            eligible if ports is not None else [r for r in eligible if r["id"] not in attached]
-        )
-        if not choices and attached and ports is None:
-            print("Других включённых совместимых подключений нет.")
+            raise ValueError(tr("Неизвестная команда.", "Unknown command."))
+        choices = eligible if explicit else [r for r in eligible if r["id"] not in attached]
+        if not choices and attached and not explicit:
+            notify(tr(
+                "Других включённых совместимых подключений нет.",
+                "No other compatible inbounds are enabled.",
+            ))
         else:
-            targets = select_inbounds(choices, ports, counts)
-            record = attach_client(panel, record, targets, pins or ClientAttachPins(Stack(PROJECT)))
-    show_links(panel, record, rows, public_address)
+            targets = select(choices)
+            record = attach_client(panel, record, targets, pins or ClientAttachPins(Stack(PROJECT)), notify)
+    return client_links(panel, record, rows, public_address)
+
+
+def run(panel, public_address, action, name=None, ports=None, *, pins=None):
+    profiles = client_profiles(
+        panel, public_address, action, name, ports, pins=pins, interactive=True,
+        notify=lambda message: print(message, flush=True),
+    )
+    print(tr(
+        "Клиент {name}",
+        "Client {name}",
+    ).format(name=clean(profiles['name'])) + ("" if profiles["enabled"] else tr(
+        " (отключён)",
+        " (disabled)",
+    )))
+    for link in profiles["links"]:
+        print(f"\n{link['label']}")
+        try:
+            display(link["url"])
+        except (OSError, subprocess.SubprocessError):
+            print(tr(
+                "QR-код недоступен. Скопируйте напечатанную ссылку.",
+                "QR code unavailable. Copy the link above.",
+            ))
+    for note in profiles["notes"]:
+        print(note)
+
+
+def local_panel(stack, data, password=None):
+    roles = json.loads((data / "ports.json").read_bytes())
+    base = stack.settings(roles)
+    login = (data / "username").read_text().strip()
+    if password is None:
+        password = getpass.getpass(tr(
+            "Пароль 3x-ui для {login}: ",
+            "3x-ui password for {login}: ",
+        ).format(login=login))
+    return Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, password)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="vps-client", description="Клиенты существующих подключений 3x-ui"
+    parser = ArgumentParser(
+        prog="vps-client", description=tr(
+            "Клиенты существующих подключений 3x-ui",
+            "Manage clients for existing 3x-ui inbounds",
+        )
     )
     commands = parser.add_subparsers(dest="action", required=True)
     for action, help_text in (
-        ("add", "создать клиента"),
-        ("attach", "привязать существующего клиента"),
-        ("show", "показать ссылки и QR-коды"),
+        ("add", tr("создать клиента", "create a client")),
+        ("attach", tr("привязать существующего клиента", "assign an existing client to inbounds")),
+        ("show", tr("показать ссылки и QR-коды", "display links and QR codes")),
     ):
         sub = commands.add_parser(action, help=help_text, description=help_text)
-        sub.add_argument("first", nargs="?", metavar="ИМЯ_ИЛИ_ПОРТ")
+        sub.add_argument("first", nargs="?", metavar=tr("ИМЯ_ИЛИ_ПОРТ", "NAME_OR_PORT"))
         sub.add_argument(
-            "second", nargs="?", metavar="ИМЯ", help="имя клиента, если первым указан порт"
+            "second", nargs="?", metavar=tr("ИМЯ", "NAME"), help=tr(
+                "имя клиента, если первым указан порт",
+                "client name when the first argument is a port",
+            )
         )
         sub.add_argument(
-            "-p", "--ports", metavar="ПОРТЫ", help="номер порта или несколько через запятую"
+            "-p", "--ports", metavar=tr("ПОРТЫ", "PORTS"), help=tr(
+                "номер порта или несколько через запятую",
+                "one port number or a comma-separated list",
+            )
         )
     args = parser.parse_args(argv)
     name, ports = args.first, args.ports
@@ -571,40 +799,32 @@ def main(argv=None):
         args.action == "add" and name and re.fullmatch("[0-9,]+", name) and not ports
     ):
         if ports is not None:
-            parser.error("Укажите порты только один раз.")
+            parser.error(tr("Укажите порты только один раз.", "Specify ports only once."))
         ports, name = args.first, args.second
         numbers(ports)
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
-        raise ValueError("На VPS сначала выполните su -.")
-    import fcntl
-
+        raise ValueError(tr("На VPS сначала выполните su -.", "Run su - on the VPS first."))
     os.umask(0o077)
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    with (DATA / "install.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("Сейчас работает установщик или другая команда VPS.") from None
-        roles = json.loads((DATA / "ports.json").read_bytes())
+    with installation_lock(DATA):
         stack = Stack(PROJECT)
-        base = stack.settings(roles)
         address = (DATA / "public-ip").read_text().strip()
-        login = (DATA / "username").read_text().strip()
-        panel = Panel(
-            f"http://127.0.0.1:{roles['panel']}{base}",
-            login,
-            getpass.getpass(f"Пароль 3x-ui для {login}: "),
-        )
+        panel = local_panel(stack, DATA)
         pins = ClientAttachPins(stack)
         pins.recover()
         run(panel, address, args.action, name, ports, pins=pins)
 
 
 if __name__ == "__main__":
+    set_language(os.environ.get("SETUPVPS_LANGUAGE") or system_language())
+
     try:
         main()
     except (EOFError, KeyboardInterrupt):
-        sys.exit("Операция прервана. Проверьте клиента командой vps-client show.")
+        sys.exit(tr(
+            "Операция прервана. Проверьте клиента командой vps-client show.",
+            "Operation interrupted. Run vps-client show to check the client.",
+        ))
     except (
         OSError,
         HTTPException,

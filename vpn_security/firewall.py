@@ -19,12 +19,17 @@ XRAY_PROTOCOLS = {
 }
 
 
+def tr(russian, english):
+    # Fail2ban executes this helper inside the container with no adjacent Python modules.
+    return english if os.environ.get("SETUPVPS_LANGUAGE") == "en" else russian
+
+
 def published_ports(text):
     ports = set()
     for line in text.splitlines():
         match = re.fullmatch(r"([1-9][0-9]{0,4})/(tcp|udp)", line)
         if not match or int(match[1]) > 65535:
-            raise ValueError("Invalid published VPN port")
+            raise ValueError(tr("Некорректный опубликованный VPN-порт", "Invalid published VPN port"))
         ports.add((int(match[1]), match[2]))
     return ports
 
@@ -111,7 +116,7 @@ def running_receivers(config):
         or not isinstance(api["port"], int)
         or not 0 < api["port"] < 65536
     ):
-        raise ValueError("Expected the private Xray HandlerService")
+        raise ValueError(tr("Ожидалась локальная служба Xray HandlerService", "Expected the private Xray HandlerService"))
     endpoint = (
         f"[{address}]:{api['port']}"
         if address.version == 6

@@ -1,4 +1,5 @@
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,6 +84,17 @@ class PortFirewallTests(unittest.TestCase):
 
     def manage(self, action, item=None):
         return vps_ports.manage(self.project, self.project, self.stack, action, item)
+
+    def test_listener_and_docker_nat_conflicts_are_reported_as_port_in_use(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            with self.assertRaises(vps_ports.PortInUse):
+                vps_ports.check_free(listener.getsockname()[1], "tcp")
+        replies = ["container-id", '{"443/tcp":[{"HostPort":"24443","HostIp":"0.0.0.0"}]}']
+        with patch.object(vps_ports, "check_free"), patch.object(self.stack, "run", side_effect=replies):
+            with self.assertRaises(vps_ports.PortInUse):
+                vps_ports.Stack.free(self.stack, (24443, "tcp"))
 
     def test_open_after_recreation_and_close_before_recreation(self):
         self.manage("add", (5300, "udp"))

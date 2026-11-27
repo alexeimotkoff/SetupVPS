@@ -28,6 +28,7 @@ class SshRebootTests(unittest.TestCase):
             "ports": {"ssh": 22001},
         }
         self.log = MagicMock()
+        self.args = SimpleNamespace(initial_port=22, bootstrap_user="root", bootstrap_key=None)
         self.session = MagicMock()
         self.session.__enter__.return_value = self.session
         stack = contextlib.ExitStack()
@@ -38,9 +39,8 @@ class SshRebootTests(unittest.TestCase):
     def provision(self, events, code, expect_new_boot=None):
         self.session.stdout = server_output("SETUPVPS-READY", events)
         self.session.wait.return_value = code
-        args = SimpleNamespace(initial_port=22, bootstrap_user="root", bootstrap_key=None)
         return setup_vps.provision(
-            args, "192.0.2.1", Path("identity"), "fixture-key", self.state, Path("state"),
+            self.args, "192.0.2.1", Path("identity"), "fixture-key", self.state, Path("state"),
             Path("config"), "key", None, self.log, None, expect_new_boot=expect_new_boot, resume=True,
         )
 
@@ -65,6 +65,26 @@ class SshRebootTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, f"SSH завершился с кодом {code}"):
                 self.provision(events, code)
 
+    def test_optional_failure_survives_reboot_without_downloading_again(self):
+        self.state["speedtest"] = True
+        self.provision([{"speedtest": {"error": "read timed out"}}, {"reboot": OLD_BOOT}], 255)
+        self.assertEqual(self.state.get("speedtest_status"), "failed")
+        self.assertIn("read timed out", self.log.write.call_args.args[1])
+        self.session.stdin.reset_mock()
+        self.provision([{"system_ready": NEW_BOOT}, {"applied": True}], 0, expect_new_boot=OLD_BOOT)
+        sent = io.BytesIO(self.session.stdin.write.call_args.args[0])
+        sent.read(int(sent.readline()))
+        self.assertIs(json.loads(sent.readline())["speedtest"], False)
+        self.assertEqual(self.state["speedtest_status"], "failed")
+        self.assertTrue(self.state["speedtest"])
+        self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
+
+    def test_successful_speedtest_retry_clears_the_saved_warning(self):
+        self.state.update(speedtest=True, speedtest_status="failed")
+        self.provision([{"speedtest": {"version": "Speedtest by Ookla 1.2"}}, {"applied": True}], 0)
+        self.assertNotIn("speedtest_status", self.state)
+        self.log.note.assert_any_call("Speedtest by Ookla 1.2")
+
     def configured_update(self, events, code, probes):
         self.session.stdout = server_output("SETUPVPS-ROOT-READY", events)
         self.session.wait.return_value = code
@@ -87,3 +107,13 @@ class SshRebootTests(unittest.TestCase):
     def test_configured_update_rejects_a_disconnect_before_the_reboot_event(self):
         with self.assertRaisesRegex(ValueError, "кодом 4294967295"):
             self.configured_update([], 4294967295, [(0, f"{INSTALLATION}\n{OLD_BOOT}\n")])
+
+    def test_configured_update_accepts_new_boot_even_if_speedtest_fails(self):
+        marker = f"{INSTALLATION}\n{OLD_BOOT}\n"
+        probes = [(0, marker), (0, f"{INSTALLATION}\n{NEW_BOOT}\n{marker}")]
+        for events in ([{"speedtest": {"error": "package failed"}}], []):
+            with self.subTest(events=events):
+                self.state.pop("speedtest_status", None)
+                self.configured_update([*events, {"reboot": OLD_BOOT}], 255, probes)
+                self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
+                self.assertEqual(self.state.get("speedtest_status"), "failed")

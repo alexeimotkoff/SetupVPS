@@ -3,11 +3,17 @@
 import http.client
 import ipaddress
 import json
+import os
 import signal
 import socket
 import subprocess
 import sys
 from urllib.parse import unquote
+
+
+def tr(russian, english):
+    # The workstation sends this source alone over SSH.
+    return english if os.environ.get("SETUPVPS_LANGUAGE") == "en" else russian
 
 
 def check_panel_token(port, base_path):
@@ -23,10 +29,16 @@ def check_panel_token(port, base_path):
                             and isinstance(token.get("obj"), str) and token["obj"]):
                         return
     except (ValueError, RecursionError, http.client.HTTPException) as exc:
-        raise ValueError("Некорректный ответ 3x-ui при проверке CSRF-токена.") from exc
+        raise ValueError(tr(
+            "Некорректный ответ 3x-ui при проверке CSRF-токена.",
+            "Invalid 3x-ui response while checking the CSRF token.",
+        )) from exc
     finally:
         conn.close()
-    raise ValueError("Панель не подтвердила CSRF-токен по сохранённому адресу.")
+    raise ValueError(tr(
+        "Панель не подтвердила CSRF-токен по сохранённому адресу.",
+        "The panel did not confirm the CSRF token at the saved address.",
+    ))
 
 
 def check_legacy_path(port):
@@ -39,7 +51,10 @@ def check_legacy_path(port):
     path, tail = row.decode("utf8").split("\n")
     segments = [unquote(part) for part in path.strip("/").split("/")]
     if tail or not path or "//" in path or segments != expected.strip("/").split("/"):
-        raise ValueError("Сохранённый путь панели отличается.")
+        raise ValueError(tr(
+            "Сохранённый путь панели отличается.",
+            "The saved panel path differs from the current path.",
+        ))
     signal.alarm(10)
     check_panel_token(port, expected)
     print("SETUPVPS-PANEL-OK", flush=True)
@@ -47,13 +62,16 @@ def check_legacy_path(port):
 
 def check_server_port(port):
     if not 1 <= port <= 65535:
-        raise ValueError("Недопустимый порт панели")
+        raise ValueError(tr("Недопустимый порт панели", "Invalid panel port"))
     listeners = subprocess.check_output(["ss", "-Hlnt", f"sport = :{port}"], text=True)
     for line in listeners.splitlines():
         endpoint = line.split()[3]
         host = endpoint.rsplit(":", 1)[0].strip("[]").split("%", 1)[0]
         if host == "*" or not ipaddress.ip_address(host).is_loopback:
-            raise ValueError(f"Порт панели слушает за пределами loopback: {endpoint}")
+            raise ValueError(tr(
+                "Порт панели слушает за пределами loopback: {endpoint}",
+                "The panel port is listening outside loopback: {endpoint}",
+            ).format(endpoint=endpoint))
 
     # With Docker's userland proxy disabled, DNAT can publish a port without an ss listener.
     interfaces = json.loads(
@@ -66,7 +84,10 @@ def check_server_port(port):
         if info.get("scope") == "global" and not ipaddress.ip_address(info["local"]).is_loopback
     }
     if not addresses:
-        raise ValueError("На VPS не удалось определить сетевые адреса для проверки панели")
+        raise ValueError(tr(
+            "На VPS не удалось определить сетевые адреса для проверки панели",
+            "Could not determine the VPS network addresses for the panel check",
+        ))
     for host in sorted(addresses):
         try:
             connection = socket.create_connection((host, port), timeout=3)
@@ -74,10 +95,16 @@ def check_server_port(port):
             continue
         except OSError as exc:
             raise ValueError(
-                f"Проверка порта {port} на адресе VPS {host} не дала однозначного результата: {exc}"
+                tr(
+                    "Проверка порта {port} на адресе VPS {host} не дала однозначного результата: {exc}",
+                    "The check of port {port} on VPS address {host} was inconclusive: {exc}",
+                ).format(port=port, host=host, exc=exc)
             ) from exc
         with connection:
-            raise ValueError(f"VPS принимает соединение с панельным портом {port} на адресе {host}")
+            raise ValueError(tr(
+                "VPS принимает соединение с панельным портом {port} на адресе {host}",
+                "The VPS accepts connections to panel port {port} on {host}",
+            ).format(port=port, host=host))
 
 
 if __name__ == "__main__":
