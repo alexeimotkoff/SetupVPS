@@ -20,7 +20,7 @@ import vps_delete
 import vps_trojan
 from panel_api import PanelRejected
 from setup_i18n import set_language, tr
-from vps_ports import DATA, JOURNAL, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
+from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
 
 
 INSTALL_ID_FILE = Path("/etc/setup-vps-install-id")
@@ -84,11 +84,7 @@ def validate_request(request):
         request["port"] = port_number(request.get("port"))
     elif action == "trojan.create":
         routes = request.get("routes", vps_trojan.default_routes())
-        if routes not in vps_trojan.ROUTE_CHOICES:
-            raise OperatorError(tr(
-                "Неизвестный набор маршрутов. Выберите none или ru-route.",
-                "Unknown routing preset. Choose none or ru-route."
-            ))
+        vps_trojan.route_preset(routes)
         request["routes"] = routes
         if request.get("port") is not None:
             request["port"] = port_number(request["port"])
@@ -274,6 +270,7 @@ def execute(request, *, access_key=None):
         password = request["panel_password"]
         if action.startswith("port."):
             item = (request["port"], request["protocol"])
+            vps_delete.recover_deletions(stack, DATA, keep_port=item if action == "port.add" else None)
             values = manage(PROJECT, DATA, stack, action.split(".")[1], item)
             return {"ports": published_ports(values)}
         if action == "trojan.create":
@@ -286,19 +283,18 @@ def execute(request, *, access_key=None):
             ).format(port=port), "url": link}], "notes": []})
 
         # Port recovery may recreate the panel container. Log in after recovery.
-        if action == "snapshot" or (DATA / JOURNAL).exists():
+        vps_delete.recover_deletions(stack, DATA)
+        if action == "snapshot":
             ports = manage(PROJECT, DATA, stack, "list")
         panel = vps_client.local_panel(stack, DATA, password)
         pins = vps_client.ClientAttachPins(stack)
         if action == "snapshot":
-            vps_delete.recover_owner(panel, DATA, pins)
             return inventory(panel, ports)
         notices = []
         pins.recover(notices.append)
         if action in vps_delete.FIELDS:
             target = {field: request[field] for field in vps_delete.FIELDS[action]}
             return vps_delete.remove(panel, DATA, pins, action, target)
-        vps_delete.recover_owner(panel, DATA, pins)
         profiles = vps_client.client_profiles(
             panel, (DATA / "public-ip").read_text().strip(), action.split(".")[1],
             request.get("name") or None, request.get("ports") or None,

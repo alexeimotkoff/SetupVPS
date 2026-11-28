@@ -806,12 +806,12 @@ def main(argv=None):
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     with installation_lock(DATA):
         stack = Stack(PROJECT)
+        from vps_delete import recover_deletions
+        recover_deletions(stack, DATA)
         address = (DATA / "public-ip").read_text().strip()
         panel = local_panel(stack, DATA)
         pins = ClientAttachPins(stack)
         pins.recover()
-        from vps_delete import recover_owner
-        recover_owner(panel, DATA, pins)
         run(panel, address, args.action, name, ports, pins=pins)
 
 

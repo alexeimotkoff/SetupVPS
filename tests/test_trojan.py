@@ -722,8 +722,8 @@ class CreateRollbackTests(unittest.TestCase):
         self.panel.request.side_effect = self.request
         self.server = Mock(spec=trojan.Server)
         self.server.listening.side_effect = lambda port: bool(self.row and self.row["enable"])
-        self.server.routes_active.side_effect = lambda: (
-            trojan.required_rules(self.active) == self.active["routing"]["rules"]
+        self.server.routes_active.side_effect = lambda preset: (
+            trojan.required_rules(self.active, preset) == self.active["routing"]["rules"]
         )
         self.server.replace_rules.side_effect = self.replace_rules
         self.server.occupied_names.return_value = []
@@ -775,6 +775,21 @@ class CreateRollbackTests(unittest.TestCase):
         self.server.routes_active.assert_not_called()
         self.server.replace_rules.assert_not_called()
         self.assertFalse(any(c.args[0].endswith("/restartXrayService") for c in self.panel.request.call_args_list))
+
+    def test_another_listed_preset_uses_its_own_rules_in_the_cli_and_xray(self):
+        other = trojan.RoutePreset("example-route", ("Описание примера", "Example routing"),
+                                   {"domain": ("domain:example.org",)})
+        with patch.dict(trojan.ROUTE_CHOICES, {other.name: other}), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", return_value="2"), patch.object(sys, "stderr", new_callable=io.StringIO) as menu:
+            choice = trojan.prompt_routes()
+            self.assertIn(f"2 — {other.name}", menu.getvalue())
+            self.assertEqual(choice, other.name)
+            trojan.create(self.port, self.owner, self.panel, self.server, Mock(), routes=choice)
+            expected = {"type": "field", "outboundTag": "blocked", "domain": ["domain:example.org"]}
+            self.assertEqual(self.active["routing"]["rules"], [
+                self.original["routing"]["rules"][0], expected, *self.original["routing"]["rules"][1:],
+            ])
 
     def test_preset_refuses_script_routing_before_add_or_restart(self):
         self.template["routing"]["script"] = "custom"

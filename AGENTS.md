@@ -1,22 +1,41 @@
 # SetupVPS
 
-SetupVPS runs on a Windows operator's PC and provisions a fresh Ubuntu or Debian VPS over SSH. The desktop and console wizards share one installer. The server runs 3x-ui, Xray and PostgreSQL. A new installation publishes the first VPN port. The operator creates inbounds and clients afterwards.
+SetupVPS provisions a fresh Ubuntu or Debian VPS from Windows over OpenSSH. It installs 3x-ui, Xray and PostgreSQL, exposes the panel through an SSH tunnel and publishes the first VPN port. The operator creates inbounds and clients afterwards.
 
 ## Start here
 
-- For an operator, use the [English quick start](README.md) or [русскую инструкцию](README.ru.md). For guided setup or recovery with an assistant, use the repository [setup-vps skill](.agents/skills/setup-vps/SKILL.md).
-- For changes to the installer, desktop app, networking or server tools, start with the relevant section of the [architecture map](docs/architecture.md). The [operator reference](docs/reference.md) and its [Russian edition](docs/reference.ru.md) cover flags, recovery, routing and storage.
-- Follow the user's language. Use concise Russian by default. Use fictional aliases and documentation IPs such as `my-vps` and `203.0.113.10` in examples.
+- Find the module for a change in the [architecture map](docs/architecture.md). For requirements, flags, storage and recovery, see the [operator reference](docs/reference.md) or [русский справочник](docs/reference.ru.md).
+- For guided setup, use the [English quick start](README.md), [русскую инструкцию](README.ru.md) or the [setup-vps skill](.agents/skills/setup-vps/SKILL.md). Follow the user's language. Use concise Russian by default.
 
-## When changing the project
+## Where changes belong
 
-- Keep installation and resume logic in `setup_vps.py`. The desktop adapts prompts and progress in `desktop_install.py`. Keep new operator-facing text bilingual with `setup_i18n.tr` and update both READMEs when the workflow changes.
-- Keep each installation's key, host identity, ports, usernames and state together. Verify the new SSH login from the PC before closing the old path and verify again after applying the firewall. Preserve compatibility with saved profiles and interrupted operations.
-- A new VPS keeps the panel's default routes. When managing inbounds, preserve rule order and existing clients' credentials. Include new server-side dependencies in `provision.SERVER_ASSETS` and check the executable build if its payload changes.
-- Work on the repository for installer changes. Use a live VPS only for the operation and target the user requested. Keep real credentials, SSH keys, state files and installation logs out of patches and examples.
+| Change | Implementation |
+| --- | --- |
+| Installation and resume | `setup.cmd` (Python 3.9+) and the PySide6 desktop (Python 3.10+ from source) share `setup_vps.install`. `desktop_install.py` adapts prompts and maps installer phases and `SETUPVPS` JSON events to progress. |
+| Server payload | `provision.py` runs standalone during bootstrap and recovery. Keep VPS modules compatible with system Python 3.8+. Check its 3x-ui and Xray pins alongside the image tags in `compose.yaml`. Use `SERVER_ASSETS` for shipped files and `TOOL_FILES` for in-place management updates. |
+| Management | `desktop_backend.py` updates stale tools on connect. It sends signed requests through the SSH-forwarded `/run/setup-vps-desktop.sock` to `vps_desktop.py`, which shares operations with the CLI. `panel_api.py` handles 3x-ui sessions. Keep remote work off the UI thread and the busy indicator active through refresh. |
+| Language | Use `setup_i18n.tr` for Russian and English text, or the standalone `tr` in `provision.py`. Russian Windows defaults to Russian, all other display languages to English. Desktop preferences use `QSettings("SetupVPS", "Desktop")`. Update both READMEs when a workflow changes. |
 
-Run the suite from the repository root. Use the desktop virtual environment for the Qt tests.
+## Behavior to preserve
+
+- **SSH cutover** starts with provider `root` or passwordless `sudo`. The new SSH user elevates with `su -`. Reuse the UUID, keys, pinned host identity, usernames and ports on resume, including for legacy profiles. Prove the new login from the PC before closing provider access. Keep timer and boot rollback armed until a fresh login succeeds through the firewall. Check `ssh.service` and `ssh.socket` for the next boot, then confirm the installation ID and changed boot ID. Mark the profile verified after testing the alias, panel isolation and tunneled URL. [Recovery](docs/reference.md#recovery)
+- **Package preflight** checks resources and required downloads before SSH cutover. Wait for first-boot jobs and APT, dpkg and debconf locks. Retry safe transfers once after 60 seconds on transient network failures. Optional Speedtest failures produce a warning outside the login details.
+- **The four ports** serve public SSH, public VPN, the VPS loopback panel and the PC tunnel endpoint. PostgreSQL stays on the private Docker bridge. `ingress.py` filters before Docker DNAT. `vps_ports.manage` edits the marked Compose mappings under `/var/lib/setup-vps/install.lock` and maintains Fail2ban's port list. Open the firewall after container verification and close it before recreation. Verify PostgreSQL identity during recovery.
+- **A new installation** keeps panel routing defaults. Trojan uses TCP without TLS and picks a free TCP port if the first VPN port is occupied in automatic mode. Extend `vps_trojan.ROUTE_CHOICES` for new presets. Russian preselects `ru-route`, English `none`. Keep existing rules for `none`. Selected rules take precedence panel-wide, skip effective duplicates and preserve unrelated rule order.
+- **Client credentials** survive attachment to additional inbounds. After an uncertain write, verify record identity and assignments before retrying. Deleting a local inbound keeps client accounts and closes its managed mapping when no other local inbound uses the same port and transport. Remote-node deletion preserves the main VPS ports. [Management commands](docs/reference.md#connections)
+- **Windows profiles** at `%USERPROFILE%\.ssh\vps-setup\<alias>.state` save generated passwords under per-user DPAPI. “Remember” also saves the provider password or key passphrase and the new SSH key passphrase. Local rollback archives the profile and keys. The provider controls VPS deletion. Diagnose failures from the alias's latest installation log (`.install.log` on current versions). Keep `receipt()` output (**LOGIN DETAILS** / **ДАННЫЕ ДЛЯ ВХОДА**) out of logs.
+
+## Verification
+
+The desktop app was tested on **Windows 11 x64**. Both the PySide6 UI tests and the packaged executable's startup check (`SetupVPS.exe --self-test`) passed.
+
+Run from the repository root. Install `requirements-desktop.txt` in a Python 3.10+ virtual environment for offscreen Qt tests.
 
 ```powershell
 python -X utf8 -B -m unittest discover -s tests -q
+git diff --check
 ```
+
+Linux tests cover server logic. Report platform skips and label checks that used fixtures. Check DPAPI, Windows OpenSSH and the launchers on Windows. `desktop.cmd` runs from source. For packaging or payload changes, build with `SetupVPS.spec` on Windows and run `dist\SetupVPS.exe --self-test`. [Build instructions](README.md#run-or-build-the-app-from-source)
+
+Use a live VPS only for the requested operation and target. Keep credentials, SSH keys, state files, client links and real logs out of patches. Use examples such as `my-vps` and `203.0.113.10`.

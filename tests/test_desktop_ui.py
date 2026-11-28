@@ -978,10 +978,37 @@ class DesktopUiTests(unittest.TestCase):
             with self.subTest(language=language):
                 set_language(language)
                 dialog = TrojanDialog(self.window)
+                dialog.show()
                 self.assertEqual(dialog.parameters()["routes"], expected)
-                dialog.routes.setCurrentIndex(dialog.routes.findData(other))
-                self.assertEqual(dialog.parameters()["routes"], other)
+                heights = {}
+                for choice in (expected, other, expected):
+                    dialog.routes.setCurrentIndex(dialog.routes.findData(choice))
+                    self.app.processEvents()
+                    self.assertEqual(dialog.parameters()["routes"], choice)
+                    hints = [hint.text() for hint in dialog.findChildren(QLabel) if hint.isVisible()]
+                    self.assertEqual(any("ru-route" in text for text in hints), choice == "ru-route")
+                    port_hint = "первый VPN-порт" if language == "ru" else "first VPN port"
+                    self.assertTrue(any(port_hint in text for text in hints))
+                    heights[choice] = dialog.height()
+                self.assertLess(heights["none"], heights["ru-route"])
                 dialog.close()
+
+    def test_trojan_dialog_shows_the_selected_catalog_description(self):
+        from desktop_forms import TrojanDialog
+        import vps_trojan
+
+        other = vps_trojan.RoutePreset("example-route", ("Описание примера", "Example routing"),
+                                       {"domain": ("domain:example.org",)})
+        with patch.dict(vps_trojan.ROUTE_CHOICES, {other.name: other}), patch.dict(os.environ, SETUPVPS_LANGUAGE="en"):
+            dialog = TrojanDialog(self.window)
+            dialog.show()
+            dialog.routes.setCurrentIndex(dialog.routes.findData(other.name))
+            self.app.processEvents()
+            self.assertEqual(dialog.parameters()["routes"], other.name)
+            hints = [hint.text() for hint in dialog.findChildren(QLabel) if hint.isVisible()]
+            self.assertIn("Example routing", hints)
+            self.assertFalse(any("ru-route" in text for text in hints))
+            dialog.close()
 
     def test_port_removal_requires_confirmation_and_preserves_protocol(self):
         self.load_snapshot()
@@ -1014,8 +1041,11 @@ class DesktopUiTests(unittest.TestCase):
             if action == "snapshot":
                 return snapshot
             if action == "inbound.delete":
-                snapshot["inbounds"].pop(1)
-                snapshot["clients"][0]["inbound_ids"] = [3]
+                snapshot["inbounds"] = [r for r in snapshot["inbounds"] if r["id"] != params["inbound_id"]]
+                for client in snapshot["clients"]:
+                    client["inbound_ids"].remove(params["inbound_id"])
+                if not params["node_id"]:
+                    snapshot["ports"].clear()
             if action == "client.delete":
                 snapshot["clients"].clear()
                 return {"notes": ["Имя клиента защищено до перезапуска панели."]}
@@ -1056,6 +1086,15 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(page.inbounds.rowCount(), 1)
         self.assertEqual(page.ports.rowCount(), 1)
         self.assertFalse(page.findChild(QPushButton, "deleteClient").isEnabled())
+        page.tabs.setCurrentWidget(page.inbound_page)
+        page.inbounds.setCurrentCell(0, 0)
+        self.button(page, "deleteInbound")
+        dialog = self.app.activeModalWidget()
+        self.assertIn("закроет порт", dialog.informativeText())
+        self.assertIn("TCP", dialog.informativeText())
+        next(b for b in dialog.buttons() if dialog.buttonRole(b) == QMessageBox.ButtonRole.DestructiveRole).click()
+        self.until(lambda: self.window.job is None)
+        self.assertEqual(page.ports.rowCount(), 0)
 
     def test_old_snapshots_without_record_ids_disable_destructive_actions(self):
         self.load_snapshot()

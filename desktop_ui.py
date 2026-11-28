@@ -25,6 +25,7 @@ from desktop_forms import (
 from desktop_widgets import IconButton, InstallLog, ProfileBusyOverlay
 from setup_i18n import get_language, set_language, system_language, tr
 from setup_vps import speedtest_warning
+from vps_delete import inbound_deletion_impact
 
 
 def themes():
@@ -1529,9 +1530,7 @@ class MainWindow(QMainWindow):
             self.confirm_removal(
                 tr("Удаление входа", "Delete inbound"),
                 tr("Удалить вход «{}»?", "Delete inbound “{}”?").format(inbound_title(inbound)),
-                tr("Ссылки через этот вход перестанут работать. Учётные записи клиентов и публикация порта "
-                   "сохранятся.", "Links through this inbound will stop working. Client accounts and the port "
-                   "mapping will be kept."),
+                inbound_deletion_impact(params["node_id"]),
                 "inbound.delete", params,
             )
 

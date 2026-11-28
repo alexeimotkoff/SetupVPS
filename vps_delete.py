@@ -7,9 +7,11 @@ import sys
 import uuid
 
 import vps_client
+import vps_ports
 from panel_api import PanelRejected
 from setup_i18n import ArgumentParser, set_language, system_language, tr
 from vps_ports import DATA, PROJECT, OperatorError, Stack, atomic, finish, installation_lock
+from vps_trojan import port_ranges
 
 
 INBOUND = "inbound.delete"
@@ -19,11 +21,24 @@ FIELDS = {
     CLIENT: ("client_id", "name"),
 }
 OPTIONS = "panel/api/inbounds/options"
+TRANSPORTS = {"tcp", "udp"}
 
 
 def inbound_target(row):
     return dict(inbound_id=row["id"], port=row["port"], tag=row.get("tag") or "",
                 protocol=row["protocol"], remark=row.get("remark") or "", node_id=row.get("nodeId") or 0)
+
+
+def inbound_deletion_impact(node_id):
+    if node_id:
+        return tr("Ссылки через этот вход перестанут работать. Учётные записи клиентов и порты основного VPS сохранятся.",
+                  "Links through this inbound will stop working. Client accounts and ports on the main VPS will be kept.")
+    return tr("Ссылки через этот вход перестанут работать. Учётные записи клиентов сохранятся. "
+              "SetupVPS закроет порт, если его больше не использует другой вход с тем же транспортом (TCP или UDP). "
+              "При закрытии порта активные VPN-соединения могут ненадолго прерваться.",
+              "Links through this inbound will stop working. Client accounts will be kept. "
+              "SetupVPS will close the port if no other inbound uses it over the same transport (TCP or UDP). "
+              "Closing the port may briefly interrupt active VPN connections.")
 
 
 def validate(action, target):
@@ -124,6 +139,119 @@ def removed(pins, action, target):
     return result == "t"
 
 
+def listener_transports(row):
+    """Public socket types, distinct from the traffic carried inside a VPN."""
+    protocol = row["protocol"]
+    network = row.get("network") or "tcp"
+    if protocol in ("wireguard", "amneziawg", "hysteria", "hysteria2", "tuic"):
+        return {"udp"}
+    if protocol in ("shadowsocks", "dokodemo-door", "tunnel"):
+        networks = row.get("networks") or "tcp"
+        requested = {n.strip().lower() for n in (networks.split(",") if isinstance(networks, str) else networks)}
+        sockets = {"udp"} if "udp" in requested else set()
+        if "tcp" not in requested:
+            return sockets
+    elif protocol in ("socks", "mixed"):
+        sockets = {"udp"} if row.get("udp") is True else set()
+    elif protocol in ("trojan", "vless", "vmess", "http", "mtproto", "masque"):
+        sockets = set()
+    else:
+        return None
+    alpn = row.get("alpn") or []
+    if network == "masque" or protocol == "masque":
+        if "h2" in alpn:
+            sockets.add("tcp")
+        if "h3" in alpn or "h2" not in alpn:
+            sockets.add("udp")
+    elif network in ("kcp", "mkcp", "quic", "hysteria", "udp"):
+        sockets.add("udp")
+    elif network in ("xhttp", "splithttp"):
+        sockets.add("udp" if row.get("security") == "tls" and alpn == ["h3"] else "tcp")
+    elif network == "xdrive":
+        return sockets  # XDRIVE exchanges data through storage instead of a public listener.
+    elif network in ("tcp", "raw", "ws", "websocket", "grpc", "http", "h2", "httpupgrade"):
+        sockets.add("tcp")
+    else:
+        return None
+    return sockets
+
+
+def port_listeners(pins, port):
+    # /inbounds/options only lists the signed-in user's rows. Include every local
+    # account, disabled inbounds and the base Xray template, without reading credentials into Python.
+    rows = json.loads(pins.sql("""
+        WITH listeners AS (
+            SELECT id, to_jsonb(port) AS port, protocol,
+                   NULLIF(stream_settings, '')::jsonb AS stream, NULLIF(settings, '')::jsonb AS config
+            FROM public.inbounds WHERE port = :'port'::integer AND COALESCE(node_id, 0) = 0
+            UNION ALL
+            SELECT NULL, item->'port', item->>'protocol', item->'streamSettings', item->'settings'
+            FROM (SELECT value::jsonb AS template FROM public.settings
+                  WHERE key = 'xrayTemplateConfig' ORDER BY id LIMIT 1) s
+            CROSS JOIN LATERAL jsonb_array_elements(template->'inbounds') item
+        )
+        SELECT COALESCE(json_agg(json_build_object(
+            'id', id, 'port', port, 'protocol', protocol, 'network', stream->>'network',
+            'security', stream->>'security', 'alpn', stream->'tlsSettings'->'alpn',
+            'networks', COALESCE(config->'network', config->'allowedNetwork'), 'udp', config->'udp'
+        )), '[]') FROM listeners;
+    """, port=port))
+    return [r for r in rows if r["id"] is not None or any(port in span for span in port_ranges(r["port"]))]
+
+
+def deletion_ports(data, pins, target, notes):
+    port = target["port"]
+    if target["node_id"] or not port:
+        return []
+    published = vps_ports.manage(pins.stack.project, data, pins.stack, "list")
+    mapped = {proto for number, proto in published if number == port}
+    if not mapped:
+        return []
+    for row in port_listeners(pins, port):
+        if row["id"] == target["inbound_id"]:
+            transports = listener_transports(row)
+            if transports is not None:
+                return sorted(mapped & transports)
+            notes.append(tr("Не удалось определить транспорт входа. Проверьте порт {port} во вкладке «Порты» "
+                            "или командой vps-port list.",
+                            "Could not identify the inbound transport. Check port {port} under Ports "
+                            "or with vps-port list.").format(port=port))
+            break
+    return []
+
+
+def close_unused_ports(data, pins, path, pending):
+    port = pending["target"]["port"]
+
+    def in_use(proto):
+        for row in port_listeners(pins, port):
+            transports = listener_transports(row)
+            if transports is None or proto in transports:
+                return True
+        return False
+
+    def verify_unused(proto):
+        if in_use(proto):
+            raise OperatorError(tr("Другой вход занял порт.", "Another inbound claimed the port."))
+
+    for proto in pending["close_ports"].copy():
+        if proto not in TRANSPORTS:
+            raise ValueError(tr("Некорректный транспорт в журнале удаления.", "Invalid transport in deletion journal."))
+        try:
+            if not in_use(proto):
+                vps_ports.manage(pins.stack.project, data, pins.stack, "remove", (port, proto),
+                                 verify_ready=lambda: verify_unused(proto))
+        except Exception as error:
+            raise OperatorError(tr(
+                "Вход удалён. Закрытие {port}/{proto} не подтверждено. Обновите данные VPS или выполните "
+                "vps-port list, чтобы повторить проверку и закрыть свободный порт.",
+                "The inbound was deleted. Closure of {port}/{proto} could not be confirmed. Refresh the VPS "
+                "or run vps-port list to check again and close the port if it is unused.",
+            ).format(port=port, proto=proto)) from error
+        pending["close_ports"].remove(proto)
+        atomic(path, json.dumps(pending).encode())
+
+
 def owner_file(data, target):
     return data / f"trojan-{target['port']}.json"
 
@@ -134,16 +262,28 @@ def owns_marker(data, target):
                 and json.loads(marker.read_bytes()).get("tag") == target["tag"])
 
 
-def reconcile(panel, data, pins, path, pending):
+def reconcile(data, pins, path, pending, *, keep_port=None):
     action, target = pending["action"], pending["target"]
     validate(action, target)
     guard = path.stem.replace("-", "_")
     if not re.fullmatch(r"setup_vps_delete_[0-9a-f]{32}", guard):
         raise ValueError(tr("Некорректный журнал удаления.", "Invalid deletion journal."))
+    if (action == INBOUND and keep_port and target["port"] == keep_port[0]
+            and keep_port[1] in pending.get("close_ports", ())):
+        # An explicit later port.add takes precedence even if the panel POST is still in flight.
+        pending["close_ports"].remove(keep_port[1])
+        atomic(path, json.dumps(pending).encode())
     if pending["owner"] and owns_marker(data, target):
-        if not any(not r.get("nodeId") and r["port"] == target["port"] and r.get("tag") == target["tag"]
-                   for r in rows_for(panel.request, INBOUND)):
+        marker_in_use = pins.sql("""SELECT 1 FROM public.inbounds WHERE COALESCE(node_id,0) = 0
+                                    AND port = :'port'::integer AND tag = :'tag' LIMIT 1;""", **target)
+        if not marker_in_use:
             finish(owner_file(data, target))
+    if action == INBOUND and pending.get("close_ports"):
+        if removed(pins, action, target):
+            close_unused_ports(data, pins, path, pending)
+        elif not pins.sql("SELECT 1 FROM public.inbounds WHERE id = :'inbound_id'::bigint;", **target):
+            # An orphaned assignment still prevents confirmation. Keep the intent for the next refresh.
+            return
     if pending["sending"] and pins.generation_alive(*pending["generation"]):
         # A disconnected request may still be scheduled on this Go process. Keep the
         # identity reserved until even a delayed request cannot reach a replacement.
@@ -155,18 +295,18 @@ def reconcile(panel, data, pins, path, pending):
     finish(path)
 
 
-def recover_owner(panel, data, pins=None):
-    """Reconcile interrupted panel deletes before a new client or Trojan can reuse the identity."""
+def recover_deletions(stack, data, *, keep_port=None):
+    """Finish interrupted deletions before opening a panel session or reusing a port."""
+    if (data / vps_ports.JOURNAL).exists():
+        vps_ports.manage(stack.project, data, stack, "list")
     for path in sorted(data.glob("setup-vps-delete-*.json")):
-        if pins is None:
-            pins = vps_client.ClientAttachPins(Stack(PROJECT))
-        reconcile(panel, data, pins, path, json.loads(path.read_bytes()))
+        reconcile(data, vps_client.ClientAttachPins(stack), path, json.loads(path.read_bytes()), keep_port=keep_port)
 
 
 def remove(panel, data, pins, action, target):
     validate(action, target)
-    recover_owner(panel, data, pins)
     generation = pins.generation()
+    notes = []
     with panel.connection() as send:
         present = selected(send, action, target)
         if not present:
@@ -189,6 +329,8 @@ def remove(panel, data, pins, action, target):
                 endpoint = (f"panel/api/inbounds/del/{target['inbound_id']}" if action == INBOUND else
                             vps_client.CLIENTS + "del/" + vps_client.client_path(target["name"]))
                 pending["owner"] = action == INBOUND and owns_marker(data, target)
+                if action == INBOUND:
+                    pending["close_ports"] = deletion_ports(data, pins, target, notes)
                 pending["sending"] = True
                 atomic(path, json.dumps(pending).encode())
                 try:
@@ -206,14 +348,14 @@ def remove(panel, data, pins, action, target):
                     "Удаление не завершено. Обновите список, проверьте оставшиеся привязки и повторите удаление.",
                     "Deletion is incomplete. Refresh the list, check the remaining assignments and retry.",
                 ))
-            if pending["sending"]:
-                return {"notes": [tr(
-                    "Удаление подтверждено. После потери ответа выбранные идентификаторы защищены до перезапуска 3xui.",
-                    "Removal was confirmed. After the lost response, the selected identity is reserved until 3xui restarts.",
-                )]}
-            return {}
         finally:
-            reconcile(panel, data, pins, path, pending)
+            reconcile(data, pins, path, pending)
+        if pending["sending"] and path.exists():
+            notes.append(tr(
+                "Удаление подтверждено. После потери ответа выбранные идентификаторы защищены до перезапуска 3xui.",
+                "Removal was confirmed. After the lost response, the selected identity is reserved until 3xui restarts.",
+            ))
+        return {"notes": notes} if notes else {}
 
 
 def main(argv=None):
@@ -229,10 +371,10 @@ def main(argv=None):
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     with installation_lock(DATA):
         stack = Stack(PROJECT)
+        recover_deletions(stack, DATA)
         panel = vps_client.local_panel(stack, DATA)
         pins = vps_client.ClientAttachPins(stack)
         pins.recover()
-        recover_owner(panel, DATA, pins)
         action = INBOUND if args.kind == "inbound" else CLIENT
         rows = rows_for(panel.request, action)
         if not rows:
@@ -252,9 +394,9 @@ def main(argv=None):
                 raise OperatorError(tr("Запись отсутствует.", "Record not found."))
         if action == INBOUND:
             target = inbound_target(row)
-            print(tr("Удалить вход {label} (ID {id})? Клиенты и публикации портов сохранятся.",
-                     "Delete inbound {label} (ID {id})? Client accounts and port publications will be retained.")
+            print(tr("Удалить вход {label} (ID {id})?", "Delete inbound {label} (ID {id})?")
                   .format(label=vps_client.inbound_label(row), id=row["id"]))
+            print(inbound_deletion_impact(target["node_id"]))
         else:
             target = dict(client_id=row["id"], name=row["email"])
             print(tr("Удалить клиента {name} (ID {id}) и все его привязки ({count})?",

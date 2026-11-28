@@ -484,19 +484,15 @@ class TrojanDialog(FormDialog):
         self.public_ip = line(hint=tr("Использовать адрес VPS", "Use the VPS address"))
         self.routes = QComboBox()
         self.routes.setObjectName("routePreset")
-        self.routes.addItem(tr("Не добавлять", "None"), "none")
-        self.routes.addItem("ru-route", "ru-route")
+        for name, preset in vps_trojan.ROUTE_CHOICES.items():
+            self.routes.addItem(preset.name if preset else tr("Не добавлять", "None"), name)
         self.routes.setCurrentIndex(self.routes.findData(vps_trojan.default_routes()))
         form.addRow(tr("Порт, TCP", "Port, TCP"), self.port)
         form.addRow(tr("Публичный IP", "Public IP"), self.public_ip)
         form.addRow(tr("Маршруты панели", "Panel routing"), self.routes)
         self.body.addLayout(form)
-        self.body.addWidget(label(tr(
-            "ru-route добавляет для всех входов панели правила блокировки российских адресов и доменов, "
-            "частных IP и BitTorrent. Уже действующие совпадения пропускаются.",
-            "ru-route adds rules that block Russian IPs and domains, private IPs and BitTorrent "
-            "for all panel inbounds. Rules already in effect are skipped."
-        ), "hint"))
+        self.route_hint = label(role="hint")
+        self.body.addWidget(self.route_hint)
         self.body.addWidget(label(tr(
             "В режиме «Автоматически» мастер использует первый VPN-порт. Если на нём уже есть вход, мастер "
             "выберет случайный свободный TCP-порт. Публикация нового порта может кратковременно прервать "
@@ -508,6 +504,17 @@ class TrojanDialog(FormDialog):
         self.error.hide()
         self.body.addWidget(self.error)
         self.add_buttons(tr("Создать", "Create"), self.validate)
+        self.routes.currentIndexChanged.connect(self.update_route_hint)
+        self.update_route_hint()
+
+    def update_route_hint(self):
+        preset = vps_trojan.ROUTE_CHOICES.get(self.routes.currentData())
+        description = tr(*preset.description) if preset else ""
+        self.route_hint.setText(description)
+        self.route_hint.setVisible(bool(description))
+        if self.isVisible():
+            self.body.activate()
+            self.resize(self.width(), self.heightForWidth(self.width()))
 
     def validate(self):
         address = self.public_ip.text().strip()

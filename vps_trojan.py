@@ -14,6 +14,8 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+from typing import Tuple
 from urllib.parse import quote, urlencode
 
 from panel_api import DuplicateClientEmail, Panel, check_xray_config
@@ -23,7 +25,6 @@ from vps_ports import (
 )
 
 NAME = "trojan-connection"
-ROUTE_CHOICES = ("none", "ru-route")
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
 STANDARD_OUTBOUNDS = (("direct", "freedom"), ("blocked", "blackhole"))
 RULE_METADATA = {"type", "outboundTag", "enabled", "comment", "ruleTag", "domainMatcher"}
@@ -53,6 +54,35 @@ BLOCK_VALUES = {
         ),
     ),
 }
+
+
+@dataclass(frozen=True)
+class RoutePreset:
+    name: str
+    description: Tuple[str, str]
+    block_values: dict
+
+
+RU_ROUTE = RoutePreset(
+    name="ru-route",
+    description=(
+        "ru-route добавляет для всех входов панели правила блокировки российских адресов и доменов, "
+        "частных IP и BitTorrent. Уже действующие совпадения пропускаются.",
+        "ru-route adds rules that block Russian IPs and domains, private IPs and BitTorrent "
+        "for all panel inbounds. Rules already in effect are skipped.",
+    ),
+    block_values=BLOCK_VALUES,
+)
+ROUTE_CHOICES = {"none": None, RU_ROUTE.name: RU_ROUTE}
+
+
+def route_preset(name):
+    if isinstance(name, str) and name in ROUTE_CHOICES:
+        return ROUTE_CHOICES[name]
+    raise OperatorError(tr(
+        "Неизвестный набор маршрутов. Доступные варианты: {}.",
+        "Unknown routing preset. Available options: {}.",
+    ).format(", ".join(ROUTE_CHOICES)))
 
 
 def api_route(rule, api_tag):
@@ -98,15 +128,15 @@ def may_shadow(rule, field, value):
     return True
 
 
-def required_rules(template):
+def required_rules(template, preset=RU_ROUTE):
     routing = template.get("routing") or {}
     if routing.get("script"):
         raise OperatorError(tr(
-            "ru-route требует маршрутизацию по правилам. В панели активен routing.script. "
+            "{name} требует маршрутизацию по правилам. В панели активен routing.script. "
             "Выберите none для работы с текущим скриптом.",
-            "ru-route requires rule-based routing. The panel has an active routing.script. "
+            "{name} requires rule-based routing. The panel has an active routing.script. "
             "Choose none to keep using the script.",
-        ))
+        ).format(name=preset.name))
     outbounds = {(row.get("tag"), row.get("protocol")) for row in template.get("outbounds", [])}
     for tag, protocol in STANDARD_OUTBOUNDS:
         if (tag, protocol) not in outbounds:
@@ -119,7 +149,7 @@ def required_rules(template):
     api_tag = (template.get("api") or {}).get("tag", "api")
     boundary, moved_api = preset_position(rules, api_tag)
     additions = []
-    for field, required in BLOCK_VALUES.items():
+    for field, required in preset.block_values.items():
         # A rule with another condition applies only when BOTH conditions match.
         fields = {"domain", "domains"} if field == "domain" else {field}
         active = []
@@ -422,7 +452,7 @@ class Server:
                 )
             )
 
-    def routes_active(self):
+    def routes_active(self, preset=RU_ROUTE):
         # The full running configuration contains credentials. Read only routing and outbound types.
         probe = (
             "import json,pathlib; p=pathlib.Path('/app/bin/config.json'); "
@@ -434,7 +464,7 @@ class Server:
         )
         config = json.loads(self.stack.compose("exec", "-T", "3xui", "python3", "-c", probe))
         try:
-            return required_rules(config) == config["routing"]["rules"]
+            return required_rules(config, preset) == config["routing"]["rules"]
         except (KeyError, ValueError):
             return False
 
@@ -463,12 +493,16 @@ def panel_template(panel):
     return (json.loads(settings) if isinstance(settings, str) else settings)["xraySetting"]
 
 
+def port_ranges(value):
+    for part in str(value).split(","):
+        match = re.fullmatch(r"([0-9]{1,5})(?:\s*-\s*([0-9]{1,5}))?", part.strip())
+        if match:
+            yield range(int(match[1]), min(65535, int(match[2] or match[1])) + 1)
+
+
 def template_port_ranges(template):
     for row in template.get("inbounds", []):
-        for part in str(row.get("port", "")).split(","):
-            match = re.fullmatch(r"([0-9]{1,5})(?:\s*-\s*([0-9]{1,5}))?", part.strip())
-            if match:
-                yield range(int(match[1]), min(65535, int(match[2] or match[1])) + 1)
+        yield from port_ranges(row.get("port", ""))
 
 
 def restore_rules(panel, server, applied, before, insert_at, empty_shape=None, moved_api=()):
@@ -520,7 +554,7 @@ def restore_rules(panel, server, applied, before, insert_at, empty_shape=None, m
 
 
 @contextmanager
-def apply_routes(panel, server, original, desired, row, already_published):
+def apply_routes(panel, server, original, desired, row, already_published, preset=RU_ROUTE):
     original_routing = original.get("routing") or {}
     before = original_routing.get("rules") or []
     after = desired["routing"]["rules"]
@@ -568,9 +602,9 @@ def apply_routes(panel, server, original, desired, row, already_published):
         undo = record
     restart = "panel/api/server/restartXrayService"
     try:
-        if changed or not server.routes_active():
+        if changed or not server.routes_active(preset):
             panel.request(restart, {})
-            if not server.routes_active():
+            if not server.routes_active(preset):
                 raise RuntimeError(tr(
                     "Xray не применил базовые правила маршрутизации.",
                     "Xray did not apply the base routing rules.",
@@ -635,7 +669,8 @@ def add_named_inbound(panel, server, spec, owner):
                 raise
 
 
-def create(port, owner, panel, server, publish, *, routes="ru-route", allow_resume=True, already_published=False):
+def create(port, owner, panel, server, publish, *, routes=RU_ROUTE.name, allow_resume=True, already_published=False):
+    preset = route_preset(routes)
     rows = panel.request("panel/api/inbounds/list/slim") or []
     local = [r for r in rows if not r.get("nodeId")]
     collision = [r for r in local if r["port"] == port or r["tag"] == owner["tag"]]
@@ -664,8 +699,8 @@ def create(port, owner, panel, server, publish, *, routes="ru-route", allow_resu
         ).format(port=port))
 
     desired = template
-    if routes == "ru-route":
-        rules = required_rules(template)
+    if preset is not None:
+        rules = required_rules(template, preset)
         desired = {**template, "routing": {**(template.get("routing") or {}), "rules": rules}}
     # A disabled row bearing this marker can finish naming after an interrupted add.
     pending_remark = "[setup-vps] " + owner["tag"]
@@ -692,8 +727,8 @@ def create(port, owner, panel, server, publish, *, routes="ru-route", allow_resu
         row["remark"] = server.claim_remark(row, name)
     enable_path = f"panel/api/inbounds/setEnable/{int(row['id'])}"
     was_disabled = not row["enable"]
-    routing = (apply_routes(panel, server, template, desired, row, already_published)
-               if routes == "ru-route" else nullcontext(was_disabled))
+    routing = (apply_routes(panel, server, template, desired, row, already_published, preset)
+               if preset is not None else nullcontext(was_disabled))
     with routing as disable_on_failure:
         owner_path = DATA / f"trojan-{port}.json"
         if was_disabled:
@@ -796,34 +831,39 @@ def random_trojan_port(stack, server, panel, roles, published):
 
 
 def default_routes():
-    return "ru-route" if get_language() == "ru" else "none"
+    return RU_ROUTE.name if get_language() == "ru" else "none"
 
 
 def prompt_routes():
     default = default_routes()
     if not sys.stdin.isatty():
         return default
-    print(tr("Маршруты для всей панели:\n0 — Не добавлять маршруты\n1 — ru-route",
-             "Routes for the entire panel:\n0 — Add no routes\n1 — ru-route"), file=sys.stderr)
-    prompt = tr("Выберите 0 или 1 [{index}]: ", "Choose 0 or 1 [{index}]: ")
+    print(tr("Маршруты для всей панели:", "Routes for the entire panel:"), file=sys.stderr)
+    options = {str(index): name for index, name in enumerate(ROUTE_CHOICES)}
+    for number, name in options.items():
+        title = name if name != "none" else tr("Не добавлять маршруты", "Add no routes")
+        print(f"{number} — {title}", file=sys.stderr)
+    default_index = tuple(ROUTE_CHOICES).index(default)
+    prompt = tr("Введите номер [{index}]: ", "Choose a number [{index}]: ").format(index=default_index)
     while True:
-        print(prompt.format(index=ROUTE_CHOICES.index(default)), end="", file=sys.stderr, flush=True)
+        print(prompt, end="", file=sys.stderr, flush=True)
         try:
             answer = input().strip()
         except EOFError:
             raise OperatorError(tr("Выбор маршрутов прерван.", "Route selection was interrupted.")) from None
         if not answer:
             return default
-        if answer in ("0", "1"):
-            return ROUTE_CHOICES[int(answer)]
+        if answer in options:
+            return options[answer]
 
 
 def create_connection(stack, port, address, *, panel_password=None, routes=None):
     """Create or resume the inbound while the caller holds the installation lock."""
     if routes is None:
         routes = default_routes()
-    if routes not in ROUTE_CHOICES:
-        raise OperatorError(tr("Выберите none или ru-route.", "Choose none or ru-route."))
+    route_preset(routes)
+    from vps_delete import recover_deletions
+    recover_deletions(stack, DATA)
     roles = json.loads((DATA / "ports.json").read_bytes())
     server = Server(stack)
     explicit_port = port is not None
@@ -847,9 +887,6 @@ def create_connection(stack, port, address, *, panel_password=None, routes=None)
             "3x-ui password for {login}: ",
         ).format(login=login))
     panel = Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, panel_password)
-    from vps_delete import recover_owner
-
-    recover_owner(panel, DATA)
     if choose_random:
         port = random_trojan_port(stack, server, panel, roles, published)
         if interactive:
@@ -903,7 +940,7 @@ def main(argv=None):
         "публичный IP, если он отличается от адреса установки",
         "public IP if it differs from the installation address",
     ))
-    add.add_argument("--routes", choices=ROUTE_CHOICES, help=tr(
+    add.add_argument("--routes", choices=tuple(ROUTE_CHOICES), help=tr(
         "маршруты для всей панели, без запроса выбора",
         "select routes for the entire panel without prompting",
     ))

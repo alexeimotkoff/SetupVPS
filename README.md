@@ -26,7 +26,7 @@ If the provider filters incoming connections, keep its firewall settings open. D
 | What you want to do | Where to go |
 | --- | --- |
 | Add another device | **Clients → Add client**. Pick the inbound and name the device, for example `phone`. Select an existing client for **Attach to inbounds** or **Links and QR codes**. |
-| Remove an inbound or client | Select its row under **Inbounds** or **Clients**, click the trash icon and confirm. Removing an inbound keeps the client accounts and published port. Removing a client revokes access through all its assigned inbounds. |
+| Remove an inbound or client | Select its row under **Inbounds** or **Clients**, click the trash icon and confirm. Deleting a local inbound closes its published port when the last inbound using that port and transport (TCP or UDP) is removed. Client accounts stay available. Deleting a client revokes its access through all assigned inbounds. |
 | Publish or close a port | In **Ports**, choose the port number and TCP or UDP. Changing a Docker port mapping briefly interrupts active connections. |
 | View credentials or connect by SSH | **Login details** works offline. The eye reveals a field, the copy icon copies it, and **Copy setup output** copies all login details. **SSH console** opens a separate terminal. |
 | Refresh or disconnect | Connecting checks the server tools and updates them if needed. Lists refresh after changes. Use the refresh icon beside the VPS name if highlighted. The disconnect icon closes the app's SSH connection and panel tunnel. |
@@ -72,7 +72,7 @@ Run `dist\SetupVPS.exe` or copy that file to another Windows PC with OpenSSH Cli
 
 **To create your first device connection**, in the SSH window run `su -` and enter the new root password from **LOGIN DETAILS**. Run `vps-trojan create`. At the routing prompt, enter `0` to keep the panel rules or `1` for `ru-route`. **Enter** selects `1` for Russian output and `0` for English. Enter the panel password when asked, then scan the QR code or import the link in a compatible client. For a second device run `vps-client add` on the VPS.
 
-To remove an inbound or revoke a client, run `vps-delete inbound` or `vps-delete client` in the SSH root shell. Select the record and confirm.
+To remove an inbound or revoke a client, run `vps-delete inbound` or `vps-delete client` in the SSH root shell. Select the record and confirm. For a local inbound, SetupVPS also closes its unused port in the VPS firewall and Docker. Check the published ports with `vps-port list`.
 
 **To resume**, repeat the original command on the same PC under the same Windows account, with the same IP and alias. To view login details offline, run `.\setup.cmd --credentials-by-alias my-vps` locally. The reference covers port management, tool updates and all wizard options. [Command-line options](docs/reference.md#cli) · [Recovery](docs/reference.md#recovery) · [Inbounds, clients and ports](docs/reference.md#connections)
 

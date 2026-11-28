@@ -815,9 +815,9 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
         stack.app_bindings(parsed)
         stack.health(roles["panel"], base_path, after)
         stack.database(db)
+        if verify_ready is not None:
+            verify_ready()
         if add:
-            if verify_ready is not None:
-                verify_ready()
             stack.ingress("--sync")
         else:
             stack.ingress("--verify")
@@ -869,7 +869,10 @@ def main(argv=None):
         ))
     item = parse_port(args.port) if args.action != "list" else None
     with installation_lock(DATA):
-        values = manage(PROJECT, DATA, Stack(PROJECT), args.action, item)
+        from vps_delete import recover_deletions
+        stack = Stack(PROJECT)
+        recover_deletions(stack, DATA, keep_port=item if args.action == "add" else None)
+        values = manage(PROJECT, DATA, stack, args.action, item)
     sys.stdout.write(port_text(values))
 
 
