@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+import vps_trojan
 from provision import normalize_panel_path
 from setup_i18n import tr
 from setup_vps import LOGIN, MAX_DESCRIPTION_LENGTH, SAFE_ALIAS, normalize_description, validate_username
@@ -481,9 +482,21 @@ class TrojanDialog(FormDialog):
         form = fields()
         self.port = port_entry()
         self.public_ip = line(hint=tr("Использовать адрес VPS", "Use the VPS address"))
+        self.routes = QComboBox()
+        self.routes.setObjectName("routePreset")
+        self.routes.addItem(tr("Не добавлять", "None"), "none")
+        self.routes.addItem("ru-route", "ru-route")
+        self.routes.setCurrentIndex(self.routes.findData(vps_trojan.default_routes()))
         form.addRow(tr("Порт, TCP", "Port, TCP"), self.port)
         form.addRow(tr("Публичный IP", "Public IP"), self.public_ip)
+        form.addRow(tr("Маршруты панели", "Panel routing"), self.routes)
         self.body.addLayout(form)
+        self.body.addWidget(label(tr(
+            "ru-route добавляет для всех входов панели правила блокировки российских адресов и доменов, "
+            "частных IP и BitTorrent. Уже действующие совпадения пропускаются.",
+            "ru-route adds rules that block Russian IPs and domains, private IPs and BitTorrent "
+            "for all panel inbounds. Rules already in effect are skipped."
+        ), "hint"))
         self.body.addWidget(label(tr(
             "В режиме «Автоматически» мастер использует первый VPN-порт. Если на нём уже есть вход, мастер "
             "выберет случайный свободный TCP-порт. Публикация нового порта может кратковременно прервать "
@@ -508,12 +521,13 @@ class TrojanDialog(FormDialog):
         self.accept()
 
     def parameters(self):
-        return {"port": self.port.value() or None, "public_ip": self.public_ip.text().strip() or None}
+        return {"port": self.port.value() or None, "public_ip": self.public_ip.text().strip() or None,
+                "routes": self.routes.currentData()}
 
 
 class LinksDialog(FormDialog):
-    def __init__(self, parent, links, notes):
-        super().__init__(parent, tr("Ссылки и QR-коды", "Links and QR codes"))
+    def __init__(self, parent, links, notes, *, title=None):
+        super().__init__(parent, title or tr("Ссылки и QR-коды", "Links and QR codes"))
         self.links = links
         self.setMinimumWidth(450)
         if links:

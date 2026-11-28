@@ -352,6 +352,20 @@ class ClientAttachPins:
             ))
         return info["id"], info["started"]
 
+    def generation_alive(self, container, started):
+        # Inspect the recorded container even if Compose now points at a replacement.
+        if not re.fullmatch("[a-f0-9]{64}", container):
+            raise ValueError(tr("Некорректный идентификатор контейнера.", "Invalid container ID."))
+        running = self.stack.run(["docker", "ps", "--no-trunc", "-q", "--filter", "id=" + container])
+        if running and running != container:
+            raise RuntimeError(tr(
+                "Docker не подтвердил состояние контейнера 3xui.",
+                "Docker did not confirm the state of the 3xui container.",
+            ))
+        return bool(running) and self.stack.run(
+            ["docker", "inspect", "--format", "{{.State.StartedAt}}", container]
+        ) == started
+
     def recover(self, notify=print):
         rows = self.sql(r"""
             SELECT to_regclass('setup_vps.client_attach_pins') IS NOT NULL AS installed \gset
@@ -361,23 +375,7 @@ class ClientAttachPins:
         """)
         for row in rows.splitlines():
             container, started = row.split("|")
-            if not re.fullmatch("[a-f0-9]{64}", container):
-                raise ValueError(tr(
-                    "Некорректный идентификатор контейнера в защите привязки.",
-                    "Invalid container ID in the client assignment record.",
-                ))
-            # Inspect the recorded container even if Compose now points at a replacement.
-            running = self.stack.run(
-                ["docker", "ps", "--no-trunc", "-q", "--filter", "id=" + container]
-            )
-            if running and running != container:
-                raise RuntimeError(tr(
-                    "Docker не подтвердил состояние контейнера 3xui.",
-                    "Docker did not confirm the state of the 3xui container.",
-                ))
-            if running and self.stack.run(
-                ["docker", "inspect", "--format", "{{.State.StartedAt}}", container]
-            ) == started:
+            if self.generation_alive(container, started):
                 notify(
                     tr(
                         "После обрыва привязки имя клиента защищено до перезапуска контейнера 3xui. После "
@@ -812,6 +810,8 @@ def main(argv=None):
         panel = local_panel(stack, DATA)
         pins = ClientAttachPins(stack)
         pins.recover()
+        from vps_delete import recover_owner
+        recover_owner(panel, DATA, pins)
         run(panel, address, args.action, name, ports, pins=pins)
 
 

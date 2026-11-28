@@ -43,6 +43,13 @@ class DesktopDelivery(unittest.TestCase):
             )
             self.assertFalse(json.loads(process.stdout)["ok"])
             self.assertEqual(process.stderr, b"")
+            delete_wrapper = root / "usr/local/sbin/vps-delete"
+            entrypoint = delete_wrapper.read_text().split(" -EsB ")[1].split()[0]
+            help_text = subprocess.check_output(
+                [sys.executable, "-EsB", str(root / entrypoint.lstrip("/")), "--help"], cwd=root,
+                env={**os.environ, "SETUPVPS_LANGUAGE": "en"}, text=True,
+            )
+            self.assertIn("Delete a selected 3x-ui inbound or client.", help_text)
             if os.name == "posix":
                 self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
                 self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
@@ -107,11 +114,11 @@ class DesktopRequests(unittest.TestCase):
         self.panel.records["old"] = ({"id": 3, "email": "old", "subId": "private-2"}, [13])
         self.assertEqual(self.submit("snapshot"), {"ok": True, "result": {
             "inbounds": [
-                {"id": 13, "node": "", "port": 1234, "protocol": "http", "remark": "entry-13", "enabled": False,
+                {"id": 13, "node": "", "node_id": 0, "tag": "", "port": 1234, "protocol": "http", "remark": "entry-13", "enabled": False,
                  "compatible": False, "clients": ["old"]},
-                {"id": 5, "node": "", "port": 24443, "protocol": "trojan", "remark": "entry-5", "enabled": True,
+                {"id": 5, "node": "", "node_id": 0, "tag": "", "port": 24443, "protocol": "trojan", "remark": "entry-5", "enabled": True,
                  "compatible": True, "clients": ["телефон"]},
-                {"id": 9, "node": "", "port": 25443, "protocol": "vless", "remark": "entry-9", "enabled": True,
+                {"id": 9, "node": "", "node_id": 0, "tag": "", "port": 25443, "protocol": "vless", "remark": "entry-9", "enabled": True,
                  "compatible": True, "clients": ["телефон"]},
             ],
             "clients": [
@@ -353,10 +360,26 @@ class DesktopRequests(unittest.TestCase):
         self.assertIn("443", result["links"][0]["label"])
         self.assertEqual((result["links"][0]["url"], base64.b64decode(result["links"][0]["qr"])), (link, PNG))
 
+    def test_trojan_passes_explicit_or_language_default_routes_and_rejects_unknown_presets(self):
+        with patch.object(vps_trojan, "create_connection", return_value=(24443, "example://test")) as create:
+            for language, parameters, expected in (
+                ("ru", {}, "ru-route"), ("en", {}, "none"),
+                ("ru", {"routes": "none"}, "none"), ("en", {"routes": "ru-route"}, "ru-route"),
+            ):
+                with self.subTest(language=language, parameters=parameters):
+                    self.assertTrue(self.submit("trojan.create", language=language, **parameters)["ok"])
+                    self.assertEqual(create.call_args.kwargs["routes"], expected)
+            for invalid in ("all", None, 1, []):
+                with self.subTest(invalid=invalid):
+                    create.reset_mock()
+                    self.assertFalse(self.submit("trojan.create", routes=invalid)["ok"])
+                    create.assert_not_called()
+
     def test_trojan_on_an_occupied_first_port_publishes_and_reports_the_random_port(self):
-        def create(port, owner, api, server, publish, *, allow_resume, already_published):
+        def create(port, owner, api, server, publish, *, allow_resume, already_published, routes):
             self.assertFalse(allow_resume)
             self.assertFalse(already_published)
+            self.assertEqual(routes, "none")
             publish()
             return f"trojan://fixture@192.0.2.18:{port}#example"
 
@@ -367,7 +390,7 @@ class DesktopRequests(unittest.TestCase):
             panel.return_value.request.side_effect = lambda path, body=None: (
                 [{"port": 443, "tag": "manual"}] if path.endswith("/list/slim") else {"xraySetting": {}}
             )
-            result = self.submit("trojan.create", port=None)["result"]
+            result = self.submit("trojan.create", port=None, routes="none")["result"]
         link = result["links"][0]
         port = int(link["label"].split()[-1])
         self.assertTrue(10001 <= port < 32000)

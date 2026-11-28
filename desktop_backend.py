@@ -371,8 +371,8 @@ class DesktopBackend:
                 log.failed(exc)
                 raise
 
-    def install(self, settings, progress):
-        run_install(settings, progress)
+    def install(self, settings, progress, *, on_phase=None):
+        run_install(settings, progress, on_phase=on_phase)
 
     def _configured(self, alias):
         state = self.profile(alias)

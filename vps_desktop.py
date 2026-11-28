@@ -16,6 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import vps_client
+import vps_delete
 import vps_trojan
 from panel_api import PanelRejected
 from setup_i18n import set_language, tr
@@ -25,10 +26,11 @@ from vps_ports import DATA, JOURNAL, PROJECT, OperatorError, Stack, installation
 INSTALL_ID_FILE = Path("/etc/setup-vps-install-id")
 ACTION_FIELDS = {
     "snapshot": (),
+    **vps_delete.FIELDS,
     "client.add": ("name", "ports", "inbound_ids"),
     "client.attach": ("name", "ports", "inbound_ids", "client_id"),
     "client.show": ("name", "ports", "inbound_ids", "client_id"),
-    "trojan.create": ("port", "public_ip"),
+    "trojan.create": ("port", "public_ip", "routes"),
     "port.add": ("port", "protocol"),
     "port.remove": ("port", "protocol"),
 }
@@ -74,11 +76,20 @@ def validate_request(request):
         raise OperatorError(tr("Некорректный идентификатор установки.", "Invalid installation ID.")) from None
     if not isinstance(request.get("panel_password"), str) or not request["panel_password"]:
         raise OperatorError(tr("Требуется пароль панели.", "Enter the panel password."))
-    if action.startswith("port."):
+    if action in vps_delete.FIELDS:
+        vps_delete.validate(action, request)
+    elif action.startswith("port."):
         if request.get("protocol") not in ("tcp", "udp"):
             raise OperatorError(tr("Выберите протокол tcp или udp.", "Select tcp or udp."))
         request["port"] = port_number(request.get("port"))
     elif action == "trojan.create":
+        routes = request.get("routes", vps_trojan.default_routes())
+        if routes not in vps_trojan.ROUTE_CHOICES:
+            raise OperatorError(tr(
+                "Неизвестный набор маршрутов. Выберите none или ru-route.",
+                "Unknown routing preset. Choose none or ru-route."
+            ))
+        request["routes"] = routes
         if request.get("port") is not None:
             request["port"] = port_number(request["port"])
         if request.get("public_ip") is not None:
@@ -202,6 +213,7 @@ def inventory(panel, ports):
         })
     inbounds = [
         {"id": row["id"], "node": (row.get("nodeAddress") or str(row["nodeId"])) if row.get("nodeId") else "",
+         "tag": row.get("tag") or "", "node_id": row.get("nodeId") or 0,
          "port": row["port"], "protocol": row["protocol"], "remark": row.get("remark") or "",
          "enabled": bool(row["enable"]), "compatible": bool(vps_client.compatible(row)),
          "clients": names_by_id[row["id"]]}
@@ -266,7 +278,7 @@ def execute(request, *, access_key=None):
             return {"ports": published_ports(values)}
         if action == "trojan.create":
             port, link = vps_trojan.create_connection(
-                stack, request.get("port"), request.get("public_ip"), panel_password=password
+                stack, request.get("port"), request.get("public_ip"), panel_password=password, routes=request["routes"]
             )
             return with_qr({"links": [{"label": tr(
                 "Trojan · порт {port}",
@@ -277,11 +289,16 @@ def execute(request, *, access_key=None):
         if action == "snapshot" or (DATA / JOURNAL).exists():
             ports = manage(PROJECT, DATA, stack, "list")
         panel = vps_client.local_panel(stack, DATA, password)
+        pins = vps_client.ClientAttachPins(stack)
         if action == "snapshot":
+            vps_delete.recover_owner(panel, DATA, pins)
             return inventory(panel, ports)
         notices = []
-        pins = vps_client.ClientAttachPins(stack)
         pins.recover(notices.append)
+        if action in vps_delete.FIELDS:
+            target = {field: request[field] for field in vps_delete.FIELDS[action]}
+            return vps_delete.remove(panel, DATA, pins, action, target)
+        vps_delete.recover_owner(panel, DATA, pins)
         profiles = vps_client.client_profiles(
             panel, (DATA / "public-ip").read_text().strip(), action.split(".")[1],
             request.get("name") or None, request.get("ports") or None,
@@ -318,7 +335,12 @@ def main(stream=None, *, socket_mode=False):
     except (Exception, KeyboardInterrupt):
         # External programs, JSON parsers and OS exceptions may include private data.
         action = request.get("action")
-        if action in ("client.add", "client.attach"):
+        if action in vps_delete.FIELDS:
+            message = tr(
+                "Не удалось подтвердить удаление. Обновите списки входов и клиентов перед повтором.",
+                "Could not confirm deletion. Refresh inbounds and clients before retrying.",
+            )
+        elif action in ("client.add", "client.attach"):
             message = tr(
                 "Не удалось подтвердить результат. Обновите список клиентов и проверьте привязки.",
                 "Could not confirm the result. Refresh the client list and check the assignments.",

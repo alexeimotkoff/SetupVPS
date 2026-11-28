@@ -75,12 +75,12 @@ class Panel:
 
     @contextmanager
     def connection(self):
-        """Keep the GET and conditional attach on the very same panel process."""
+        """Keep the identity check and the subsequent write on the same panel process."""
         url = urlsplit(self.url)
         if url.scheme != "http" or url.hostname != "127.0.0.1":
             raise ValueError(tr(
-                "Для привязки требуется локальная панель 3x-ui.",
-                "Attaching a client requires a local 3x-ui panel.",
+                "Для этой операции требуется локальная панель 3x-ui.",
+                "This operation requires a local 3x-ui panel.",
             ))
         with closing(HTTPConnection(url.hostname, url.port, timeout=15)) as conn:
             conn.connect()

@@ -204,7 +204,8 @@ class DesktopLanguageTests(unittest.TestCase):
                 window.install({"alias": "new-demo", "host": "192.0.2.44", "username": "demo-user",
                                 "description": "Пример", "resume": False})
                 self.assertFalse(window.language_button.isEnabled())
-                self.assertIn("Step 3 of 3", window.page.step.text())
+                self.assertEqual(window.page.address.text(), "192.0.2.44")
+                self.assertIn("Steps remaining", window.page.remaining.text())
             finally:
                 window.backend.release.set()
             self.until(lambda: not window.busy)

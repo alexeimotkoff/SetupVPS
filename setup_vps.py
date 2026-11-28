@@ -1489,7 +1489,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
         log.step(tr(
             "VPS · Обновление существующей установки через {} и su -",
             "VPS · Updating the existing installation as {} using su -",
-        ).format(username))
+        ).format(username), phase="update", checkpoint="configured_update")
         if not unattended:
             log.note(tr(
                 "Введите пароль root в запросе su в этом терминале.",
@@ -1530,7 +1530,9 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                     continue
                 item = json.loads(line[len("SETUPVPS ") :])
                 if "progress" in item:
-                    log.step("VPS · " + item["progress"])
+                    phase = item.get("phase")
+                    checkpoint = "configured_" + phase if phase in ("update", "reboot") else None
+                    log.step("VPS · " + item["progress"], phase=phase, checkpoint=checkpoint)
                 elif "info" in item:
                     log.note(item["info"])
                 elif "speedtest" in item:
@@ -1552,7 +1554,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
         log.step(tr(
             "ПК · Ожидание новой загрузки VPS и входа по ключу {}",
             "PC · Waiting for the VPS to reboot and accept the SSH key for {}",
-        ).format(username))
+        ).format(username), phase="reboot", checkpoint="configured_reboot")
         deadline = time.monotonic() + 480
         while time.monotonic() < deadline:
             current, version = check()
@@ -1651,9 +1653,23 @@ def ask_speedtest(default):
         print(tr("Введите «да» или «нет».", "Enter yes or no."), file=sys.stderr)
 
 
+def saved_install_checkpoint(state, needs_system_update):
+    if state.get("os_reboot_from"):
+        return "configured_reboot" if state.get("verified") else "reboot"
+    if state.get("verified"):
+        return "configured_update" if needs_system_update else "alias"
+    if state.get("os_update_boot"):
+        return "packages"
+    if state.get("ssh_secured"):
+        return "update"
+    if state.get("cutover"):
+        return "ssh"
+    return "profile"
+
+
 def install(args, log):
     desktop = getattr(args, "desktop", None)
-    log.step(tr(*INSTALL_CHECK))
+    log.step(tr(*INSTALL_CHECK), phase="profile")
     host = normalize_ip(args.host)
     alias = args.alias
     if not SAFE_ALIAS.fullmatch(alias):
@@ -1817,7 +1833,11 @@ def install(args, log):
         identity = sshdir / key
         shared = state.get("layout") == 3
         trust = trust_option(key, state)
-        log.step(tr("ПК · Подготовка ключа SSH", "PC · Preparing the SSH key"))
+        needs_system_update = (not state.get("os_update_boot") or state.get("speedtest_status") == "pending"
+                               or (speedtest is True and state.get("speedtest_status") == "failed"))
+        checkpoint = saved_install_checkpoint(state, needs_system_update)
+        log.step(tr("ПК · Подготовка ключа SSH", "PC · Preparing the SSH key"),
+                 phase="profile", checkpoint=checkpoint)
         if trust:
             pinfile = local_known_hosts(sshdir, trust)
             plain_path(pinfile.parent.parent)
@@ -1852,13 +1872,13 @@ def install(args, log):
             log.step(tr(
                 "ПК · Ожидание доступности SSH после предыдущего запуска",
                 "PC · Waiting for SSH to become available after the previous run",
-            ))
+            ), phase="reboot")
             wait_ssh_banner(host, port)
         if recovering_path:
             log.step(tr(
                 "ПК · Сверка прежнего пути с работающей панелью исходного VPS",
                 "PC · Verifying the previous path against the running panel on the original VPS",
-            ))
+            ), phase="panel", checkpoint=checkpoint)
             with log.ssh_stderr() as errors:
                 verify_legacy_panel(host, identity, trust, state, base_path, errors, strict=desktop is not None)
             finished = True
@@ -1866,7 +1886,7 @@ def install(args, log):
             log.step(tr(
                 "ПК · Проверка ранее настроенного входа {}",
                 "PC · Checking the existing SSH login for {}",
-            ).format(username))
+            ).format(username), phase="ssh")
             with log.ssh_stderr() as errors:
                 finished = check_key(
                     host,
@@ -1911,7 +1931,7 @@ def install(args, log):
                         tr(
                             "SSH · Первичный вход {}@{} и проверка нового ключа",
                             "SSH · Signing in as {}@{} for the first time and verifying the new key",
-                        ).format(args.bootstrap_user, host)
+                        ).format(args.bootstrap_user, host), phase="preflight"
                     )
                     provision(
                         args, host, identity, pub, state, statepath, config, key, trust, log, errors
@@ -1919,7 +1939,7 @@ def install(args, log):
                 log.step(tr(
                     "SSH · Продолжение по ключу пользователя {}",
                     "SSH · Resuming with the key for {}",
-                ).format(username))
+                ).format(username), phase="ssh")
                 reboot = provision(
                     args,
                     host,
@@ -1938,7 +1958,7 @@ def install(args, log):
                     log.step(tr(
                         "ПК · Ожидание перезагрузки и повторного входа по ключу {}",
                         "PC · Waiting for the VPS to reboot and accept the SSH key for {}",
-                    ).format(username))
+                    ).format(username), phase="reboot")
                     wait_ssh_banner(host, state["ports"]["ssh"], just_rebooted=True)
                     provision(
                         args,
@@ -1954,8 +1974,7 @@ def install(args, log):
                         errors,
                         expect_new_boot=reboot, resume=True,
                     )
-        elif (not state.get("os_update_boot") or state.get("speedtest_status") == "pending"
-              or (speedtest is True and state.get("speedtest_status") == "failed")):
+        elif needs_system_update:
             unattended = {"unattended": True} if desktop is not None else {}
             update_configured_system(host, identity, trust, state, statepath, log, **unattended)
             updated_existing = True
@@ -1965,7 +1984,7 @@ def install(args, log):
                 "The VPS did not confirm a new boot after the OS update",
             ))
         ports = state["ports"]
-        log.step(tr("ПК · Запись и проверка SSH-алиаса", "PC · Saving and verifying the SSH alias"))
+        log.step(tr("ПК · Запись и проверка SSH-алиаса", "PC · Saving and verifying the SSH alias"), phase="alias")
         with lock_file(private / "ssh-config.lock"):
             if "config_existed" not in state and state.get("layout") in (2, 3, 4):
                 state["config_existed"] = config.exists()
@@ -2001,7 +2020,8 @@ def install(args, log):
                     " Checking listening sockets and port access on the VPS network interfaces.",
                 )
             )
-        log.step(tr("ПК · Проверка панели через SSH-туннель", "PC · Checking the panel through the SSH tunnel"))
+        log.step(tr("ПК · Проверка панели через SSH-туннель", "PC · Checking the panel through the SSH tunnel"),
+                 phase="tunnel")
         with log.ssh_stderr() as errors:
             deadline = time.monotonic() + 150
             while True:
@@ -2436,7 +2456,7 @@ def provision(
                 continue
             event = json.loads(line[len(b"SETUPVPS ") :])
             if "progress" in event:
-                log.step("VPS · " + event["progress"])
+                log.step("VPS · " + event["progress"], phase=event.get("phase"))
             elif "info" in event:
                 log.note(event["info"])
             elif "speedtest" in event:

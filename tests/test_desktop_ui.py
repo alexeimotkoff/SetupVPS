@@ -104,8 +104,10 @@ class OfflineBackend:
     def is_connected(self, alias, installation=None):
         return alias in self.sessions
 
-    def install(self, settings, progress):
+    def install(self, settings, progress, *, on_phase=None):
         self.installed = dict(settings)
+        if on_phase is not None:
+            on_phase("ssh", "packages" if settings["resume"] else "ssh")
         progress("Проверка входа по новому SSH-ключу")
         self.release.wait(4)
         if self.failure is not None:
@@ -965,7 +967,21 @@ class DesktopUiTests(unittest.TestCase):
         dialog.public_ip.clear()
         self.button(dialog, "submit")
         self.until(lambda: self.window.job is None)
-        self.assertIn(("demo", "trojan.create", {"port": None, "public_ip": None}), self.backend.network)
+        self.assertIn(("demo", "trojan.create", {"port": None, "public_ip": None, "routes": "ru-route"}),
+                      self.backend.network)
+
+    def test_trojan_routes_follow_the_current_language_and_allow_an_explicit_choice(self):
+        from desktop_forms import TrojanDialog
+        from setup_i18n import set_language
+
+        for language, expected, other in (("ru", "ru-route", "none"), ("en", "none", "ru-route")):
+            with self.subTest(language=language):
+                set_language(language)
+                dialog = TrojanDialog(self.window)
+                self.assertEqual(dialog.parameters()["routes"], expected)
+                dialog.routes.setCurrentIndex(dialog.routes.findData(other))
+                self.assertEqual(dialog.parameters()["routes"], other)
+                dialog.close()
 
     def test_port_removal_requires_confirmation_and_preserves_protocol(self):
         self.load_snapshot()
@@ -980,6 +996,73 @@ class DesktopUiTests(unittest.TestCase):
         self.button(dialog, "submit")
         self.until(lambda: self.window.job is None)
         self.assertIn(("demo", "port.remove", {"port": 24000, "protocol": "udp"}), self.backend.network)
+
+    def test_deleting_selected_records_requires_confirmation_and_refreshes_each_snapshot(self):
+        snapshot = {
+            "inbounds": [
+                {"id": 3, "port": 21000, "protocol": "trojan", "remark": "First", "tag": "first",
+                 "node": "", "node_id": 0, "enabled": True, "clients": ["phone"]},
+                {"id": 8, "port": 21000, "protocol": "vless", "remark": "Second", "tag": "second",
+                 "node": "node2", "node_id": 2, "enabled": True, "clients": ["phone"]},
+            ],
+            "clients": [{"id": 11, "name": "phone", "inbound_ids": [3, 8], "ports": [21000]}],
+            "ports": [{"port": 21000, "protocol": "tcp"}],
+        }
+
+        def manage(alias, action, **params):
+            self.backend.network.append((alias, action, params))
+            if action == "snapshot":
+                return snapshot
+            if action == "inbound.delete":
+                snapshot["inbounds"].pop(1)
+                snapshot["clients"][0]["inbound_ids"] = [3]
+            if action == "client.delete":
+                snapshot["clients"].clear()
+                return {"notes": ["Имя клиента защищено до перезапуска панели."]}
+            return {}
+
+        self.backend.manage = manage
+        self.load_snapshot()
+        page = self.window.page
+        for action, tab, grid, row, name, identifier, expected in (
+            ("inbound.delete", page.inbound_page, page.inbounds, 1, "deleteInbound", "Second", {
+                "inbound_id": 8, "port": 21000, "protocol": "vless", "remark": "Second", "tag": "second",
+                "node_id": 2,
+            }),
+            ("client.delete", page.clients_page, page.clients, 0, "deleteClient", "phone", {
+                "client_id": 11, "name": "phone",
+            }),
+        ):
+            with self.subTest(action=action):
+                page.tabs.setCurrentWidget(tab)
+                grid.setCurrentCell(row, 0)
+                before = len(self.backend.network)
+                self.button(page, name)
+                dialog = self.app.activeModalWidget()
+                self.assertIn(identifier, dialog.text())
+                self.assertEqual(dialog.buttonRole(dialog.defaultButton()), QMessageBox.ButtonRole.RejectRole)
+                dialog.reject()
+                self.assertEqual(len(self.backend.network), before)
+                self.button(page, name)
+                dialog = self.app.activeModalWidget()
+                next(b for b in dialog.buttons() if dialog.buttonRole(b) == QMessageBox.ButtonRole.DestructiveRole).click()
+                self.until(lambda: self.window.job is None)
+                self.assertEqual(self.backend.network[before:], [("demo", action, expected), ("demo", "snapshot", {})])
+                if action == "client.delete":
+                    result = self.app.activeModalWidget()
+                    self.assertEqual(result.windowTitle(), "Удаление клиента")
+                    self.assertTrue(any("до перезапуска" in label.text() for label in result.findChildren(QLabel)))
+                    result.accept()
+        self.assertEqual(page.inbounds.rowCount(), 1)
+        self.assertEqual(page.ports.rowCount(), 1)
+        self.assertFalse(page.findChild(QPushButton, "deleteClient").isEnabled())
+
+    def test_old_snapshots_without_record_ids_disable_destructive_actions(self):
+        self.load_snapshot()
+        for name in ("deleteInbound", "deleteClient"):
+            btn = self.window.page.findChild(QPushButton, name)
+            self.assertIsNotNone(btn, name)
+            self.assertFalse(btn.isEnabled(), name)
 
     def test_new_install_collects_only_chosen_auth_and_reports_real_progress(self):
         self.button(self.window, "newVps")
@@ -1018,8 +1101,12 @@ class DesktopUiTests(unittest.TestCase):
                          (26001, "/manual/", False))
         self.assertFalse(settings["resume"])
         self.assertIs(settings["speedtest"], True)
+        percentages = []
+        self.window.page.indicator.valueChanged.connect(percentages.append)
+        self.assertLess(self.window.page.indicator.value(), 100)
         self.backend.release.set()
         self.until(lambda: self.window.job is None)
+        self.assertEqual(percentages[-1], 100)
         self.assertEqual(self.window.page.state["alias"], "lab")
 
     @contextmanager
@@ -1069,6 +1156,25 @@ class DesktopUiTests(unittest.TestCase):
             self.assertEqual(self.window.page.state["alias"], "paused")
             self.assertIn("завершена", self.window.message.text())
             send.assert_not_called()
+
+    def test_resumed_install_keeps_the_last_percentage_and_stage_on_failure(self):
+        self.backend.failure = ValueError("test interruption")
+        self.window.install(dict(alias="paused", host="198.51.100.10", username="tester", resume=True))
+        self.until(lambda: not self.window.busy)
+        page = self.window.page
+        self.assertEqual(page.indicator.maximum(), 100)
+        self.assertTrue(page.indicator.isVisible())
+        self.assertGreater(page.indicator.value(), 40)
+        self.assertLess(page.indicator.value(), 100)
+        self.assertIn(f"{page.indicator.value()}%", page.percentage.text())
+        self.assertIn("SSH", page.current.text())
+        self.assertIn("Осталось шагов", page.remaining.text())
+        self.assertIn("test interruption", page.history.toPlainText())
+        with patch.dict(os.environ, SETUPVPS_LANGUAGE="en"):
+            page.retranslate()
+            self.assertIn("Installation interrupted", page.current.text())
+            self.assertIn("SSH", page.current.text())
+            self.assertIn("Steps remaining", page.remaining.text())
 
     def test_close_waiting_for_setup_reports_only_install_result(self):
         with self.notification_area() as send:

@@ -51,6 +51,13 @@ class LanguageTests(unittest.TestCase):
             setup_i18n.set_language("ru")
             self.assertEqual(setup_i18n.tr("Порт", "Port"), "Порт")
 
+    def test_management_subcommands_display_one_localized_usage_prefix(self):
+        for code, prefix in (("en", "usage: "), ("ru", "Использование: ")):
+            with self.subTest(code=code), patch.dict(os.environ, SETUPVPS_LANGUAGE=code):
+                parser = setup_i18n.ArgumentParser(prog="vps-delete")
+                client = parser.add_subparsers().add_parser("client")
+                self.assertTrue(client.format_usage().startswith(prefix + "vps-delete client"))
+
     def test_argument_errors_use_the_selected_language_and_keep_the_supplied_value(self):
         for code, args, reason in (
             ("ru", ["--port", "invalid choice: 80x"], "некорректное целое число"),

@@ -17,6 +17,37 @@ from setup_i18n import tr
 from setup_log import RunLog
 
 
+# Weights are shares of the installation, in execution order. Only a successful
+# return from the installer completes the final tunnel check.
+INSTALL_PHASES = {
+    "profile": (4, "Подготовка профиля и SSH-ключа", "Preparing the profile and SSH key"),
+    "preflight": (8, "Подключение и проверка VPS", "Connecting to and checking the VPS"),
+    "ssh": (8, "Настройка и проверка SSH-доступа", "Setting up and checking SSH access"),
+    "firewall": (5, "Настройка и проверка сетевого экрана", "Configuring and checking the firewall"),
+    "update": (18, "Обновление пакетов ОС", "Updating OS packages"),
+    "reboot": (5, "Перезагрузка VPS и проверка SSH", "Rebooting the VPS and checking SSH"),
+    "packages": (14, "Установка системных пакетов и Docker", "Installing system packages and Docker"),
+    "build": (20, "Подготовка образа 3x-ui и Xray", "Preparing the 3x-ui and Xray image"),
+    "database": (6, "Запуск PostgreSQL", "Starting PostgreSQL"),
+    "panel": (5, "Запуск и проверка панели 3x-ui", "Starting and checking the 3x-ui panel"),
+    "network": (3, "Проверка сетевых правил и портов VPS", "Checking VPS firewall rules and ports"),
+    "alias": (2, "Проверка SSH-алиаса и изоляции панели", "Checking the SSH alias and panel isolation"),
+    "tunnel": (2, "Проверка панели через SSH-туннель", "Checking the panel through the SSH tunnel"),
+}
+
+
+def install_progress(checkpoint):
+    if checkpoint == "configured_update":
+        remaining = ("update", "reboot", "alias", "tunnel")
+    elif checkpoint == "configured_reboot":
+        remaining = ("reboot", "alias", "tunnel")
+    else:
+        remaining = tuple(INSTALL_PHASES)
+        if checkpoint in INSTALL_PHASES:
+            remaining = remaining[remaining.index(checkpoint):]
+    return 100 - sum(INSTALL_PHASES[key][0] for key in remaining), len(remaining)
+
+
 class KeyUnlockRequired(ValueError):
     """The desktop needs to ask for this profile's private key passphrase."""
 
@@ -269,7 +300,7 @@ def _settings(values):
                 remember=values.get("remember") is True, resume=values.get("resume") is True)
 
 
-def run_install(settings, progress):
+def run_install(settings, progress, *, on_phase=None):
     if os.name != "nt":
         raise ValueError(tr(
             "Для установки из приложения требуется Windows с OpenSSH.",
@@ -277,7 +308,7 @@ def run_install(settings, progress):
         ))
     values = _settings(settings)
     private = Path.home() / ".ssh/vps-setup"
-    with RunLog(private, values["alias"], progress, installation=True) as log:
+    with RunLog(private, values["alias"], progress, installation=True, on_phase=on_phase) as log:
         log.hide(values["bootstrap_password"], values["bootstrap_key_passphrase"], values["key_passphrase"])
         desktop = DesktopAuth(values, log.note, values["key_passphrase"])
         args = SimpleNamespace(**{k: values[k] for k in ("host", "alias", "description", "username", "initial_port",

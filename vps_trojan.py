@@ -13,16 +13,17 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from urllib.parse import quote, urlencode
 
 from panel_api import DuplicateClientEmail, Panel, check_xray_config
-from setup_i18n import ArgumentParser, set_language, system_language, tr
+from setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
 from vps_ports import (
     DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
 )
 
 NAME = "trojan-connection"
+ROUTE_CHOICES = ("none", "ru-route")
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
 STANDARD_OUTBOUNDS = (("direct", "freedom"), ("blocked", "blackhole"))
 RULE_METADATA = {"type", "outboundTag", "enabled", "comment", "ruleTag", "domainMatcher"}
@@ -54,7 +55,58 @@ BLOCK_VALUES = {
 }
 
 
+def api_route(rule, api_tag):
+    return rule.get("outboundTag") == api_tag and bool(rule.get("inboundTag"))
+
+
+def competing_route(rule, api_tag):
+    return rule.get("enabled", True) and rule.get("outboundTag") != "blocked" and not api_route(rule, api_tag)
+
+
+def preset_position(rules, api_tag):
+    boundary = next((i for i, rule in enumerate(rules) if competing_route(rule, api_tag)), len(rules))
+    moved = [i for i in range(boundary, len(rules))
+             if rules[i].get("enabled", True) and api_route(rules[i], api_tag)]
+    return boundary, moved
+
+
+def field_values(rule, field):
+    key = "domains" if field == "domain" and rule.get("domains") is not None else field
+    values = rule.get(key) or []
+    return key, values.split(",") if isinstance(values, str) else values
+
+
+def domain_suffix(value):
+    match = re.fullmatch(r"(?:domain:|full:)([a-zA-Z0-9.-]+)|regexp:\.\*\\\.([a-zA-Z0-9-]+)\$", value)
+    return (match[1] or match[2]).lower().rstrip(".") if match else None
+
+
+def may_shadow(rule, field, value):
+    # Different fields can match the same connection. For lists backed by geodata
+    # or arbitrary regular expressions, retain the preset's priority on overlap.
+    _, selectors = field_values(rule, field)
+    if selectors and field == "protocol":
+        return any(value.startswith(s) or s.startswith(value) for s in selectors)
+    if selectors and field == "domain":
+        wanted = domain_suffix(value)
+        if wanted:
+            for selector in selectors:
+                other = domain_suffix(selector)
+                if not other or wanted == other or wanted.endswith("." + other) or other.endswith("." + wanted):
+                    return True
+            return False
+    return True
+
+
 def required_rules(template):
+    routing = template.get("routing") or {}
+    if routing.get("script"):
+        raise OperatorError(tr(
+            "ru-route требует маршрутизацию по правилам. В панели активен routing.script. "
+            "Выберите none для работы с текущим скриптом.",
+            "ru-route requires rule-based routing. The panel has an active routing.script. "
+            "Choose none to keep using the script.",
+        ))
     outbounds = {(row.get("tag"), row.get("protocol")) for row in template.get("outbounds", [])}
     for tag, protocol in STANDARD_OUTBOUNDS:
         if (tag, protocol) not in outbounds:
@@ -63,44 +115,46 @@ def required_rules(template):
                 "The standard outbound {tag} ({protocol}) is missing from 3x-ui.",
             ).format(tag=tag, protocol=protocol))
 
-    rules = list((template.get("routing") or {}).get("rules") or ())
+    rules = list(routing.get("rules") or ())
+    api_tag = (template.get("api") or {}).get("tag", "api")
+    boundary, moved_api = preset_position(rules, api_tag)
+    additions = []
     for field, required in BLOCK_VALUES.items():
         # A rule with another condition applies only when BOTH conditions match.
         fields = {"domain", "domains"} if field == "domain" else {field}
-        matches = [
-            (i, rule)
-            for i, rule in enumerate(rules)
-            if rule.get("type", "field") == "field"
-            and rule.get("outboundTag") == "blocked"
-            and fields.intersection(rule)
-            and rule.keys() <= RULE_METADATA | fields
-        ]
         active = []
-        for index, rule in matches:
-            if rule.get("enabled", True):
-                # Xray also accepts "domains" and comma-separated StringList values.
-                key = (
-                    "domains" if "domains" in fields and rule.get("domains") is not None else field
-                )
-                values = rule.get(key) or []
-                active.append(
-                    (index, key, values.split(",") if isinstance(values, str) else values)
-                )
-        if not active:
-            if field == "domain" and not matches:
-                # Basic Routing appends this field when it is first filled in the panel.
-                rules.append({"type": "field", "outboundTag": "blocked", field: list(required)})
+        present = set()
+        competitors = []
+        for index, rule in enumerate(rules):
+            if competing_route(rule, api_tag):
+                competitors.append(rule)
                 continue
-            raise ValueError(tr(
-                "В 3x-ui требуется включённое общее правило {field} → blocked.",
-                "Enable a shared {field} → blocked rule in 3x-ui.",
-            ).format(field=field))
-
-        present = {value for _, _, values in active for value in values}
+            if (rule.get("type", "field") != "field" or not rule.get("enabled", True)
+                    or rule.get("outboundTag") != "blocked" or not fields.intersection(rule)
+                    or not rule.keys() <= RULE_METADATA | fields):
+                continue
+            # Xray also accepts "domains" and comma-separated StringList values.
+            key, values = field_values(rule, field)
+            if not competitors:
+                active.append((index, key, values))
+                present.update(values)
+            else:
+                present.update(value for value in required if value in values
+                               and not any(may_shadow(r, field, value) for r in competitors))
         missing = [value for value in required if value not in present]
-        if missing:
+        if not missing:
+            continue
+        if active and not moved_api:
             index, key, values = active[0]
             rules[index] = {**rules[index], key: [*values, *missing]}
+        else:
+            additions.append({"type": "field", "outboundTag": "blocked", field: missing})
+    if additions:
+        # Preserve the management rule and its unique ruleTag above the new blocks.
+        management = [rules[index] for index in moved_api]
+        for index in reversed(moved_api):
+            del rules[index]
+        rules[boundary:boundary] = management + additions
     return rules
 
 
@@ -328,18 +382,33 @@ class Server:
     def check_config(self, template):
         check_xray_config(self.stack.compose, template, timeout=60)
 
-    def replace_rules(self, template, rules):
+    def replace_rules(self, template, rules, *, empty_shape=None):
         # The panel only offers a whole-template save. Update this field atomically so
         # a concurrent panel edit cannot be overwritten. Send JSON over psql's stdin.
         def sql_json(value):
             data = base64.b64encode(json.dumps(value).encode()).decode("ascii")
             return f"convert_from(decode('{data}', 'base64'), 'UTF8')::jsonb"
 
+        routing = template.get("routing") or {}
+        previous = sql_json(routing["rules"]) if "rules" in routing else "NULL::jsonb"
+        settings = "value::jsonb"
+        saved_routing = "COALESCE(NULLIF(value::jsonb -> 'routing', 'null'::jsonb), '{}'::jsonb)"
+        if empty_shape in ("no-routing", "null-routing", "no-rules") and not rules:
+            replacement = f"{settings} #- '{{routing,rules}}'"
+            if empty_shape != "no-rules":
+                empty = (f"{settings} - 'routing'" if empty_shape == "no-routing"
+                         else f"jsonb_set({settings}, '{{routing}}', 'null'::jsonb)")
+                # Keep a routing setting added by an administrator during rollback.
+                replacement = f"CASE WHEN {saved_routing} - 'rules' = '{{}}'::jsonb THEN {empty} ELSE {replacement} END"
+        else:
+            target = sql_json(None if empty_shape == "null-rules" and not rules else rules)
+            replacement = f"jsonb_set({settings}, '{{routing}}', jsonb_set({saved_routing}, '{{rules}}', {target}))"
         result = self.sql(f"""
             UPDATE settings
-            SET value = jsonb_set(value::jsonb, '{{routing,rules}}', {sql_json(rules)})::text
+            SET value = ({replacement})::text
             WHERE id = (SELECT id FROM settings WHERE key = 'xrayTemplateConfig' ORDER BY id LIMIT 1)
-              AND value::jsonb #> '{{routing,rules}}' = {sql_json(template["routing"]["rules"])}
+              AND value::jsonb #> '{{routing,rules}}' IS NOT DISTINCT FROM {previous}
+              AND (COALESCE(value::jsonb #>> '{{routing,script}}', '') <> '') = {str(bool(routing.get("script"))).upper()}
               AND value::jsonb -> 'outbounds' @> '[{{"tag":"direct","protocol":"freedom"}},
                                                     {{"tag":"blocked","protocol":"blackhole"}}]'::jsonb
             RETURNING 1;
@@ -358,7 +427,9 @@ class Server:
         probe = (
             "import json,pathlib; p=pathlib.Path('/app/bin/config.json'); "
             "c=json.loads(p.read_text()) if p.exists() else {}; "
-            "print(json.dumps({'routing': {'rules': c.get('routing', {}).get('rules', [])}, "
+            "print(json.dumps({'api': {'tag': (c.get('api') or {}).get('tag', 'api')}, "
+            "'routing': {'rules': (c.get('routing') or {}).get('rules') or [], "
+            "'script': bool((c.get('routing') or {}).get('script'))}, "
             "'outbounds': [{k:o.get(k) for k in ('tag','protocol')} for o in c.get('outbounds', [])]}))"
         )
         config = json.loads(self.stack.compose("exec", "-T", "3xui", "python3", "-c", probe))
@@ -400,62 +471,101 @@ def template_port_ranges(template):
                 yield range(int(match[1]), min(65535, int(match[2] or match[1])) + 1)
 
 
-def restore_rules(panel, server, applied, before):
+def restore_rules(panel, server, applied, before, insert_at, empty_shape=None, moved_api=()):
+    options = {"empty_shape": empty_shape} if empty_shape else {}
     try:
-        server.replace_rules(applied, before)
+        server.replace_rules(applied, before, **options)
         return
     except RoutingConflict:
         current = panel_template(panel)
 
-    rules = list(current["routing"]["rules"])
+    rules = list((current.get("routing") or {}).get("rules") or ())
     if rules == before:
         return
-    # required_rules only extends an existing row or appends a new one. Preserve
-    # other edits and the current order; an edited or ambiguous row needs review.
-    for index, rule in enumerate(applied["routing"]["rules"]):
-        if index < len(before) and before[index] == rule:
+    after = applied["routing"]["rules"]
+    origins = [i for i in range(len(before)) if i not in moved_api]
+    origins[insert_at:insert_at] = [*moved_api, *([None] * (len(after) - len(before)))]
+    # A newly inserted block may be identical to a later, shadowed block. Its
+    # occurrence is identifiable if the administrator kept the applied rows in order.
+    remaining = iter(rules)
+    ordered = all(any(row == expected for row in remaining) for expected in after)
+    replacements = []
+    conflict = tr("Изменённое правило Xray нельзя однозначно восстановить.",
+                  "Could not determine how to restore the modified Xray rule.")
+    for index, (rule, origin) in enumerate(zip(after, origins)):
+        original = before[origin] if origin is not None else None
+        if original == rule and origin not in moved_api:
             continue
-        if rules.count(rule) != 1:
-            raise RoutingConflict(tr(
-                "Изменённое правило Xray нельзя однозначно восстановить.",
-                "Could not determine how to restore the modified Xray rule.",
-            ))
-        position = rules.index(rule)
-        if index < len(before):
-            rules[position] = before[index]
-        else:
+        positions = [i for i, row in enumerate(rules) if row == rule]
+        if len(positions) != after.count(rule) or len(positions) > 1 and not ordered:
+            raise RoutingConflict(conflict)
+        replacements.append((positions[after[:index].count(rule)], None if origin in moved_api else original))
+    for position, original in sorted(replacements, reverse=True):
+        if original is None:
             del rules[position]
-    server.replace_rules(current, rules)
+        else:
+            rules[position] = original
+    for index in reversed(moved_api):
+        # Reinsert next to the nearest surviving original rule with an unambiguous
+        # identity. Conflicting edits leave the journal available for review.
+        following = next((r for r in before[index + 1:] if before.count(r) == rules.count(r) == 1), None)
+        preceding = next((r for r in reversed(before[:index]) if before.count(r) == rules.count(r) == 1), None)
+        if following is not None:
+            rules.insert(rules.index(following), before[index])
+        elif preceding is not None:
+            rules.insert(rules.index(preceding) + 1, before[index])
+        else:
+            raise RoutingConflict(conflict)
+    server.replace_rules(current, rules, **options)
 
 
 @contextmanager
 def apply_routes(panel, server, original, desired, row, already_published):
-    before, after = original["routing"]["rules"], desired["routing"]["rules"]
+    original_routing = original.get("routing") or {}
+    before = original_routing.get("rules") or []
+    after = desired["routing"]["rules"]
     changed = before != after
     path = DATA / ROUTE_JOURNAL
     pending = json.loads(path.read_bytes()) if path.exists() else None
     inbound = [row["id"], row["port"], row["tag"]]
     disable_on_failure = not row["enable"]
     undo = None
+    if pending and pending["inbound"] == inbound and not (already_published and row["enable"]):
+        # A newer preset can add a priority overlay on top of an older unfinished
+        # transaction. Only undo stages actually present in the saved template.
+        undo = pending
+        while undo and undo["after"] != before:
+            undo = undo.get("previous")
+        if undo:
+            disable_on_failure |= undo["disable_on_failure"]
     if changed:
+        insert_at, moved_api = preset_position(before, (original.get("api") or {}).get("tag", "api"))
+        empty_shape = None
+        if "routing" not in original:
+            empty_shape = "no-routing"
+        elif original["routing"] is None:
+            empty_shape = "null-routing"
+        elif "rules" not in original_routing:
+            empty_shape = "no-rules"
+        elif original_routing["rules"] is None:
+            empty_shape = "null-rules"
         record = {
             "inbound": inbound, "disable_on_failure": disable_on_failure,
-            "before": before, "after": after,
+            "before": before, "after": after, "insert_at": insert_at,
+            "empty_shape": empty_shape, "moved_api": moved_api,
         }
+        if undo:
+            record["previous"] = undo
         atomic(path, json.dumps(record).encode())
         try:
             server.replace_rules(original, after)
         except RoutingConflict:
-            finish(path)
+            if pending:
+                atomic(path, json.dumps(pending).encode())
+            else:
+                finish(path)
             raise
-        undo = before
-    elif (
-        pending and pending["inbound"] == inbound and pending["after"] == after
-        and not (already_published and row["enable"])
-    ):
-        # Resume the same uncommitted change. A live, published row may already have committed.
-        undo = pending["before"]
-        disable_on_failure = disable_on_failure or pending["disable_on_failure"]
+        undo = record
     restart = "panel/api/server/restartXrayService"
     try:
         if changed or not server.routes_active():
@@ -470,9 +580,16 @@ def apply_routes(panel, server, original, desired, row, already_published):
         # The inbound may still accept traffic under this policy. Keep the journal for retry.
         raise
     except (Exception, KeyboardInterrupt) as failure:
-        if undo is not None:
+        if undo:
             try:
-                restore_rules(panel, server, desired, undo)
+                while undo:
+                    applied = {**desired, "routing": {**desired["routing"], "rules": undo["after"]}}
+                    # Earlier versions only appended rules.
+                    restore_rules(panel, server, applied, undo["before"], undo.get("insert_at", len(undo["before"])),
+                                  undo.get("empty_shape"), undo.get("moved_api", ()))
+                    undo = undo.get("previous")
+                    if undo:
+                        atomic(path, json.dumps(undo).encode())
                 panel.request(restart, {})
                 finish(path)
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as rollback:
@@ -518,7 +635,7 @@ def add_named_inbound(panel, server, spec, owner):
                 raise
 
 
-def create(port, owner, panel, server, publish, *, allow_resume=True, already_published=False):
+def create(port, owner, panel, server, publish, *, routes="ru-route", allow_resume=True, already_published=False):
     rows = panel.request("panel/api/inbounds/list/slim") or []
     local = [r for r in rows if not r.get("nodeId")]
     collision = [r for r in local if r["port"] == port or r["tag"] == owner["tag"]]
@@ -546,8 +663,10 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
             "The container is already listening on {port}/tcp.",
         ).format(port=port))
 
-    rules = required_rules(template)
-    desired = {**template, "routing": {**template["routing"], "rules": rules}}
+    desired = template
+    if routes == "ru-route":
+        rules = required_rules(template)
+        desired = {**template, "routing": {**(template.get("routing") or {}), "rules": rules}}
     # A disabled row bearing this marker can finish naming after an interrupted add.
     pending_remark = "[setup-vps] " + owner["tag"]
     if not collision:
@@ -573,7 +692,17 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
         row["remark"] = server.claim_remark(row, name)
     enable_path = f"panel/api/inbounds/setEnable/{int(row['id'])}"
     was_disabled = not row["enable"]
-    with apply_routes(panel, server, template, desired, row, already_published) as disable_on_failure:
+    routing = (apply_routes(panel, server, template, desired, row, already_published)
+               if routes == "ru-route" else nullcontext(was_disabled))
+    with routing as disable_on_failure:
+        owner_path = DATA / f"trojan-{port}.json"
+        if was_disabled:
+            owner = {**owner, "enabling": row["id"]}
+            atomic(owner_path, json.dumps(owner).encode())
+        pending_enable = owner.get("enabling") == row["id"]
+        def finish_enable():
+            if pending_enable:
+                atomic(owner_path, json.dumps({k: v for k, v in owner.items() if k != "enabling"}).encode())
         try:
             if was_disabled:
                 panel.request(enable_path, {"enable": True})
@@ -582,9 +711,8 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
             server.wait_listening(port)
             link = client_link(server.connection(port, owner), owner)
             publish()
-            return link
         except (Exception, KeyboardInterrupt) as failure:
-            if disable_on_failure:
+            if disable_on_failure or pending_enable and not already_published:
                 try:
                     server.disable_owned(row, owner)
                     panel.request("panel/api/server/restartXrayService", {})
@@ -592,12 +720,15 @@ def create(port, owner, panel, server, publish, *, allow_resume=True, already_pu
                     raise InboundRollbackError(
                         tr(
                             "{failure}. Не удалось подтвердить отключение входа {port}/tcp. Проверьте его "
-                            "в 3x-ui и повторите vps-trojan create {port}.",
+                            "в 3x-ui и повторите vps-trojan create {port} --routes {routes}.",
                             "{failure}. Could not confirm that the inbound on {port}/tcp was disabled. "
-                            "Check it in 3x-ui and run vps-trojan create {port} again.",
-                        ).format(failure=failure, port=port)
+                            "Check it in 3x-ui and run vps-trojan create {port} --routes {routes} again.",
+                        ).format(failure=failure, port=port, routes=routes)
                     ) from failure
+                finish_enable()
             raise
+    finish_enable()
+    return link
 
 
 def saved_owner(data, port, creating, address=None):
@@ -664,8 +795,35 @@ def random_trojan_port(stack, server, panel, roles, published):
     ))
 
 
-def create_connection(stack, port, address, *, panel_password=None):
+def default_routes():
+    return "ru-route" if get_language() == "ru" else "none"
+
+
+def prompt_routes():
+    default = default_routes()
+    if not sys.stdin.isatty():
+        return default
+    print(tr("Маршруты для всей панели:\n0 — Не добавлять маршруты\n1 — ru-route",
+             "Routes for the entire panel:\n0 — Add no routes\n1 — ru-route"), file=sys.stderr)
+    prompt = tr("Выберите 0 или 1 [{index}]: ", "Choose 0 or 1 [{index}]: ")
+    while True:
+        print(prompt.format(index=ROUTE_CHOICES.index(default)), end="", file=sys.stderr, flush=True)
+        try:
+            answer = input().strip()
+        except EOFError:
+            raise OperatorError(tr("Выбор маршрутов прерван.", "Route selection was interrupted.")) from None
+        if not answer:
+            return default
+        if answer in ("0", "1"):
+            return ROUTE_CHOICES[int(answer)]
+
+
+def create_connection(stack, port, address, *, panel_password=None, routes=None):
     """Create or resume the inbound while the caller holds the installation lock."""
+    if routes is None:
+        routes = default_routes()
+    if routes not in ROUTE_CHOICES:
+        raise OperatorError(tr("Выберите none или ru-route.", "Choose none or ru-route."))
     roles = json.loads((DATA / "ports.json").read_bytes())
     server = Server(stack)
     explicit_port = port is not None
@@ -689,6 +847,9 @@ def create_connection(stack, port, address, *, panel_password=None):
             "3x-ui password for {login}: ",
         ).format(login=login))
     panel = Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, panel_password)
+    from vps_delete import recover_owner
+
+    recover_owner(panel, DATA)
     if choose_random:
         port = random_trojan_port(stack, server, panel, roles, published)
         if interactive:
@@ -703,7 +864,7 @@ def create_connection(stack, port, address, *, panel_password=None):
                       verify_ready=lambda: server.wait_listening(port))
 
     try:
-        link = create(port, owner, panel, server, publish, allow_resume=explicit_port,
+        link = create(port, owner, panel, server, publish, routes=routes, allow_resume=explicit_port,
                       already_published=(port, "tcp") in published)
     except (Exception, KeyboardInterrupt) as error:
         if not choose_random or interactive:
@@ -714,9 +875,9 @@ def create_connection(stack, port, address, *, panel_password=None):
             "Could not confirm that the Trojan inbound was created.",
         )
         raise OperatorError(tr(
-            "{reason} Проверьте вход на {port}/tcp перед повтором.",
-            "{reason} Check the inbound on {port}/tcp before retrying.",
-        ).format(reason=reason, port=port)) from error
+            "{reason} Проверьте вход на {port}/tcp. Для повтора выберите порт {port} и маршруты {routes}.",
+            "{reason} Check the inbound on {port}/tcp. To retry, select port {port} and routes {routes}.",
+        ).format(reason=reason, port=port, routes=routes)) from error
     return port, link
 
 
@@ -742,6 +903,10 @@ def main(argv=None):
         "публичный IP, если он отличается от адреса установки",
         "public IP if it differs from the installation address",
     ))
+    add.add_argument("--routes", choices=ROUTE_CHOICES, help=tr(
+        "маршруты для всей панели, без запроса выбора",
+        "select routes for the entire panel without prompting",
+    ))
     show = actions.add_parser("show", help=tr(
         "повторить ссылку и QR-код",
         "display the link and QR code again",
@@ -762,13 +927,15 @@ def main(argv=None):
             "Не найдена программа qrencode. Установите пакет qrencode.",
             "qrencode was not found. Install the qrencode package.",
         ))
+    if args.action == "create":
+        routes = args.routes or prompt_routes()
     with installation_lock(DATA):
         stack = Stack(PROJECT)
         if args.action == "show":
             owner = saved_owner(DATA, port, False)
             link = client_link(Server(stack).connection(port, owner), owner)
         else:
-            _, link = create_connection(stack, port, args.public_ip)
+            _, link = create_connection(stack, port, args.public_ip, routes=routes)
     display(link)
 
 
@@ -786,8 +953,10 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(
             tr(
-                "Операция прервана. Чтобы продолжить создание, укажите номер порта в vps-trojan create.",
-                "Operation interrupted. To continue, run vps-trojan create with the port number.",
+                "Операция прервана. Чтобы продолжить создание, укажите в vps-trojan create номер порта и "
+                "ранее выбранный вариант --routes.",
+                "Operation interrupted. To continue, run vps-trojan create with the port number and the "
+                "same --routes selection.",
             )
         )
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:

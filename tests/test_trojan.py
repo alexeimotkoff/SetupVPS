@@ -120,7 +120,7 @@ class TrojanRoutingTests(unittest.TestCase):
         self.assertNotIn("dns", original)
         self.assertEqual(original["routing"]["domainStrategy"], "AsIs")
 
-    def test_existing_domain_rule_is_extended_in_place_after_direct_exceptions(self):
+    def test_shared_blocks_are_reused_before_conflicting_rules(self):
         original = default_template()
         original["outbounds"].insert(0, {"tag": "custom", "protocol": "freedom"})
         original["dns"] = {"servers": ["localhost"]}
@@ -139,17 +139,14 @@ class TrojanRoutingTests(unittest.TestCase):
         snapshot = copy.deepcopy(original)
         result = trojan.required_rules(original)
         self.assertEqual(original, snapshot)
-        self.assertEqual(len(result), len(rules))
-        self.assertEqual([r.get("ruleTag") for r in result], [r.get("ruleTag") for r in rules])
         self.assertEqual(result[0:2], rules[0:2])
-        self.assertEqual(result[3:5], rules[3:5])
-        self.assertEqual(result[5]["domain"][0], "domain:example")
-        self.assertIn(r"regexp:.*\.ru$", result[5]["domain"])
-        self.assertNotIn("geosite:category-ru", result[5]["domain"])
-        self.assertEqual(result[5]["comment"], "keep")
-        self.assertEqual(result[6], rules[6])
+        self.assertEqual(result[3], rules[3])
+        self.assertEqual(result[5:], rules[4:])
+        self.assertEqual(result[4]["outboundTag"], "blocked")
+        self.assertIn(r"regexp:.*\.ru$", result[4]["domain"])
+        self.assertEqual(trojan.required_rules({**original, "routing": {"rules": result}}), result)
 
-    def test_missing_or_disabled_base_is_reported_instead_of_recreated(self):
+    def test_missing_or_disabled_base_is_added_without_changing_original_conditions(self):
         for rule_index, field in ((1, "ip"), (2, "protocol")):
             for change in ({}, {"enabled": False}, {"inboundTag": ["other"]}):
                 with self.subTest(field=field, change=change):
@@ -158,19 +155,75 @@ class TrojanRoutingTests(unittest.TestCase):
                         template["routing"]["rules"][rule_index].update(change)
                     else:
                         del template["routing"]["rules"][rule_index]
-                    with self.assertRaisesRegex(ValueError, field):
-                        trojan.required_rules(template)
+                    result = trojan.required_rules(template)
+                    matches = [r for r in result if field in r and r.get("enabled", True) and "inboundTag" not in r]
+                    self.assertEqual(len(matches), 1)
+                    self.assertIn("geoip:private" if field == "ip" else "bittorrent", matches[0][field])
+                    if change:
+                        self.assertIn(template["routing"]["rules"][rule_index], result)
         template = default_template()
         template["routing"]["rules"].append(
             {"domain": ["domain:example"], "outboundTag": "blocked", "enabled": False}
         )
-        with self.assertRaisesRegex(ValueError, "domain"):
-            trojan.required_rules(template)
+        result = trojan.required_rules(template)
+        self.assertIn(template["routing"]["rules"][-1], result)
+        self.assertIn(r"regexp:.*\.ru$", result[-1]["domain"])
+
+    def test_missing_or_repurposed_standard_outbound_is_reported(self):
         for index, tag in ((0, "direct"), (1, "blocked")):
             template = default_template()
             template["outbounds"][index]["protocol"] = "custom"
             with self.assertRaisesRegex(ValueError, tag):
                 trojan.required_rules(template)
+
+    def test_catch_all_does_not_shadow_preset_and_already_effective_values_are_not_repeated(self):
+        template = default_template()
+        api, private, bittorrent = template["routing"]["rules"]
+        domain = {"enabled": True, "domains": "geosite:category-ru", "outboundTag": "blocked", "comment": "keep"}
+        catch_all = {"type": "field", "network": "tcp,udp", "balancerTag": "manual"}
+        unrelated = {"domain": ["domain:example.net"], "outboundTag": "direct"}
+        template["routing"]["rules"] = [api, domain, private, catch_all, bittorrent, unrelated]
+        result = trojan.required_rules(template)
+        self.assertEqual(result[0], api)
+        self.assertEqual(result[result.index(catch_all):], [catch_all, bittorrent, unrelated])
+        prefix = result[:result.index(catch_all)]
+        self.assertEqual([r for r in prefix if "protocol" in r], [bittorrent])
+        self.assertEqual([r["ip"] for r in prefix if "ip" in r], [["geoip:private", "ext:geoip_RU.dat:ru"]])
+        domains = [r for r in result if "domains" in r]
+        self.assertEqual(len(domains), 1)
+        self.assertEqual(domains[0]["comment"], "keep")
+        self.assertEqual(domains[0]["domains"].count("geosite:category-ru"), 1)
+        self.assertIn(r"regexp:.*\.ru$", domains[0]["domains"])
+        self.assertEqual(trojan.required_rules({**template, "routing": {"rules": result}}), result)
+
+    def test_disjoint_protocol_and_domain_rules_do_not_duplicate_effective_blocks(self):
+        for field, other, blocked in (
+            ("protocol", "tls", "bittorrent"),
+            ("domain", "domain:example.net", r"regexp:.*\.ru$"),
+        ):
+            with self.subTest(field=field):
+                template = default_template()
+                api = template["routing"]["rules"][0]
+                direct = {field: [other], "outboundTag": "direct"}
+                existing = {field: [blocked], "outboundTag": "blocked"}
+                template["routing"]["rules"] = [api, direct, existing]
+                result = trojan.required_rules(template)
+                self.assertLess(result.index(direct), result.index(existing))
+                self.assertEqual(sum(blocked in r.get(field, []) for r in result), 1)
+
+    def test_existing_api_route_remains_reachable_when_an_earlier_user_rule_can_conflict(self):
+        template = default_template()
+        template["api"] = {"tag": "management"}
+        api = {"inboundTag": ["panel-api"], "outboundTag": "management", "ruleTag": "admin-api"}
+        manual = {"domain": ["domain:example.net"], "outboundTag": "direct"}
+        template["routing"]["rules"] = [manual, api]
+        result = trojan.required_rules(template)
+        private = next(r for r in result if "geoip:private" in r.get("ip", []))
+        self.assertLess(result.index(api), result.index(private))
+        self.assertLess(result.index(private), result.index(manual))
+        self.assertEqual(result.count(api), 1)
+        self.assertEqual(result[result.index(manual):], [manual])
+        self.assertEqual(trojan.required_rules({**template, "routing": {"rules": result}}), result)
 
     def test_existing_xray_string_lists_and_domains_alias_keep_one_rule(self):
         template = default_template()
@@ -235,6 +288,37 @@ class ConnectionTests(unittest.TestCase):
         data.start()
         self.addCleanup(data.stop)
         self.owner = {"tag": "owned", "email": "client-one", "address": "2001:4860::1"}
+
+    def test_cli_route_choice_respects_language_explicit_flags_and_redirected_input(self):
+        with patch.object(os, "geteuid", create=True, return_value=0), patch.object(os, "umask"), \
+                patch.object(trojan.shutil, "which", return_value="/usr/bin/qrencode"), \
+                patch.object(trojan, "installation_lock"), patch.object(trojan, "Stack"), \
+                patch.object(trojan, "create_connection", return_value=(24443, "link")) as create, \
+                patch.object(trojan, "display"), patch.dict(os.environ):
+            for language, arguments, tty, answers, expected, default in (
+                ("ru", [], True, [""], "ru-route", "1"),
+                ("en", [], True, [""], "none", "0"),
+                ("ru", [], True, ["0"], "none", "1"),
+                ("en", [], True, ["9", "1"], "ru-route", "0"),
+                ("ru", ["--routes", "none"], True, [], "none", None),
+                ("en", ["--routes", "ru-route"], False, [], "ru-route", None),
+                ("en", [], False, [], "none", None),
+            ):
+                with self.subTest(language=language, arguments=arguments, tty=tty, answers=answers), \
+                        patch.object(sys.stdin, "isatty", return_value=tty), \
+                        patch("builtins.input", side_effect=answers) as ask, \
+                        patch.object(sys, "stderr", new_callable=io.StringIO) as prompts:
+                    trojan.set_language(language)
+                    trojan.main(["create", "24443", *arguments])
+                    self.assertEqual(create.call_args.kwargs.get("routes"), expected)
+                    self.assertEqual(ask.call_count, len(answers))
+                    if tty and not arguments:
+                        menu = prompts.getvalue()
+                        self.assertIn("0", menu)
+                        self.assertIn("1", menu)
+                        self.assertIn("ru-route", menu)
+                        self.assertIn(f"[{default}]", menu)
+                        self.assertIn("маршрут" if language == "ru" else "rout", menu.lower())
 
     def test_removed_inbound_points_to_client_and_port_cleanup(self):
         stack = Mock()
@@ -410,8 +494,9 @@ class ConnectionTests(unittest.TestCase):
                 if path.endswith("/list/slim") else {"xraySetting": {"inbounds": []}}
             )
             # A remote node may use the same port. The local published port is still free.
-            trojan.main(["create"])
+            trojan.main(["create", "--routes", "none"])
             self.assertEqual(create.call_args.args[0], 31567)
+            self.assertEqual(create.call_args.kwargs["routes"], "none")
             self.assertFalse(create.call_args.kwargs["allow_resume"])
             display.assert_called_once_with("test URI")
             allocated = {31567}
@@ -419,7 +504,7 @@ class ConnectionTests(unittest.TestCase):
                 with self.subTest(enabled=enabled):
                     db.execute("DELETE FROM inbounds WHERE node_id IS NULL AND port = 31567")
                     db.execute("INSERT INTO inbounds VALUES (NULL, 31567, ?)", (enabled,))
-                    trojan.main(["create"])
+                    trojan.main(["create", "--routes", "ru-route"])
                     chosen = create.call_args.args[0]
                     self.assertNotIn(chosen, allocated)
                     allocated.add(chosen)
@@ -428,7 +513,7 @@ class ConnectionTests(unittest.TestCase):
                     self.assertIn(str(chosen), status.getvalue())
             self.assertEqual(create.call_count, 3)
             self.assertEqual(display.call_count, 3)
-            trojan.main(["create", "31567"])
+            trojan.main(["create", "31567", "--routes", "ru-route"])
             self.assertEqual(create.call_args.args[0], 31567)
             self.assertTrue(create.call_args.kwargs["allow_resume"])
 
@@ -673,6 +758,107 @@ class CreateRollbackTests(unittest.TestCase):
     def create(self, publish=lambda: None):
         return trojan.create(self.port, self.owner, self.panel, self.server, publish)
 
+    def test_none_keeps_custom_routing_and_does_not_apply_or_check_a_preset(self):
+        self.template = {"outbounds": [{"tag": "custom", "protocol": "freedom"}], "routing": {"script": "custom"}}
+        self.active = copy.deepcopy(self.template)
+        original = copy.deepcopy(self.template)
+        publish = Mock()
+        for _ in range(2):
+            link = trojan.create(self.port, self.owner, self.panel, self.server, publish, routes="none")
+            self.assertEqual(urlsplit(link).port, self.port)
+        self.assertEqual(self.template, original)
+        self.assertEqual(self.active, original)
+        checked = self.server.check_config.call_args.args[0]
+        self.assertEqual({k: v for k, v in checked.items() if k != "inbounds"}, original)
+        self.assertEqual(checked["inbounds"][0]["port"], self.port)
+        self.assertEqual(publish.call_count, 2)
+        self.server.routes_active.assert_not_called()
+        self.server.replace_rules.assert_not_called()
+        self.assertFalse(any(c.args[0].endswith("/restartXrayService") for c in self.panel.request.call_args_list))
+
+    def test_preset_refuses_script_routing_before_add_or_restart(self):
+        self.template["routing"]["script"] = "custom"
+        with self.assertRaisesRegex(trojan.OperatorError, "script"):
+            self.create()
+        self.assertIsNone(self.row)
+        self.server.replace_rules.assert_not_called()
+
+    def test_rollback_restores_a_moved_management_rule_and_preserves_a_concurrent_edit(self):
+        api = self.template["routing"]["rules"].pop(0)
+        api["ruleTag"] = "api-control"
+        self.template["routing"]["rules"].insert(2, api)
+        original = copy.deepcopy(self.template["routing"]["rules"])
+        manual = {"domain": ["admin.example"], "outboundTag": "direct"}
+
+        def fail():
+            self.template["routing"]["rules"].insert(0, manual)
+            raise RuntimeError("publication failed")
+
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(fail)
+        self.assertEqual(self.template["routing"]["rules"], [manual, *original])
+
+    def test_none_still_disables_the_new_inbound_after_failed_publication(self):
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            trojan.create(self.port, self.owner, self.panel, self.server,
+                          Mock(side_effect=RuntimeError("publication failed")), routes="none")
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, self.original)
+        self.server.replace_rules.assert_not_called()
+
+    def test_none_retry_disables_only_an_activation_interrupted_before_publication(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.row = None
+                with self.assertRaises(SystemExit):
+                    trojan.create(self.port, self.owner, self.panel, self.server,
+                                  Mock(side_effect=SystemExit("power lost")), routes="none")
+                self.assertTrue(self.row["enable"])
+                saved = trojan.saved_owner(self.data, self.port, False)
+                with self.assertRaisesRegex(RuntimeError, "publication failed"):
+                    trojan.create(self.port, saved, self.panel, self.server,
+                                  Mock(side_effect=RuntimeError("publication failed")), routes="none",
+                                  already_published=published)
+                self.assertEqual(self.row["enable"], published)
+                self.assertEqual(self.template, self.original)
+                self.server.replace_rules.assert_not_called()
+
+    def test_failed_retry_of_an_older_journal_rolls_back_both_routing_changes(self):
+        legacy = default_template()
+        old_rules = trojan.required_rules(legacy)
+        old_rules.insert(1, self.original["routing"]["rules"][1])
+        self.template["routing"]["rules"] = copy.deepcopy(old_rules)
+        self.active = copy.deepcopy(self.template)
+        self.row = dict(trojan.inbound_spec(self.port, self.owner), id=7, enable=True)
+        journal = {"inbound": [7, self.port, self.owner["tag"]], "disable_on_failure": True,
+                   "before": self.original["routing"]["rules"], "after": old_rules}
+        (self.data / trojan.ROUTE_JOURNAL).write_text(json.dumps(journal))
+        with self.assertRaisesRegex(RuntimeError, "publication failed"):
+            self.create(Mock(side_effect=RuntimeError("publication failed")))
+        self.assertFalse(self.row["enable"])
+        self.assertEqual(self.template, self.original)
+        self.assertEqual(self.active, self.original)
+
+    def test_preset_can_create_routing_in_templates_without_rules(self):
+        for routing in ({}, {"routing": None}, {"routing": {"domainStrategy": "AsIs"}}, {"routing": {"rules": None}}):
+            with self.subTest(routing=routing):
+                template = {"outbounds": self.original["outbounds"], **routing}
+                self.template = copy.deepcopy(template)
+                self.row = None
+
+                def replace(expected, rules, *, empty_shape=None):
+                    self.assertEqual(expected, self.template)
+                    if empty_shape:
+                        self.template = copy.deepcopy(template)
+                    else:
+                        self.template["routing"] = {**(self.template.get("routing") or {}), "rules": rules}
+
+                self.server.replace_rules.side_effect = replace
+                with self.assertRaisesRegex(RuntimeError, "publication failed"):
+                    self.create(Mock(side_effect=RuntimeError("publication failed")))
+                self.assertFalse(self.row["enable"])
+                self.assertEqual(self.template, template)
+
     def test_rejected_add_preserves_saved_and_running_global_rules(self):
         def reject(path, body=None):
             if path.endswith("/inbounds/add"):
@@ -800,12 +986,13 @@ class CreateRollbackTests(unittest.TestCase):
 
     def test_route_rollback_reports_conflict_if_an_administrator_changed_an_affected_rule(self):
         def fail():
-            self.template["routing"]["rules"][-1]["domain"].append("domain:admin.example")
+            block = next(r for r in self.template["routing"]["rules"] if r.get("outboundTag") == "blocked" and "domain" in r)
+            block["domain"].append("domain:admin.example")
             raise RuntimeError("publication failed")
 
         with self.assertRaisesRegex(RuntimeError, "не удалось подтвердить откат"):
             self.create(fail)
-        self.assertIn("domain:admin.example", self.template["routing"]["rules"][-1]["domain"])
+        self.assertTrue(any("domain:admin.example" in r.get("domain", []) for r in self.template["routing"]["rules"]))
         self.assertFalse(self.row["enable"])
 
     def test_command_checks_recreated_listener_before_opening_the_firewall(self):
@@ -834,7 +1021,7 @@ class CreateRollbackTests(unittest.TestCase):
                 patch.object(trojan, "Panel", return_value=self.panel), \
                 patch.object(trojan.getpass, "getpass", return_value="example"), \
                 self.assertRaisesRegex((RuntimeError, ValueError), "Xray не открыл"):
-            trojan.main(["create", str(self.port)])
+            trojan.main(["create", str(self.port), "--routes", "ru-route"])
         self.assertEqual(checked, [{"443/tcp"}, {"443/tcp"}])
         self.assertFalse(self.row["enable"])
         self.assertEqual(self.template, self.original)

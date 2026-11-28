@@ -89,6 +89,7 @@ TOOL_COMMANDS = {
     "vps-port": "vps_ports.py",
     "vps-trojan": "vps_trojan.py",
     "vps-client": "vps_client.py",
+    "vps-delete": "vps_delete.py",
     "vps-desktop": "vps_desktop.py",
 }
 TOOL_FILES = (*TOOL_COMMANDS.values(), "panel_api.py", "ingress.py", "setup_i18n.py")
@@ -101,6 +102,7 @@ SERVER_ASSETS = {
     "vps_trojan.py": "/usr/local/libexec/setup-vps/vps_trojan.py",
     "vps_client.py": "/usr/local/libexec/setup-vps/vps_client.py",
     "vps_desktop.py": "/usr/local/libexec/setup-vps/vps_desktop.py",
+    "vps_delete.py": "/usr/local/libexec/setup-vps/vps_delete.py",
     "panel_api.py": "/usr/local/libexec/setup-vps/panel_api.py",
     "setup_i18n.py": "/usr/local/libexec/setup-vps/setup_i18n.py",
     "vpn_security/sshd.conf": "/etc/fail2ban/filter.d/setup-vps-sshd.conf",
@@ -1831,7 +1833,7 @@ def prepare_system(installation, arch, *, speedtest=True):
         order_firewall_boot()
         return current
     with protect_package_firewall(), apt_daily_session():
-        event(progress=tr("Обновление индексов APT", "Updating APT package indexes"))
+        event(phase="update", progress=tr("Обновление индексов APT", "Updating APT package indexes"))
         update_apt_indexes()
         check_boot_space()
         event(progress=tr(
@@ -1867,7 +1869,7 @@ def reboot_system(before, confirm):
         ).format(port=port))
     command("systemctl", "daemon-reload")
     validate_ssh_boot(port)
-    event(progress=tr("Перезагрузка VPS после обновления ОС", "Rebooting the VPS after the OS update"))
+    event(phase="reboot", progress=tr("Перезагрузка VPS после обновления ОС", "Rebooting the VPS after the OS update"))
     event(reboot=before)
     if confirm and sys.stdin.buffer.readline().strip() != b"REBOOT OK":
         raise RuntimeError(tr(
@@ -2515,7 +2517,9 @@ def build_stack(compose_yaml, state, ports):
     needs_build = not local_image or no_cache
     if needs_build:
         preflight_build_resources()
-    event(progress=tr("Проверка исходников 3x-ui {tag}", "Verifying the 3x-ui {tag} source").format(tag=TAG))
+    event(phase="build", progress=tr(
+        "Проверка исходников 3x-ui {tag}", "Verifying the 3x-ui {tag} source",
+    ).format(tag=TAG))
     src = panel_source()
     atomic(PROJECT / "Dockerfile.setup", panel_dockerfile((src / "Dockerfile").read_bytes()))
     compose_file = PROJECT / "compose.yaml"
@@ -2595,7 +2599,7 @@ def log_image_pull(output):
 def pull_database_image():
     args = compose_args("pull", "postgres")
     for attempt, minutes in enumerate((10, 60), 1):
-        event(progress=tr(
+        event(phase="database", progress=tr(
             "Загрузка образа PostgreSQL, попытка {attempt}/2 (до {minutes} мин)",
             "Pulling the PostgreSQL image, attempt {attempt}/2 (up to {minutes} min)",
         ).format(attempt=attempt, minutes=minutes))
@@ -2624,7 +2628,7 @@ def start_database(*, recreate):
     image = model["services"]["postgres"]["image"]
     if not command("docker", "image", "ls", "-q", image, capture=True):
         pull_database_image()
-    event(progress=tr("Запуск PostgreSQL", "Starting PostgreSQL"))
+    event(phase="database", progress=tr("Запуск PostgreSQL", "Starting PostgreSQL"))
     compose("up", "-d", *(["--force-recreate"] if recreate else []), "postgres", timeout=600, kill_after=15)
     wait_database()
 
@@ -2641,7 +2645,7 @@ def start_panel(state, ports, *, migrating=False):
     start_database(recreate="postgres" in recreate)
     first = not (DATA / "panel-configured").exists()
     if first:
-        event(progress=tr(
+        event(phase="panel", progress=tr(
             "Создание администратора 3x-ui в PostgreSQL",
             "Creating the 3x-ui administrator in PostgreSQL",
         ))
@@ -2667,7 +2671,7 @@ def start_panel(state, ports, *, migrating=False):
             data=(state["user_password"] + "\n").encode(),
             quiet=True,
         )
-    event(progress=tr(
+    event(phase="panel", progress=tr(
         "Запуск контейнера 3x-ui и проверка версий",
         "Starting the 3x-ui container and checking versions",
     ))
@@ -3571,7 +3575,7 @@ def prepare_ssh(req, ports, provider_accounts):
             "To resume the installation, sign in as the selected user with the SSH key",
         ))
     username = req["state"]["username"]
-    event(progress=tr(
+    event(phase="ssh", progress=tr(
         "Настройка учётной записи и публичного ключа {username}",
         "Configuring the account and public key for {username}",
     ).format(username=username))
@@ -3726,7 +3730,7 @@ def deploy(req):
             preflight_external_sources(arch, speedtest=req.get("speedtest", True))
         if not prepare_ssh(req, ports, provider_accounts):
             return
-        event(progress=tr(
+        event(phase="firewall", progress=tr(
             "Включение UFW и фильтра IPv4/IPv6 до публикаций Docker",
             "Enabling UFW and IPv4/IPv6 filtering before Docker publishes ports",
         ))
@@ -3747,7 +3751,7 @@ def deploy(req):
             reboot_system(before, confirm=True)
             return
         with protect_package_firewall(), apt_daily_session():
-            event(progress=tr(
+            event(phase="packages", progress=tr(
                 "Установка пакетов, Docker и Docker Compose",
                 "Installing packages, Docker and Docker Compose",
             ))
@@ -3758,7 +3762,7 @@ def deploy(req):
         command("systemctl", "enable", "--now", "setup-vps-xray-logrotate.timer")
         command("systemctl", "is-active", "--quiet", "setup-vps-xray-logrotate.timer")
         build_stack(req["compose_yaml"], st, ports)
-        event(progress=tr(
+        event(phase="network", progress=tr(
             "Сверка и восстановление правил firewall, проверка публикаций Docker",
             "Verifying and restoring firewall rules and checking Docker port mappings",
         ))

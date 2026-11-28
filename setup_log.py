@@ -41,7 +41,7 @@ def latest_install_log(directory, alias):
 
 
 class RunLog:
-    def __init__(self, directory, alias, progress=None, *, installation=False):
+    def __init__(self, directory, alias, progress=None, *, installation=False, on_phase=None):
         logs = directory / "logs"
         logs.mkdir(mode=0o700, parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -51,6 +51,8 @@ class RunLog:
         self.file = os.fdopen(fd, "w", encoding="utf-8")
         self.lock = threading.Lock()
         self.progress = progress
+        self.on_phase = on_phase
+        self.active_phase = None
         self.secrets = ()
         self.disk_error = False
         self.stage = tr("Запуск", "Startup")
@@ -141,6 +143,8 @@ class RunLog:
             self.apt_wait_label = label
             self.apt_wait_started = time.monotonic()
             self.apt_wait_frame = 0
+            if self.active_phase:
+                self.on_phase("apt_wait", self.active_phase[1])
             self._log_text(kind, label if daily else reason)
             if not self._is_terminal():
                 self._show(label + "…")
@@ -162,6 +166,8 @@ class RunLog:
         self._show(("\r" if self._is_terminal() else "") + summary)
         self.apt_wait_started = None
         self.apt_wait_label = ""
+        if self.active_phase:
+            self.on_phase(*self.active_phase)
 
     def write(self, kind, text, show=False):
         safe = self.clean(text)
@@ -182,9 +188,14 @@ class RunLog:
             if show:
                 self._show(safe)
 
-    def step(self, stage):
+    def step(self, stage, *, phase=None, checkpoint=None):
         self.stage = self.clean(stage)
         self.write(tr("ЭТАП", "STAGE"), self.stage, show=True)
+        if self.on_phase is not None and isinstance(phase, str):
+            with self.lock:
+                self.active_phase = (phase, checkpoint or phase)
+                if self.apt_wait_started is None:
+                    self.on_phase(*self.active_phase)
 
     def note(self, text):
         self.write(tr("ИНФО", "INFO"), text, show=True)

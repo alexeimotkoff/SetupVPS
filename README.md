@@ -18,14 +18,15 @@ If the provider filters incoming connections, keep its firewall settings open. D
 1. Open the latest GitHub release. Under **Assets**, download **SetupVPS.exe** and double-click it. The executable includes Python, the interface and the installer. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Download SetupVPS.exe](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/SetupVPS.exe)
 2. Click **Set up VPS**. Enter the provider's IP, give the VPS an unused local name such as `my-vps`, and enter the provider's password or select its private key file. Keep `root` and port `22` if they match your provider's details. **Description** is an optional label of up to 20 characters.
 3. Click **Next**. Choose a new **OS and 3x-ui username**, for example `vpsuser`. It must differ from the provider's username. For a first setup, leave the VPN port and panel path blank for automatic selection. The new SSH key passphrase is optional. Leave Speedtest unchecked unless you want the speed test tool installed.
-4. Click **Start installation** and leave the window open through the server reboot. The app saves the server's SSH host key on first contact and stops if it changes. When setup finishes, select the VPS, click **Connect**, then **Open 3x-ui**. Sign in with the username and user password on the **Login details** tab.
-5. To give a device its first connection, open **Inbounds → Create Trojan** and leave the port on automatic. Import the resulting link or scan its QR code in a compatible client. If your provider has a separate firewall, allow the TCP port shown for the connection there.
+4. Click **Start installation** and leave the window open through the server reboot. The progress bar shows the current stage, estimated percentage and number of stages left. The app saves the server's SSH host key on first contact and stops if it changes. When setup finishes, select the VPS, click **Connect**, then **Open 3x-ui**. Sign in with the username and user password on the **Login details** tab.
+5. To give a device its first connection, open **Inbounds → Create Trojan** and leave the port on automatic. Under **Panel routing**, **None** keeps your current rules. Choose **ru-route** to apply its blocking rules to all inbounds. The Russian interface preselects **ru-route**, the English interface **None**. Import the resulting link or scan its QR code in a compatible client. If your provider filters connections, allow the TCP port shown for the new inbound.
 
 ### Manage a configured VPS
 
 | What you want to do | Where to go |
 | --- | --- |
 | Add another device | **Clients → Add client**. Pick the inbound and name the device, for example `phone`. Select an existing client for **Attach to inbounds** or **Links and QR codes**. |
+| Remove an inbound or client | Select its row under **Inbounds** or **Clients**, click the trash icon and confirm. Removing an inbound keeps the client accounts and published port. Removing a client revokes access through all its assigned inbounds. |
 | Publish or close a port | In **Ports**, choose the port number and TCP or UDP. Changing a Docker port mapping briefly interrupts active connections. |
 | View credentials or connect by SSH | **Login details** works offline. The eye reveals a field, the copy icon copies it, and **Copy setup output** copies all login details. **SSH console** opens a separate terminal. |
 | Refresh or disconnect | Connecting checks the server tools and updates them if needed. Lists refresh after changes. Use the refresh icon beside the VPS name if highlighted. The disconnect icon closes the app's SSH connection and panel tunnel. |
@@ -69,7 +70,9 @@ Run `dist\SetupVPS.exe` or copy that file to another Windows PC with OpenSSH Cli
 .\setup.cmd 203.0.113.10 --alias my-vps --bootstrap-user ubuntu --bootstrap-key "C:\Keys\provider.key"
 ```
 
-**To create your first device connection**, in the SSH window run `su -` and enter the new root password from **LOGIN DETAILS**. Run `vps-trojan create`, enter the panel password when asked, then scan the QR code or import the link in a compatible client. For a second device run `vps-client add` on the VPS.
+**To create your first device connection**, in the SSH window run `su -` and enter the new root password from **LOGIN DETAILS**. Run `vps-trojan create`. At the routing prompt, enter `0` to keep the panel rules or `1` for `ru-route`. **Enter** selects `1` for Russian output and `0` for English. Enter the panel password when asked, then scan the QR code or import the link in a compatible client. For a second device run `vps-client add` on the VPS.
+
+To remove an inbound or revoke a client, run `vps-delete inbound` or `vps-delete client` in the SSH root shell. Select the record and confirm.
 
 **To resume**, repeat the original command on the same PC under the same Windows account, with the same IP and alias. To view login details offline, run `.\setup.cmd --credentials-by-alias my-vps` locally. The reference covers port management, tool updates and all wizard options. [Command-line options](docs/reference.md#cli) · [Recovery](docs/reference.md#recovery) · [Inbounds, clients and ports](docs/reference.md#connections)
 

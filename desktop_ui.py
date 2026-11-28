@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_backend import DesktopBackend, KeyUnlockRequired, SNAPSHOT_RETRY_DELAY
+from desktop_install import INSTALL_PHASES, install_progress
 from desktop_notifications import send_windows_notification
 from desktop_forms import (
     ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
@@ -161,6 +162,13 @@ def client_identity(client):
     if type(client.get("id")) is int:
         identity["client_id"] = client["id"]
     return identity
+
+
+def inbound_identity(inbound):
+    if not inbound or type(inbound.get("id")) is not int or "tag" not in inbound or "node_id" not in inbound:
+        return None
+    return {"inbound_id": inbound["id"], "node_id": inbound["node_id"], "tag": inbound["tag"],
+            "port": inbound["port"], "protocol": inbound["protocol"], "remark": inbound.get("remark") or ""}
 
 
 def snapshot_rows(data):
@@ -386,19 +394,27 @@ class ProfilePage(QWidget):
         self.remote_panels = []
 
         self.trojan = button(tr("Создать Trojan", "Create Trojan"), "createTrojan", self.owner.create_trojan, True)
+        self.remove_inbound = IconButton("deleteInbound", "trash", tr("Удалить вход…", "Delete inbound…"),
+                                        self.owner.delete_inbound)
+        self.remove_inbound.setProperty("destructive", True)
         self.inbounds = table([tr("Протокол", "Protocol"), tr("Порт", "Port"), tr("Название", "Name"),
                                tr("Узел", "Node"), tr("Состояние", "Status"), tr("Клиенты", "Clients")])
         self.add = button(tr("Добавить клиента", "Add client"), "addClient", self.owner.add_client, True)
         self.attach = button(tr("Привязать к входам", "Attach to inbounds"), "attachClient", self.owner.attach_client)
         self.links = button(tr("Ссылки и QR", "Links and QR codes"), "showClient", self.owner.show_client)
+        self.remove_client = IconButton("deleteClient", "trash", tr("Удалить клиента…", "Delete client…"),
+                                       self.owner.delete_client)
+        self.remove_client.setProperty("destructive", True)
         self.clients = table([tr("Имя", "Name"), tr("Привязанные входы", "Assigned inbounds")])
         self.open_port = button(tr("Открыть порт", "Open port"), "addPort", self.owner.add_port, True)
         self.close_port = button(tr("Закрыть порт", "Close port"), "removePort", self.owner.remove_port)
         self.ports = table([tr("Порт", "Port"), tr("Протокол", "Protocol"),
                             tr("Локальные входы на этом номере", "Local inbounds on this port")])
         for page, heading, buttons, grid in (
-            (self.inbound_page, tr("Входящие подключения", "Inbound connections"), [self.trojan], self.inbounds),
-            (self.clients_page, tr("Клиенты", "Clients"), [self.add, self.attach, self.links], self.clients),
+            (self.inbound_page, tr("Входящие подключения", "Inbound connections"),
+             [self.trojan, self.remove_inbound], self.inbounds),
+            (self.clients_page, tr("Клиенты", "Clients"),
+             [self.add, self.attach, self.links, self.remove_client], self.clients),
             (self.ports_page, tr("Опубликованные порты", "Published ports"), [self.open_port, self.close_port], self.ports),
         ):
             layers = QGridLayout(page)
@@ -416,6 +432,7 @@ class ProfilePage(QWidget):
             actions.addStretch()
             body.addLayout(actions)
             body.addWidget(grid, 1)
+        self.inbounds.itemSelectionChanged.connect(self.update_actions)
         self.clients.itemSelectionChanged.connect(self.update_actions)
         self.ports.itemSelectionChanged.connect(self.update_actions)
         self.clients.cellDoubleClicked.connect(self.owner.show_client)
@@ -578,10 +595,14 @@ class ProfilePage(QWidget):
     def update_actions(self):
         loaded = self.connected and self.snapshot is not None and not self.owner.busy
         self.trojan.setEnabled(loaded)
+        self.remove_inbound.setEnabled(loaded and self.inbounds.selectionModel().hasSelection()
+                                       and inbound_identity(selected_record(self.inbounds)) is not None)
         self.open_port.setEnabled(loaded)
         self.close_port.setEnabled(loaded and selected_record(self.ports) is not None)
         self.add.setEnabled(loaded and bool(self.available_inbounds()))
         client = selected_record(self.clients)
+        self.remove_client.setEnabled(loaded and self.clients.selectionModel().hasSelection()
+                                      and type((client or {}).get("id")) is int)
         self.links.setEnabled(loaded and bool(client))
         self.attach.setEnabled(loaded and bool(client) and bool(self.available_inbounds(client)))
 
@@ -618,25 +639,38 @@ class ProfilePage(QWidget):
 
 
 class InstallProgress(QWidget):
+    phase_changed = Signal(str, str)
+
     def __init__(self, alias, host, journal, *, description=None):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        self.name, self.host = description or alias, host
+        self.name = description or alias
+        self.phase = "profile"
+        self.steps_left = len(INSTALL_PHASES)
         heading = profile_heading(alias, description)
         self.title = heading.itemAt(0).widget()
         layout.addLayout(heading)
-        self.step = label("", "muted")
-        layout.addWidget(self.step)
+        details = QHBoxLayout()
+        self.address = label(host, "muted")
+        self.remaining = label("", "muted")
+        details.addWidget(self.address)
+        details.addStretch()
+        details.addWidget(self.remaining)
+        layout.addLayout(details)
         self.current = label("", "section")
-        self.current.setWordWrap(False)
-        self.current.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.current.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.current)
+        meter = QHBoxLayout()
         self.indicator = QProgressBar()
         self.indicator.setTextVisible(False)
-        self.indicator.setRange(0, 0)
-        layout.addWidget(self.indicator)
+        self.indicator.setRange(0, 100)
+        self.indicator.setValue(0)
+        self.percentage = label("")
+        meter.addWidget(self.indicator, 1)
+        meter.addWidget(self.percentage)
+        layout.addLayout(meter)
         self.history = InstallLog()
         self.history.setReadOnly(True)
         self.history.setMaximumBlockCount(500)
@@ -649,20 +683,55 @@ class InstallProgress(QWidget):
         actions.addWidget(self.log_button)
         actions.addStretch()
         layout.addLayout(actions)
+        self.phase_changed.connect(self.set_phase, Qt.ConnectionType.QueuedConnection)
         self.retranslate()
 
     def retranslate(self):
         self.title.setText(tr("Установка · {name}", "Installation · {name}").format(name=self.name))
-        self.step.setText(tr("Шаг 3 из 3 · {host}", "Step 3 of 3 · {host}").format(host=self.host))
-        self.current.setText(tr("Запуск установки", "Starting installation") if self.retry.isHidden()
-                             else tr("Установка прервана", "Installation interrupted"))
+        self._show_progress()
+        self.indicator.setAccessibleName(tr("Выполнено", "Installation completion"))
+        estimate = tr("Процент рассчитывается по завершённым этапам. Длительность зависит от VPS.",
+                      "The percentage is based on completed stages. The duration depends on the VPS.")
+        self.indicator.setToolTip(estimate)
+        self.percentage.setToolTip(estimate)
         self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
         self.retry.setText(tr("Вернуться к параметрам", "Back to settings"))
         self.log_button.setText(tr("Журнал установки", "Installation log"))
 
     def append(self, text):
-        self.current.setText(text.splitlines()[0] if text else "")
         self.history.appendPlainText(text)
+
+    def _show_progress(self):
+        title = (tr("Ожидание освобождения блокировки APT", "Waiting for the APT lock") if self.phase == "apt_wait"
+                 else tr(*INSTALL_PHASES[self.phase][1:]))
+        if not self.steps_left:
+            title = tr("Установка завершена", "Installation complete")
+        elif not self.retry.isHidden():
+            title = tr("Установка прервана · {}", "Installation interrupted · {}").format(title)
+        self.current.setText(title)
+        self.percentage.setText(f"{self.indicator.value()}%")
+        self.remaining.setText(tr("Осталось шагов: {}", "Steps remaining: {}").format(self.steps_left))
+
+    @Slot(str, str)
+    def set_phase(self, phase, checkpoint):
+        if not self.steps_left or not self.retry.isHidden() or (phase not in INSTALL_PHASES and phase != "apt_wait"):
+            return
+        self.phase = phase
+        percent, remaining = install_progress(checkpoint)
+        if percent > self.indicator.value():
+            self.indicator.setValue(percent)
+            self.steps_left = remaining
+        self._show_progress()
+
+    def complete(self):
+        self.steps_left = 0
+        self.indicator.setValue(100)
+        self._show_progress()
+
+    def interrupt(self, error):
+        self.history.appendPlainText(str(error))
+        self.retry.show()
+        self._show_progress()
 
 
 class MainWindow(QMainWindow):
@@ -1160,6 +1229,7 @@ class MainWindow(QMainWindow):
                 ).format(name=name))
 
         def completed(_):
+            page.complete()
             self.reload_profiles(preferred=alias)
             self.notice(tr(
                 "Установка завершена. Данные для входа сохранены на этом ПК.",
@@ -1167,19 +1237,17 @@ class MainWindow(QMainWindow):
             ))
 
         def failed(error):
-            page.indicator.hide()
-            page.history.appendPlainText(str(error))
-            page.current.setText(tr("Установка прервана", "Installation interrupted"))
+            page.interrupt(error)
             self.notice()
             try:
                 self.sidebar_profiles(alias)
             except Exception as load_error:
                 self.notice(str(load_error), True)
             page.retry.clicked.connect(lambda: self.retry_install(alias, draft))
-            page.retry.show()
 
         self.run_task(tr("Подготовка установки", "Preparing installation"),
-                      lambda progress: self.backend.install(settings, progress), completed, failed,
+                      lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
+                      completed, failed,
                       report_result=report_result)
 
     def retry_install(self, alias, draft):
@@ -1416,7 +1484,7 @@ class MainWindow(QMainWindow):
         def completed(details):
             links, notes = details
             if links or notes:
-                self.dialog(LinksDialog(self, links, notes))
+                self.dialog(LinksDialog(self, links, notes, title=None if links else title))
             if action == "client.show":
                 if not (links or notes):
                     self.notice(tr("У клиента пока нет ссылок.", "This client has no links yet."))
@@ -1436,6 +1504,47 @@ class MainWindow(QMainWindow):
         self.dialog(dialog, lambda: self.manage(tr("Добавление клиента", "Adding client"), "client.add", {
             "name": dialog.name.text().strip(), **dialog.targets(),
         }))
+
+    def confirm_removal(self, title, question, impact, action, params):
+        page = self.page
+        dialog = QMessageBox(QMessageBox.Icon.Warning, title, question, parent=self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setInformativeText(impact)
+        cancel = dialog.addButton(tr("Отмена", "Cancel"), QMessageBox.ButtonRole.RejectRole)
+        remove = dialog.addButton(tr("Удалить", "Delete"), QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+
+        def chosen(control):
+            if control == remove and self.page is page:
+                self.manage(title, action, params)
+
+        dialog.buttonClicked.connect(chosen)
+        self.dialog(dialog)
+
+    def delete_inbound(self):
+        inbound = selected_record(self.page.inbounds)
+        params = inbound_identity(inbound)
+        if params:
+            self.confirm_removal(
+                tr("Удаление входа", "Delete inbound"),
+                tr("Удалить вход «{}»?", "Delete inbound “{}”?").format(inbound_title(inbound)),
+                tr("Ссылки через этот вход перестанут работать. Учётные записи клиентов и публикация порта "
+                   "сохранятся.", "Links through this inbound will stop working. Client accounts and the port "
+                   "mapping will be kept."),
+                "inbound.delete", params,
+            )
+
+    def delete_client(self):
+        client = selected_record(self.page.clients)
+        if client and type(client.get("id")) is int:
+            self.confirm_removal(
+                tr("Удаление клиента", "Delete client"),
+                tr("Удалить клиента «{}»?", "Delete client “{}”?").format(client["name"]),
+                tr("Клиент потеряет доступ ко всем привязанным входам. Его ссылки и QR-коды перестанут работать.",
+                   "The client will lose access to all assigned inbounds. Its links and QR codes will stop working."),
+                "client.delete", client_identity(client),
+            )
 
     def attach_client(self):
         client = selected_record(self.page.clients)

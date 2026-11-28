@@ -45,7 +45,9 @@ def tr(russian, english):
 
 class _HelpFormatter(argparse.HelpFormatter):
     def add_usage(self, usage, actions, groups, prefix=None):
-        super().add_usage(usage, actions, groups, prefix or tr("Использование: ", "usage: "))
+        if prefix is None:
+            prefix = tr("Использование: ", "usage: ")
+        super().add_usage(usage, actions, groups, prefix)
 
 
 class ArgumentParser(argparse.ArgumentParser):

@@ -127,7 +127,7 @@ On the same PC, open PowerShell in the folder for the desired SetupVPS version. 
 .\setup.cmd --update-tools --alias my-vps
 ```
 
-The wizard checks the SSH host key and installation ID, updates `vps-port`, `vps-trojan`, `vps-client`, `vps-desktop` and their shared modules, and enables the local desktop management socket. It verifies file checksums and shows the first 12 characters of each SHA-256 hash before and after the update. The panel and its inbounds keep running. Repeat the command if it was interrupted.
+The wizard checks the SSH host key and installation ID, updates `vps-port`, `vps-trojan`, `vps-client`, `vps-delete`, `vps-desktop` and their shared modules, and enables the local desktop management socket. It verifies file checksums and shows the first 12 characters of each SHA-256 hash before and after the update. The panel and its inbounds keep running. Repeat the command if it was interrupted.
 
 In an SSH shell, you can choose the language for an individual server command, for example `SETUPVPS_LANGUAGE=en vps-port list`.
 
@@ -151,7 +151,7 @@ If `trojan-connection` is taken, the command uses the first available name in th
 
 Enter the 3x-ui password from your login details. The new client has no expiry date, traffic quota or IP count limit. Its record includes a UUID, Trojan password, subscription ID and Hysteria Auth. Trojan uses its own password. Sniffing is enabled. The metadata-only and route-only switches are off.
 
-When creating an inbound, the command checks the shared 3x-ui blocking rules and adds missing Russian domain and IP entries. The rules affect all inbounds in the panel. If all entries are present, it uses the existing rules.
+At the routing prompt, enter `0` to keep the panel's current rules or `1` for `ru-route`. **Enter** accepts the displayed default, `1` in Russian and `0` in English. For scripts, pass `--routes none` or `--routes ru-route` to `vps-trojan create`. Selecting `none` also keeps routing applied by earlier installations.
 
 If the port is unpublished, the command adds a Docker port mapping and allows the port through the VPS firewall. Allow the same TCP port in the provider's firewall if applicable. Route changes restart Xray. A new Docker port mapping briefly interrupts active connections.
 
@@ -163,7 +163,7 @@ To show the link and QR code again, run the following as `root` on the VPS, repl
 vps-trojan show 24443
 ```
 
-If creation was interrupted, retry with the explicit port, for example `vps-trojan create 24443`. This lets the tool finish the inbound it already created using the same client. While assigning the name, the panel may temporarily show a disabled record marked `[setup-vps]`.
+If creation was interrupted, retry with the same port and routing choice. For example, if you chose **None**, run `vps-trojan create 24443 --routes none`. This lets the tool finish the inbound it already created using the same client. While assigning the name, the panel may temporarily show a disabled record marked `[setup-vps]`.
 
 An ordinary creation failure preserves existing clients' routes. The firewall opens the new port after confirming Xray is listening inside the recreated container. If an administrator edited the same route during rollback, the command reports the conflict.
 
@@ -208,9 +208,11 @@ The command uses each inbound's protocol and port. For MASQUE and the XDRIVE tra
 
 ### Remove an inbound and close a port
 
-1. Open **Inbounds** in 3x-ui, note the port and client name, and delete the inbound. Xray stops accepting its clients.
+1. In the desktop app, select the row under **Inbounds**, click the trash icon and confirm the inbound name and port. In an SSH root shell, run `vps-delete inbound` to choose from the list, or `vps-delete inbound 7` if you know the panel ID. Confirm the selected inbound. Xray stops accepting connections through it.
 2. If the port is no longer needed, run `vps-port remove 24443/tcp` as `root` in the SSH window, using your port and protocol. This closes the port in the VPS firewall and briefly recreates the container to remove the Docker mapping. Check with `vps-port list`.
-3. The account remains under **Clients**. Delete it if no other inbound uses it. Recreating Trojan on the released port generates a new link and QR code.
+3. Client accounts remain under **Clients**. To revoke one across every inbound, select that client and click the trash icon, or run `vps-delete client` in the SSH root shell. You can also supply the name, for example `vps-delete client phone`. Confirm the name to finish. Recreating Trojan on the released port generates a new link and QR code.
+
+If the panel connection drops during deletion, SetupVPS checks which records and assignments remain. When it confirms removal but the panel's reply was lost, it tells you if the name or tag is reserved until the next panel container restart.
 
 Type `exit` to return from the root shell to the regular user. A second `exit` closes SSH and the tunnel.
 
@@ -239,9 +241,11 @@ Type `exit` to return from the root shell to the regular user. A second `exit` c
 
 ### Default outbounds and routing
 
-A new installation keeps the default 3x-ui routes. Running `vps-trojan create` checks the built-in `direct` and `blocked` outbounds and updates routing rules under **Routing → Basic connections**. Running `vps-trojan show` displays the link and QR code.
+A new installation keeps the default 3x-ui routes. Selecting `ru-route` when creating a Trojan inbound checks the built-in `direct` and `blocked` outbounds and applies shared rules under **Routing → Basic connections**. The changes apply to all inbounds in the panel. Running `vps-trojan show` displays the link and QR code.
 
-The shared blocked-IP rule must include **Private IPs** and **Russia**, and the shared protocol rule must include **BitTorrent**. The command adds missing entries. It also adds domains to the shared `domain → blocked` rule, appending the rule if absent on a fresh panel. Existing rules retain their order and user exceptions keep their precedence. If a required default outbound or base IP or protocol rule was removed or disabled, the command tells you what to restore in the panel.
+The preset blocks **Private IPs**, Russian IPs, **BitTorrent** and the domains listed below. Xray uses the first matching rule. The preset takes precedence where its entries conflict with an existing route. Equivalent blocks that already take effect are skipped, and other existing rules keep their relative order.
+
+If the panel uses a custom `routing.script`, choose **None** to keep it. Xray sends routing decisions to that script. SetupVPS reports the conflict if you select `ru-route`. [Xray routing implementation](https://github.com/XTLS/Xray-core/blob/v26.10.21/app/router/router.go#L58-L62)
 
 The domain list includes the panel presets **Russia**, **.ru**, **.su** and **.рф**, plus `geosite:category-ru` and the zones `.ру`, `.рус`, `.москва`, `.moscow`, `.tatar`, `.дети`, `.онлайн`, `.сайт`, `.орг` and `.yandex`. [3x-ui 3.11.0 presets](https://github.com/MHSanaei/3x-ui/blob/v3.11.0/frontend/src/pages/xray/basics/constants.ts)
 

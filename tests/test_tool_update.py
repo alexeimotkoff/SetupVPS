@@ -87,6 +87,8 @@ class ToolUpdateTests(unittest.TestCase):
         self.assertEqual(self.command_output(), "new new")
         self.assertEqual(self.command_output("vps_desktop.py"), "new new")
         self.assertTrue((self.sbin / "vps-desktop").is_file())
+        self.assertEqual(self.command_output("vps_delete.py"), "new new")
+        self.assertEqual((self.sbin / "vps-delete").read_bytes(), provision.tool_wrapper("vps_delete.py"))
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertFalse((self.root / "root/3x-ui").exists())
 
@@ -132,6 +134,7 @@ class ToolUpdateTests(unittest.TestCase):
                 self.apply()
         self.assertEqual(pointer.read_bytes(), previous)
         self.assertFalse((self.sbin / "vps-desktop").exists())
+        self.assertFalse((self.sbin / "vps-delete").exists())
         self.assertEqual(self.command_output(), "old old")
         with patch.object(provision, "event") as event:
             self.apply()
