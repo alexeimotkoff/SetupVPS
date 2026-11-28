@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint
     from PySide6.QtGui import QTextCursor
     from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
 
@@ -86,22 +87,26 @@ class DesktopProgressCredentialsTests(unittest.TestCase):
 
     def test_scrolling_up_keeps_the_visible_text_as_old_blocks_expire(self):
         _, page = self.progress()
-        for i in range(499):
+        log = page.history
+        for i in range(log.maximumBlockCount() - 1):
             page.append(f"Запись {i}")
         page.append("Шаг длинного журнала " * 200)
         self.app.processEvents()
-        log = page.history
         bar = log.verticalScrollBar()
         bar.setValue(bar.maximum() - 1)
-        corner = log.viewport().rect().topLeft()
-        first = log.cursorForPosition(corner)
+        point = QPoint(0, log.fontMetrics().height() // 2)
+        first = log.cursorForPosition(point)
         text, offset = first.block().text(), first.positionInBlock()
         self.assertGreater(offset, 0)
-        page.append("Новая запись\nЕщё одна запись\nТретья запись")
-        self.app.processEvents()
-        first = log.cursorForPosition(corner)
-        self.assertEqual((first.block().text(), first.positionInBlock()), (text, offset))
-        self.assertLess(bar.value(), bar.maximum())
+        for i in range(6):
+            oldest = log.document().firstBlock().text()
+            page.append(f"Новая запись {i}\nПродолжение {i}")
+            self.app.processEvents()
+            self.assertNotEqual(log.document().firstBlock().text(), oldest)
+            first = log.cursorForPosition(point)
+            self.assertEqual(first.block().text(), text)
+            self.assertEqual(first.positionInBlock(), offset)
+            self.assertLess(bar.value(), bar.maximum())
         bar.setValue(bar.maximum())
         page.append("Последняя запись")
         self.app.processEvents()

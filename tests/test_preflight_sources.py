@@ -323,11 +323,12 @@ esac""",
                 path.write_bytes(("#!/bin/sh\n" + body + "\n").encode())
                 path.chmod(0o755)
             (root / "parts").mkdir()
+            (root / "debconf").mkdir()
             (root / "sources.list").write_bytes(b"deb https://deb.debian.org/debian-security bullseye-security main\n")
             script = root / "bootstrap"
             fixture = {"etc/os-release": "release", "usr/lib/os-release": "other", "usr/bin/python3": "python3",
                        "run/systemd/system": ".", "etc/resolv.conf": "resolv.conf"}
-            bootstrap = setup_vps.BOOTSTRAP_SH
+            bootstrap = setup_vps.BOOTSTRAP_SH.replace("/var/cache/debconf/", "$ENV{FIXTURE}/debconf/")
             for system_path, name in fixture.items():
                 bootstrap = bootstrap.replace("/" + system_path, '"$FIXTURE/' + name + '"')
             script.write_bytes(bootstrap.encode())

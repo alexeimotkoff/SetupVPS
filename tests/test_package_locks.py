@@ -115,9 +115,9 @@ touch "$FIXTURE/installed"''')
                             while True:
                                 self.assertTrue(select.select([child.stderr], [], [], 5)[0], "missing lock wait message")
                                 line = child.stderr.readline().decode()
-                                if line != "\n" and not line.startswith("Preparing Python"):
+                                if line != "\n" and not line.startswith(("Preparing Python", "Подготовка Python")):
                                     break
-                            self.assertIn("Ожидание", line)
+                            self.assertRegex(line, r"^(Waiting for debconf to release|Ожидание освобождения) ")
                             self.assertIn(name, line)
                             self.assertEqual((self.root / "applies").read_text(), "")
                             if not late:

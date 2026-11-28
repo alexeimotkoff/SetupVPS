@@ -47,8 +47,13 @@ class InstallLog(QPlainTextEdit):
         bar = self.verticalScrollBar()
         top = None
         if bar.value() != bar.maximum():
-            # A text cursor stays with its line when the oldest log blocks are discarded.
-            top = self.cursorForPosition(self.viewport().rect().topLeft())
+            # The scrollbar counts wrapped lines. A hit at the top pixel can round to the line above.
+            block = self.firstVisibleBlock()
+            top = QTextCursor(block)
+            line_number = bar.value() - block.firstLineNumber()
+            layout = block.layout()
+            if 0 < line_number < layout.lineCount():
+                top.setPosition(block.position() + layout.lineAt(line_number).textStart())
 
         cursor = self.textCursor()
         anchor = None
