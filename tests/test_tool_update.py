@@ -11,8 +11,9 @@ from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import provision
 import setup_vps
+from setupvps import installer, profiles, server
+from setupvps.server import provision
 
 
 NAMES = provision.TOOL_FILES
@@ -69,6 +70,23 @@ class ToolUpdateTests(unittest.TestCase):
 
     def apply(self):
         return provision.update_tool_files(self.new, system_root=self.root)
+
+    def test_shipped_commands_run_from_the_updated_release_outside_the_checkout(self):
+        with patch.object(provision, "event"):
+            provision.update_tool_files(server.read_assets(NAMES), system_root=self.root)
+        for command, module in provision.TOOL_COMMANDS.items():
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    [sys.executable, "-X", "utf8", "-EsB", str(self.lib / module), "--help"],
+                    cwd=self.root, env=dict(os.environ, SETUPVPS_LANGUAGE="en"),
+                    capture_output=True, encoding="utf8", timeout=10,
+                )
+                if command == "vps-desktop":
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {"ok": False, "error": "Unknown vps-desktop mode."})
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("usage: " + command, result.stdout)
 
     def test_updates_running_code_and_reports_hashes_without_touching_configuration(self):
         sentinel = self.lib / "operator.txt"
@@ -164,7 +182,7 @@ class ToolUpdateTests(unittest.TestCase):
             self.assertEqual(self.command_output(), "next next")
 
     def test_port_command_invokes_the_ingress_helper_from_its_own_release(self):
-        import vps_ports
+        from setupvps.server import vps_ports
 
         stack = Mock()
         vps_ports.Stack.ingress(stack, "--verify")
@@ -254,9 +272,9 @@ class ToolUpdateTests(unittest.TestCase):
         path = private / "demo.state"
         path.touch()
         with patch.object(Path, "home", return_value=self.root), \
-                patch.object(setup_vps, "read_state", return_value={"verified": False}), \
+                patch.object(profiles, "read_state", return_value={"verified": False}), \
                 patch.dict(os.environ), patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", "--update-tools", "--alias", "Demo"]), \
-                patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
+                patch.object(installer.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
                 redirect_stderr(io.StringIO()) as console:
             try:
                 status = setup_vps.main()
@@ -271,10 +289,10 @@ class ToolUpdateTests(unittest.TestCase):
         (private / "demo.state").touch()
         state = {"host": "192.0.2.10", "verified": True}
         with patch.object(Path, "home", return_value=self.root), \
-                patch.object(setup_vps, "read_state", return_value=state), \
-                patch.object(setup_vps.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
+                patch.object(profiles, "read_state", return_value=state), \
+                patch.object(installer.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
                 self.assertRaisesRegex(ValueError, "IP"):
-            setup_vps.update_tools("demo", "192.0.2.11", Mock())
+            installer.update_tools("demo", "192.0.2.11", Mock())
 
     @unittest.skipUnless(shutil.which("ssh"), "Requires the local OpenSSH client")
     def test_effective_ssh_uses_the_pinned_file_and_identity_from_saved_alias(self):
@@ -305,10 +323,10 @@ class ToolUpdateTests(unittest.TestCase):
         log = Mock()
         log.ssh_stderr.return_value = nullcontext(subprocess.DEVNULL)
         with patch.object(Path, "home", return_value=home), \
-                patch.object(setup_vps, "read_state", return_value=state), \
-                patch.object(setup_vps, "usable_public_key", return_value=b"test-key"), \
-                patch.object(setup_vps, "send_tool_update", side_effect=inspect):
-            setup_vps.update_tools("DEMO", None, log)
+                patch.object(profiles, "read_state", return_value=state), \
+                patch.object(installer, "usable_public_key", return_value=b"test-key"), \
+                patch.object(installer, "send_tool_update", side_effect=inspect):
+            installer.update_tools("DEMO", None, log)
 
     def test_transport_sends_only_tools_after_authentication_and_checks_final_hashes(self):
         # Use real process pipes in place of a running SSH server and PAM.
@@ -338,7 +356,7 @@ print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
             log = Mock()
             remote_ssh = [sys.executable, "-B", str(remote), str(capture), result]
             if result == "ok":
-                setup_vps.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
+                installer.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
                 request = json.loads(capture.read_bytes())
                 self.assertEqual(set(request), {"installation", "username", "tools", "desktop_access_key"})
                 self.assertEqual(request["tools"], self.new)
@@ -350,16 +368,16 @@ print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
                 self.assertNotIn(request["desktop_access_key"], shown)
             else:
                 with self.assertRaisesRegex(ValueError, "версии"):
-                    setup_vps.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
+                    installer.send_tool_update(remote_ssh, state, self.new, log, subprocess.DEVNULL)
 
     def test_rejected_remote_identity_receives_no_root_password(self):
         process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"SETUPVPS-SU\ndenied\n"))
         state = {"installation": "0dc77ef0-87ba-45a1-96fe-b7f273f670ac", "username": "operator",
                  "root": "example-password"}
-        with patch.object(setup_vps.subprocess, "Popen") as start, \
+        with patch.object(installer.subprocess, "Popen") as start, \
                 self.assertRaisesRegex(ValueError, "подтвердил"):
             start.return_value.__enter__.return_value = process
-            setup_vps.send_tool_update(["ssh"], state, self.new, Mock(), subprocess.DEVNULL)
+            installer.send_tool_update(["ssh"], state, self.new, Mock(), subprocess.DEVNULL)
         self.assertEqual(process.stdin.getvalue(), b"")
         self.assertNotIn(state["root"], " ".join(start.call_args.args[0]))
 
@@ -378,7 +396,7 @@ print('SETUPVPS ' + json.dumps({'tools_after': versions}), flush=True)
             with self.subTest(prompt=prompt), \
                     patch.object(subprocess, "Popen", start), \
                     self.assertRaises(TimeoutError):
-                setup_vps.send_tool_update(
+                installer.send_tool_update(
                     [sys.executable, "-Bc", remote], state, self.new, Mock(), subprocess.DEVNULL, timeout=0.3
                 )
             self.assertIsNotNone(children[0].returncode)

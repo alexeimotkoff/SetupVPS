@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import setup_vps
-from setup_log import RunLog
+from setupvps import installer
+from setupvps.log import RunLog
 
 LOCK = (
     "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. "
@@ -38,7 +38,7 @@ class AptProgressTests(unittest.TestCase):
         # Thread scheduling can skip the real 00:01 interval. Exercise the real redraw
         # thread with a controlled elapsed time so the expected output is deterministic.
         with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(ClockTerminal()) as out, \
-                patch("setup_log.time") as clock:
+                patch("setupvps.log.time") as clock:
             clock.monotonic.return_value = 10
             with RunLog(Path(temp), "fixture") as log:
                 log.note("Ожидание фонового обновления APT")
@@ -115,7 +115,7 @@ class AptProgressTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "after lock"):
             launch.return_value.__enter__.return_value = session
             session.wait.return_value = 1
-            setup_vps.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
+            installer.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
         self.assertIn("\r", out.getvalue())
 
 
@@ -134,14 +134,14 @@ class SystemUpdateTransferTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, \
                 contextlib.redirect_stderr(io.StringIO()), \
                 RunLog(Path(temp), "fixture") as log, \
-                patch.object(setup_vps, "HERE", Path(temp)), \
+                patch.object(installer.server, "DIRECTORY", Path(temp)), \
                 patch.object(subprocess, "run", side_effect=update_ssh) as transfer, \
                 patch.object(subprocess, "Popen") as terminal, \
                 self.assertRaisesRegex(ValueError, "fixture stop"):
             source = b"#" + os.urandom(128 * 1024).hex().encode("ascii") + b"\n"
             (Path(temp) / "provision.py").write_bytes(source)
             terminal.return_value.__enter__.return_value = session
-            setup_vps.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
+            installer.update_configured_system("192.0.2.1", "fixture", None, state, None, log)
         for call in [*transfer.call_args_list, terminal.call_args]:
             cmdline = subprocess.list2cmdline(call.args[0])
             self.assertLess(len(cmdline.encode("utf-16-le")) // 2 + 1, 32767)
@@ -161,7 +161,7 @@ class SystemUpdateTransferTests(unittest.TestCase):
                     patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True), \
                     patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True), \
                     self.assertRaises(SystemExit):
-                exec(setup_vps.STAGED_UPDATE_LOADER, {})
+                exec(installer.STAGED_UPDATE_LOADER, {})
             self.assertFalse(sentinel.exists())
 
     def test_verified_bytes_execute_with_original_update_arguments_and_are_removed(self):
@@ -177,7 +177,7 @@ class SystemUpdateTransferTests(unittest.TestCase):
                                        hashlib.sha256(source).hexdigest(), "fixture"]), \
                     patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True), \
                     patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True):
-                exec(setup_vps.STAGED_UPDATE_LOADER, {})
+                exec(installer.STAGED_UPDATE_LOADER, {})
             self.assertEqual(result.read_text(), "--update-installed fixture")
             self.assertFalse(path.exists())
 
@@ -192,7 +192,7 @@ class SystemUpdateTransferTests(unittest.TestCase):
             for name in ("linked", "pipe"):
                 with self.subTest(name=name):
                     result = subprocess.run(
-                        [sys.executable, "-IB", "-c", setup_vps.STAGED_UPDATE_LOADER, str(folder / name),
+                        [sys.executable, "-IB", "-c", installer.STAGED_UPDATE_LOADER, str(folder / name),
                          str(target.stat().st_size), hashlib.sha256(target.read_bytes()).hexdigest(), "fixture"],
                         capture_output=True, timeout=3,
                     )
@@ -222,11 +222,11 @@ class SystemUpdateTransferTests(unittest.TestCase):
             return result
 
         with tempfile.TemporaryDirectory() as temp, \
-                patch.object(setup_vps, "HERE", Path(temp)), \
+                patch.object(installer.server, "DIRECTORY", Path(temp)), \
                 patch.object(subprocess, "run", side_effect=local_ssh):
             (Path(temp) / "provision.py").write_bytes(source)
             for reject in (False, True):
-                with self.subTest(reject=reject), setup_vps.staged_system_update(
+                with self.subTest(reject=reject), installer.staged_system_update(
                     ["ssh", "fixture"], user, installation, subprocess.DEVNULL,
                 ) as command:
                     su = ""

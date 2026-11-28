@@ -13,11 +13,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import provision
+from setupvps.server import provision
 
 
 class StackNetworkTests(unittest.TestCase):
-    template = (Path(__file__).resolve().parents[1] / "compose.yaml").read_text(encoding="utf8")
+    template = (Path(provision.__file__).with_name("compose.yaml")).read_text(encoding="utf8")
 
     def test_watchdog_expires_even_if_buildkit_stops_writing(self):
         for first in ("", "#8 RUN go build -v ./...\n", "#8 sha256:", "#8 sha256:" + "a" * 64 + " 0B / 71.22MB 0.0s\n",

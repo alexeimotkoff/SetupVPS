@@ -6,12 +6,20 @@ import re
 import sys
 import uuid
 
-import vps_client
-import vps_ports
-from panel_api import PanelRejected
-from setup_i18n import ArgumentParser, set_language, system_language, tr
-from vps_ports import DATA, PROJECT, OperatorError, Stack, atomic, finish, installation_lock
-from vps_trojan import port_ranges
+if __package__:
+    from . import vps_client
+    from . import vps_ports
+    from .panel_api import PanelRejected
+    from .setup_i18n import ArgumentParser, set_language, system_language, tr
+    from .vps_ports import DATA, PROJECT, OperatorError, Stack, atomic, finish, installation_lock
+    from .vps_trojan import port_ranges
+else:
+    import vps_client
+    import vps_ports
+    from panel_api import PanelRejected
+    from setup_i18n import ArgumentParser, set_language, system_language, tr
+    from vps_ports import DATA, PROJECT, OperatorError, Stack, atomic, finish, installation_lock
+    from vps_trojan import port_ranges
 
 
 INBOUND = "inbound.delete"

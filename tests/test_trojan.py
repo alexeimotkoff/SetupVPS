@@ -12,11 +12,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
-import provision
-import vps_ports
-import vps_trojan as trojan
+from setupvps.server import provision
+from setupvps.server import vps_ports
+from setupvps.server import vps_trojan as trojan
 from tests.test_port_firewall import StackFixture
-from vps_trojan import Server
+from setupvps.server.vps_trojan import Server
 
 
 def default_template():

@@ -12,13 +12,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import provision
-import setup_vps
+from setupvps.server import provision
+from setupvps import installer
 
 
 class OsCompatibilityTests(unittest.TestCase):
     def test_bootstrap_checks_full_python_before_deciding_to_install(self):
-        before_install = setup_vps.BOOTSTRAP_SH.split("if ! python_ready 2>/dev/null; then", 1)[0]
+        before_install = installer.BOOTSTRAP_SH.split("if ! python_ready 2>/dev/null; then", 1)[0]
         probe = re.search(r"/usr/bin/python3 -I -c '([^']+)'", before_install)
         self.assertIsNotNone(probe, "Bootstrap must detect the minimal interpreter")
         minimal = "import sys; sys.modules['secrets'] = None; " + probe[1]
@@ -209,25 +209,27 @@ class OsCompatibilityTests(unittest.TestCase):
                         available.update("nft" if p == "nftables" else p for p in args[args.index("install") + 1:])
                     return ""
 
-                with patch.dict(sys.modules, linux), \
-                        patch.dict(os.environ), \
-                        patch.object(provision, "Path", side_effect=lambda p: root / p.lstrip("/")), \
-                        patch.object(provision, "DATA", root / "state"), \
-                        patch.object(provision, "PROJECT", root / "stack"), \
-                        patch.object(provision.os, "geteuid", return_value=0, create=True), \
-                        patch.object(provision.os, "umask"), \
-                        patch.object(provision, "event"), \
-                        patch.object(provision, "assigned_ports", return_value={}), \
-                        patch.object(provision.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n"))), \
-                        patch.object(provision.shutil, "which", side_effect=available.__contains__), \
-                        patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
-                        patch.object(provision, "ensure_resolved") as dns, \
-                        patch.object(provision, "preflight_os_packages",
-                                     side_effect=lambda *_: dns.assert_called_once_with()) as preflight, \
-                        patch.object(provision, "preflight_external_sources"), \
-                        patch.object(provision, "prepare_ssh", return_value=False) as switch, \
-                        patch.object(provision, "command", side_effect=command) as run, \
-                        contextlib.nullcontext() if provide_tools else self.assertRaisesRegex(RuntimeError, "ufw"):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.dict(sys.modules, linux))
+                    stack.enter_context(patch.dict(os.environ))
+                    stack.enter_context(patch.object(provision, "Path", side_effect=lambda p: root / p.lstrip("/")))
+                    stack.enter_context(patch.multiple(provision, DATA=root / "state", PROJECT=root / "stack"))
+                    stack.enter_context(patch.object(provision.os, "geteuid", return_value=0, create=True))
+                    stack.enter_context(patch.object(provision.os, "umask"))
+                    stack.enter_context(patch.object(provision, "event"))
+                    stack.enter_context(patch.object(provision, "assigned_ports", return_value={}))
+                    stack.enter_context(patch.object(provision.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n"))))
+                    stack.enter_context(patch.object(provision.shutil, "which", side_effect=available.__contains__))
+                    stack.enter_context(patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext))
+                    dns = stack.enter_context(patch.object(provision, "ensure_resolved"))
+                    preflight = stack.enter_context(patch.object(
+                        provision, "preflight_os_packages", side_effect=lambda *_: dns.assert_called_once_with(),
+                    ))
+                    stack.enter_context(patch.object(provision, "preflight_external_sources"))
+                    switch = stack.enter_context(patch.object(provision, "prepare_ssh", return_value=False))
+                    run = stack.enter_context(patch.object(provision, "command", side_effect=command))
+                    if not provide_tools:
+                        stack.enter_context(self.assertRaisesRegex(RuntimeError, "ufw"))
                     provision.deploy(req)
                 self.assertEqual(switch.called, provide_tools)
                 for flag in ("--download-only", "--no-download"):

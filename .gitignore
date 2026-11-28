@@ -28,3 +28,11 @@ vps-setup/
 /logs/
 /fail2ban-db/
 /security/ports/
+
+# Локальный запуск перенесённого шаблона Compose
+/setupvps/server/pgdata/
+/setupvps/server/db/
+/setupvps/server/cert/
+/setupvps/server/logs/
+/setupvps/server/fail2ban-db/
+/setupvps/server/security/ports/

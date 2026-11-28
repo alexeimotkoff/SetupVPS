@@ -15,17 +15,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from desktop_backend import DesktopBackend, KeyUnlockRequired, SNAPSHOT_RETRY_DELAY
-from desktop_install import INSTALL_PHASES, install_progress
-from desktop_notifications import send_windows_notification
-from desktop_forms import (
+from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY
+from .install import INSTALL_PHASES, KeyUnlockRequired, install_progress
+from . import send_windows_notification
+from .forms import (
     ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
     inbound_title, label, line,
 )
-from desktop_widgets import IconButton, InstallLog, ProfileBusyOverlay
-from setup_i18n import get_language, set_language, system_language, tr
-from setup_vps import speedtest_warning
-from vps_delete import inbound_deletion_impact
+from .widgets import IconButton, InstallLog, ProfileBusyOverlay
+from ..server.setup_i18n import get_language, set_language, system_language, tr
+from ..installer import speedtest_warning
+from ..server.vps_delete import inbound_deletion_impact
 
 
 def themes():

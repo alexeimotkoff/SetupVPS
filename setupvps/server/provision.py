@@ -80,7 +80,8 @@ ACCESS_BOOT_UNIT = Path("/etc/systemd/system/setup-vps-access-rollback.service")
 SSH_SOCKET_DROPIN = Path("/etc/systemd/system/ssh.socket.d/zz-setup-vps.conf")
 NFT_BOOT_ORDER = Path("/etc/systemd/system/nftables.service.d/90-setup-vps-order.conf")
 NFT_PACKAGE_GUARD = Path("/run/systemd/system/nftables.service.d/90-setup-vps-apt.conf")
-INGRESS = "/usr/local/libexec/setup-vps/ingress.py"
+TOOL_DIRECTORY = "/usr/local/libexec/setup-vps"
+INGRESS = TOOL_DIRECTORY + "/ingress.py"
 SPEEDTEST_HASH = {
     "amd64": "35e084567a6388631fb10cf01e5e0d6b57a67d34ede2b72ba111b3d9164c8b94",
     "arm64": "98e7de9db3bf181d08bc67e647bcfc71349c8014e387289c08e54e5c55d82f37",
@@ -96,15 +97,8 @@ TOOL_FILES = (*TOOL_COMMANDS.values(), "panel_api.py", "ingress.py", "setup_i18n
 
 # Relative destinations are inside the root-owned Compose project.
 SERVER_ASSETS = {
-    "ingress.py": INGRESS,
+    **{name: f"{TOOL_DIRECTORY}/{name}" for name in TOOL_FILES},
     "vpn_security/setup-vps-ingress.service": "/etc/systemd/system/setup-vps-ingress.service",
-    "vps_ports.py": "/usr/local/libexec/setup-vps/vps_ports.py",
-    "vps_trojan.py": "/usr/local/libexec/setup-vps/vps_trojan.py",
-    "vps_client.py": "/usr/local/libexec/setup-vps/vps_client.py",
-    "vps_desktop.py": "/usr/local/libexec/setup-vps/vps_desktop.py",
-    "vps_delete.py": "/usr/local/libexec/setup-vps/vps_delete.py",
-    "panel_api.py": "/usr/local/libexec/setup-vps/panel_api.py",
-    "setup_i18n.py": "/usr/local/libexec/setup-vps/setup_i18n.py",
     "vpn_security/sshd.conf": "/etc/fail2ban/filter.d/setup-vps-sshd.conf",
     "vpn_security/filter.conf": "vpn_security/filter.conf",
     "vpn_security/fail2ban.local": "vpn_security/fail2ban.local",
@@ -2792,7 +2786,10 @@ def account(request):
 
 
 def wait_panel(username, password, port, base_path):
-    from panel_api import Panel
+    if __package__:
+        from .panel_api import Panel
+    else:
+        from panel_api import Panel
 
     url = f"http://127.0.0.1:{port}{base_path}"
     for attempt in range(60):
@@ -3736,7 +3733,7 @@ def deploy(req):
         ))
         hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
         secure_ingress(req, ports, hostkey, install_assets=True)
-        sys.path.insert(0, "/usr/local/libexec/setup-vps")
+        sys.path.insert(0, TOOL_DIRECTORY)
         atomic(DATA / "public-ip", str(ipaddress.ip_address(req["public_ip"])) + "\n")
         before = prepare_system(st["installation"], arch, speedtest=False)
         if before:

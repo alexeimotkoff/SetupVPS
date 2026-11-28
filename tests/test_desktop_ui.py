@@ -132,22 +132,22 @@ class DesktopUiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        from desktop_ui import MainWindow
+        from setupvps.desktop.ui import MainWindow
 
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         settings_path = str(Path(directory.name) / "desktop.ini")
-        preferences = patch("desktop_ui.QSettings",
+        preferences = patch("setupvps.desktop.ui.QSettings",
                             side_effect=lambda *_: QSettings(settings_path, QSettings.Format.IniFormat))
         preferences.start()
         self.addCleanup(preferences.stop)
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        system_ui = patch("desktop_ui.system_language", return_value="ru")
+        system_ui = patch("setupvps.desktop.ui.system_language", return_value="ru")
         system_ui.start()
         self.addCleanup(system_ui.stop)
-        notifications = patch("desktop_ui.send_windows_notification")
+        notifications = patch("setupvps.desktop.ui.send_windows_notification")
         self.send_notification = notifications.start()
         self.addCleanup(notifications.stop)
         self.backend = OfflineBackend()
@@ -213,7 +213,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(page.disconnect.isVisible())
 
     def test_theme_menu_preserves_the_page_and_persists_for_a_new_window(self):
-        from desktop_ui import MainWindow, stylesheet
+        from setupvps.desktop.ui import MainWindow, stylesheet
         self.addCleanup(self.app.styleHints().unsetColorScheme)
         toggle = self.window.findChild(QPushButton, "toggleTheme")
         self.assertFalse(toggle.icon().isNull())
@@ -253,7 +253,7 @@ class DesktopUiTests(unittest.TestCase):
                     second.deleteLater()
 
     def test_system_theme_follows_os_changes_and_can_be_selected_again(self):
-        from desktop_ui import stylesheet
+        from setupvps.desktop.ui import stylesheet
         hints = self.app.styleHints()
         self.addCleanup(hints.unsetColorScheme)
         self.assertIsNotNone(self.window.theme_button.menu(), "Выбор системной темы недоступен")
@@ -642,7 +642,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertIn(("demo", "client.show", {"name": "phone", "client_id": 7}), self.backend.network)
 
     def test_missing_agent_key_requests_masked_phrase_then_retries_preflight(self):
-        from desktop_backend import KeyUnlockRequired
+        from setupvps.desktop.install import KeyUnlockRequired
 
         self.backend.failure = KeyUnlockRequired("нужен ключ")
         self.button(self.window, "connectVps")
@@ -735,7 +735,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertTrue(self.window.profiles.isEnabled())
 
     def test_unlock_dialog_stays_usable_during_a_profile_mutation(self):
-        from desktop_backend import KeyUnlockRequired
+        from setupvps.desktop.install import KeyUnlockRequired
         self.load_snapshot()
         self.backend.failure = KeyUnlockRequired("Требуется фраза")
         self.window.manage("Открытие порта", "port.add", {"port": 25000, "protocol": "tcp"})
@@ -752,7 +752,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertTrue(self.window.page.open_port.isEnabled())
 
     def test_cancelling_unlock_for_the_post_write_refresh_exposes_manual_retry(self):
-        from desktop_backend import KeyUnlockRequired
+        from setupvps.desktop.install import KeyUnlockRequired
         self.load_snapshot()
         page = self.window.page
         original = self.backend.manage
@@ -971,8 +971,8 @@ class DesktopUiTests(unittest.TestCase):
                       self.backend.network)
 
     def test_trojan_routes_follow_the_current_language_and_allow_an_explicit_choice(self):
-        from desktop_forms import TrojanDialog
-        from setup_i18n import set_language
+        from setupvps.desktop.forms import TrojanDialog
+        from setupvps.server.setup_i18n import set_language
 
         for language, expected, other in (("ru", "ru-route", "none"), ("en", "none", "ru-route")):
             with self.subTest(language=language):
@@ -994,8 +994,8 @@ class DesktopUiTests(unittest.TestCase):
                 dialog.close()
 
     def test_trojan_dialog_shows_the_selected_catalog_description(self):
-        from desktop_forms import TrojanDialog
-        import vps_trojan
+        from setupvps.desktop.forms import TrojanDialog
+        from setupvps.server import vps_trojan
 
         other = vps_trojan.RoutePreset("example-route", ("Описание примера", "Example routing"),
                                        {"domain": ("domain:example.org",)})
@@ -1239,7 +1239,7 @@ class DesktopUiTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("windows_toasts"), "Windows-Toasts")
     def test_native_notification_registers_user_identity_and_forwards_the_click(self):
         import winreg
-        import desktop_notifications as notifications
+        from setupvps import desktop as notifications
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QIcon
 
@@ -1263,7 +1263,7 @@ class DesktopUiTests(unittest.TestCase):
             self.assertTrue(icon.is_relative_to(folder))
             image = QImage(str(icon))
             self.assertGreaterEqual(image.width(), 48)
-            app_icon = Path(__file__).resolve().parents[1] / "assets" / "setupvps.ico"
+            app_icon = notifications.APP_ICON
             expected = QIcon(str(app_icon)).pixmap(image.size()).toImage()
             rgba = QImage.Format.Format_RGBA8888
             self.assertEqual(image.convertToFormat(rgba), expected.convertToFormat(rgba))
@@ -1271,15 +1271,14 @@ class DesktopUiTests(unittest.TestCase):
             self.assertTrue(clicked.is_set())
 
     def test_notification_icons_outlive_the_extracted_bundle_and_follow_icon_updates(self):
-        import desktop_notifications as notifications
+        from setupvps import desktop as notifications
 
         with tempfile.TemporaryDirectory() as local_data, patch.dict(os.environ, LOCALAPPDATA=local_data):
             icons = []
             for color in (Qt.GlobalColor.red, Qt.GlobalColor.red, Qt.GlobalColor.blue):
                 with tempfile.TemporaryDirectory() as bundle, \
-                        patch.object(notifications, "__file__", str(Path(bundle) / "desktop_notifications.py")):
-                    source = Path(bundle) / "assets" / "setupvps.ico"
-                    source.parent.mkdir()
+                        patch.object(notifications, "APP_ICON", Path(bundle) / "setupvps.ico"):
+                    source = Path(bundle) / "setupvps.ico"
                     image = QImage(64, 64, QImage.Format.Format_ARGB32)
                     image.fill(color)
                     self.assertTrue(image.save(str(source), "ICO"))
@@ -1292,7 +1291,7 @@ class DesktopUiTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("windows_toasts"), "Windows-Toasts")
     def test_native_notification_still_sends_when_its_image_cannot_be_saved(self):
         import winreg
-        import desktop_notifications as notifications
+        from setupvps import desktop as notifications
 
         notifications._toaster.cache_clear()
         self.addCleanup(notifications._toaster.cache_clear)

@@ -31,15 +31,15 @@ class DesktopLanguageTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         filename = str(Path(self.directory.name) / "desktop.ini")
         self.settings = QSettings(filename, QSettings.Format.IniFormat)
-        prefs = patch("desktop_ui.QSettings", return_value=self.settings)
+        prefs = patch("setupvps.desktop.ui.QSettings", return_value=self.settings)
         prefs.start()
         self.addCleanup(prefs.stop)
-        system = patch("desktop_ui.system_language", return_value="en")
+        system = patch("setupvps.desktop.ui.system_language", return_value="en")
         self.system = system.start()
         self.addCleanup(system.stop)
 
     def window(self):
-        from desktop_ui import MainWindow
+        from setupvps.desktop.ui import MainWindow
 
         window = MainWindow(OfflineBackend())
         window.show()
@@ -156,7 +156,7 @@ class DesktopLanguageTests(unittest.TestCase):
         self.assertEqual(window.backend.disconnections, [])
 
     def test_offline_credentials_and_clipboard_keep_original_values(self):
-        from desktop_backend import DesktopBackend
+        from setupvps.desktop.backend import DesktopBackend
 
         window = self.window()
         local = DesktopBackend(self.directory.name)

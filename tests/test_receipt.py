@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import setup_vps
+from setupvps import installer, profiles, server
 
 
 class ReceiptTests(unittest.TestCase):
@@ -59,41 +60,41 @@ class ReceiptTests(unittest.TestCase):
 
     def test_speedtest_warning_is_outside_the_copyable_credentials(self):
         self.state.update(ports=self.ports, verified=True, speedtest=True, speedtest_status="failed")
-        setup_vps.save_state(self.state_path, self.state)
-        credentials = setup_vps.saved_receipt("my-vps", self.state)
+        profiles.save_state(self.state_path, self.state)
+        credentials = installer.saved_receipt("my-vps", self.state)
         output = self.run_wizard("--credentials-by-alias", "my-vps")
         self.assertNotIn("Speedtest", credentials)
         self.assertIn("Установка завершена", credentials)
         self.assertIn(credentials, output)
-        self.assertEqual(output.partition(credentials)[2].strip(), setup_vps.SPEEDTEST_WARNING)
+        self.assertEqual(output.partition(credentials)[2].strip(), installer.SPEEDTEST_WARNING)
 
     def test_enabling_optional_package_preserves_an_already_verified_os_update(self):
         self.state.update(ports=self.ports, cutover=True, verified=True, os_update_boot="confirmed-boot")
-        setup_vps.save_state(self.state_path, self.state)
-        with patch.object(setup_vps, "ssh_config", return_value={}), \
-                patch.object(setup_vps, "public_key", side_effect=ValueError("fixture stop")), \
+        profiles.save_state(self.state_path, self.state)
+        with patch.object(installer, "ssh_config", return_value={}), \
+                patch.object(installer, "public_key", side_effect=ValueError("fixture stop")), \
                 patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", "203.0.113.10", "--alias", "my-vps", "--speedtest"]), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(setup_vps.main(), 1)
-        saved = setup_vps.read_state(self.state_path)
+        saved = profiles.read_state(self.state_path)
         self.assertTrue(saved["speedtest"])
         self.assertEqual(saved["speedtest_status"], "pending")
         self.assertEqual(saved["os_update_boot"], "confirmed-boot")
 
     def test_completed_install_and_lookup_print_the_same_copyable_report(self):
         self.state.update(ports=self.ports, cutover=True, os_update_boot="updated-boot")
-        setup_vps.save_state(self.state_path, self.state)
+        profiles.save_state(self.state_path, self.state)
         effective = {
             "hostname": ["203.0.113.10"],
             "user": ["vpsuser"],
             "port": ["27481"],
             "localforward": ["18240 127.0.0.1:23170"],
         }
-        with patch.object(setup_vps, "ssh_config", return_value=effective), \
-                patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"), \
-                patch.object(setup_vps, "check_key", return_value=True), \
-                patch.object(setup_vps, "check_private_panel", return_value=None), \
-                patch.object(setup_vps, "verify_tunnel"):
+        with patch.object(installer, "ssh_config", return_value=effective), \
+                patch.object(installer, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(installer, "check_key", return_value=True), \
+                patch.object(installer, "check_private_panel", return_value=None), \
+                patch.object(installer, "verify_tunnel"):
             installed = self.run_wizard("203.0.113.10", "--alias", "my-vps")
 
         report = self.run_wizard("--credentials-by-alias", "MY-VPS")
@@ -125,7 +126,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_interrupted_report_with_ports_keeps_saved_connection_details(self):
         self.state.update(ports=self.ports, cutover=True)
-        setup_vps.save_state(self.state_path, self.state)
+        profiles.save_state(self.state_path, self.state)
         report = self.run_wizard("--credentials-by-alias", "my-vps")
         self.assert_framed_report(report, "Установка прервана · данные для восстановления")
         self.assertIn("http://127.0.0.1:18240/team/desk/", report)
@@ -138,18 +139,18 @@ class ReceiptTests(unittest.TestCase):
                      "localforward": ["18240 127.0.0.1:23170"]}
         for alias in ("Test-VPS", "ssh-config", "known-hosts"):
             statepath = self.state_path.with_name(alias + ".state")
-            setup_vps.save_state(statepath, self.state)
+            profiles.save_state(statepath, self.state)
             def key(*_args, **_kwargs):
-                with setup_vps.lock_file(statepath.parent / "known-hosts.lock"):
+                with profiles.lock_file(statepath.parent / "known-hosts.lock"):
                     return "ssh-ed25519 AAAA"
             with self.subTest(alias=alias), \
-                    patch.object(setup_vps, "ssh_config", side_effect=[{"hostname": [alias.lower()]}, effective]), \
-                    patch.object(setup_vps, "public_key", side_effect=key), \
-                    patch.object(setup_vps, "check_key", return_value=True), \
-                    patch.object(setup_vps, "check_private_panel", return_value=None), \
-                    patch.object(setup_vps, "verify_tunnel"):
+                    patch.object(installer, "ssh_config", side_effect=[{"hostname": [alias.lower()]}, effective]), \
+                    patch.object(installer, "public_key", side_effect=key), \
+                    patch.object(installer, "check_key", return_value=True), \
+                    patch.object(installer, "check_private_panel", return_value=None), \
+                    patch.object(installer, "verify_tunnel"):
                 self.run_wizard(self.state["host"], "--alias", alias)
-                self.assertTrue(setup_vps.read_state(statepath)["verified"])
+                self.assertTrue(profiles.read_state(statepath)["verified"])
                 self.run_wizard("--rollback-local", "--alias", alias)
                 self.assertFalse(statepath.exists())
 
@@ -183,12 +184,12 @@ class ReceiptTests(unittest.TestCase):
                     paths.clear()
                     process = MagicMock(stdin=io.BytesIO(), stdout=io.BytesIO(b"SETUPVPS_TUNNEL_READY\n"))
                     process.__enter__.return_value = process
-                    with self.subTest(status=status, size=len(body)), patch.object(setup_vps.subprocess, "Popen", return_value=process):
+                    with self.subTest(status=status, size=len(body)), patch.object(installer.subprocess, "Popen", return_value=process):
                         if accepted:
-                            setup_vps.verify_tunnel("sample", {"local": server.server_port}, "/team/")
+                            installer.verify_tunnel("sample", {"local": server.server_port}, "/team/")
                         else:
                             with self.assertRaises(ValueError):
-                                setup_vps.verify_tunnel("sample", {"local": server.server_port}, "/team/")
+                                installer.verify_tunnel("sample", {"local": server.server_port}, "/team/")
                         self.assertEqual(paths, [route])
             finally:
                 server.shutdown()
@@ -208,17 +209,17 @@ class ReceiptTests(unittest.TestCase):
                     self.assertIsNone(process.poll(), "The tunnel closed before the HTTP request")
                     process.wait(timeout=3)
 
-                with patch.object(setup_vps.subprocess, "Popen", return_value=process), \
+                with patch.object(installer.subprocess, "Popen", return_value=process), \
                         patch.object(threading, "Timer", side_effect=lambda _, cb: timer(0.1, cb)), \
-                        patch.object(setup_vps, "check_panel_token", side_effect=wait_for_panel), \
+                        patch.object(installer, "check_panel_token", side_effect=wait_for_panel), \
                         self.assertRaises((TimeoutError, ValueError)) as caught:
-                    setup_vps.verify_tunnel("sample", self.ports, "/team/", check_binding=True)
+                    installer.verify_tunnel("sample", self.ports, "/team/", check_binding=True)
                 self.assertIsInstance(caught.exception, TimeoutError)
                 self.assertIsNotNone(process.poll())
 
     def test_interrupted_before_ports_can_show_passwords_without_a_registered_key(self):
         self.state["layout"] = 3
-        setup_vps.save_state(self.state_path, self.state)
+        profiles.save_state(self.state_path, self.state)
         report = self.run_wizard("--credentials", "--alias", "my-vps")
         self.assert_framed_report(report, "Установка прервана · данные для восстановления")
         for value in ("203.0.113.10", "vpsuser", self.state["root"], self.state["user_password"]):
@@ -229,7 +230,7 @@ class ReceiptTests(unittest.TestCase):
     def test_old_state_without_a_saved_panel_path_does_not_invent_a_url(self):
         del self.state["panel_path"], self.state["layout"]
         self.state.update(ports=self.ports, verified=True)
-        setup_vps.save_state(self.state_path, self.state)
+        profiles.save_state(self.state_path, self.state)
         report = self.run_wizard("--credentials-by-alias", "my-vps")
         self.assertIn("URL 3x-ui не сохранён.", report)
         self.assertNotIn("http://", report)
@@ -266,7 +267,7 @@ class ReceiptTests(unittest.TestCase):
         self.state.update(ports=self.ports, key="ssh-ed25519 AAAA", verified=True)
         if previously_updated:
             self.state["os_update_boot"] = "previously-updated"
-        setup_vps.save_state(self.state_path, self.state)
+        profiles.save_state(self.state_path, self.state)
         self.original = self.state_path.read_bytes()
         identity = self.state_path.parent.parent / "ssh_my-vps"
         identity.write_bytes(b"fixture-key")
@@ -284,7 +285,10 @@ class ReceiptTests(unittest.TestCase):
         # and a real loopback HTTP response. No other VPS executable is available.
         def run_probe(expected):
             self.assertEqual(session.stdin.getvalue(), (self.state["root"] + "\n").encode())
-            root_command = shlex.split(ssh.call_args.args[0][-1])[-1]
+            command = ssh.call_args.args[0]
+            # CreateProcessW counts UTF-16 code units, including the terminating NUL.
+            self.assertLessEqual(len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1, 32767)
+            root_command = shlex.split(command[-1])[-1]
             source, action, port = shlex.split(root_command)[-3:]
             self.assertEqual(action, "--legacy-path")
             self.assertEqual(int(port), self.ports["panel"])
@@ -318,15 +322,15 @@ class ReceiptTests(unittest.TestCase):
             argv.extend(["--panel-path", supplied])
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), \
-                patch.object(setup_vps, "ssh_config", return_value=effective), \
-                patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"), \
-                patch.object(setup_vps.subprocess, "Popen", return_value=session) as ssh, \
-                patch.object(setup_vps, "check_key", return_value=True), \
-                patch.object(setup_vps, "provision") as provision, \
-                patch.object(setup_vps, "update_configured_system",
+                patch.object(installer, "ssh_config", return_value=effective), \
+                patch.object(installer, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(installer.subprocess, "Popen", return_value=session) as ssh, \
+                patch.object(installer, "check_key", return_value=True), \
+                patch.object(installer, "provision") as provision, \
+                patch.object(installer, "update_configured_system",
                              side_effect=lambda h, i, t, s, p, log: s.update(os_update_boot="boot")) as update, \
-                patch.object(setup_vps, "check_private_panel", return_value=None), \
-                patch.object(setup_vps, "verify_tunnel", side_effect=tunnel_error), \
+                patch.object(installer, "check_private_panel", return_value=None), \
+                patch.object(installer, "verify_tunnel", side_effect=tunnel_error), \
                 redirect_stdout(out), \
                 redirect_stderr(err):
             self.code = setup_vps.main()
@@ -340,7 +344,7 @@ class ReceiptTests(unittest.TestCase):
         self.start_legacy_wizard(supplied="team/desk")
         self.assertEqual(self.code, 0, self.stderr)
         self.assertIn("http://127.0.0.1:18240/team/desk/", self.stdout)
-        saved = setup_vps.read_state(self.state_path)
+        saved = profiles.read_state(self.state_path)
         self.assertEqual(saved["panel_path"], "/team/desk/")
         for key in ("root", "user_password", "db", "installation", "key", "ports"):
             self.assertEqual(saved[key], self.state[key])
@@ -364,7 +368,7 @@ class ReceiptTests(unittest.TestCase):
     def test_path_without_trailing_slash_in_old_database_is_normalized(self):
         self.start_legacy_wizard(supplied="/team/desk/", remote_path="/team/desk")
         self.assertEqual(self.code, 0, self.stderr)
-        self.assertEqual(setup_vps.read_state(self.state_path)["panel_path"], "/team/desk/")
+        self.assertEqual(profiles.read_state(self.state_path)["panel_path"], "/team/desk/")
 
     def test_control_character_in_database_path_cannot_certify_a_different_path(self):
         self.start_legacy_wizard(supplied="/team/desk/", remote_path="/team/desk/\r")
@@ -425,10 +429,10 @@ class ReceiptTests(unittest.TestCase):
         def silent_ssh(*_args, **kwargs):
             return popen([sys.executable, "-c", "import time; time.sleep(1)"], **kwargs)
 
-        with patch.object(setup_vps.subprocess, "Popen", side_effect=silent_ssh), \
+        with patch.object(installer.subprocess, "Popen", side_effect=silent_ssh), \
                 patch.object(threading, "Timer", side_effect=lambda _, callback: timer(0.1, callback)), \
                 self.assertRaises((TimeoutError, ValueError)) as caught:
-            setup_vps.verify_legacy_panel("203.0.113.10", "fixture-key", None, self.state,
+            installer.verify_legacy_panel("203.0.113.10", "fixture-key", None, self.state,
                                           "/team/desk/", subprocess.DEVNULL)
         self.assertIsInstance(caught.exception, TimeoutError)
 
@@ -436,7 +440,7 @@ class ReceiptTests(unittest.TestCase):
         self.start_legacy_wizard(supplied="/team/desk/", tunnel_error=ValueError("bad tunnel"), previously_updated=True)
         self.assertEqual(self.code, 1)
         self.ssh.assert_called_once()
-        self.assertNotIn("panel_path", setup_vps.read_state(self.state_path))
+        self.assertNotIn("panel_path", profiles.read_state(self.state_path))
 
     def test_tunnel_retries_after_update_share_one_deadline(self):
         elapsed = 0
@@ -451,14 +455,14 @@ class ReceiptTests(unittest.TestCase):
             advance(timeout)
             raise TimeoutError("silent tunnel")
 
-        with patch.object(setup_vps, "time") as clock:
+        with patch.object(installer, "time") as clock:
             clock.monotonic.side_effect = lambda: elapsed
             clock.sleep.side_effect = advance
             self.start_legacy_wizard(supplied="/team/desk/", tunnel_error=slow_tunnel)
         self.assertEqual(self.code, 1)
         self.assertGreater(len(attempts), 1)
         self.assertLessEqual(elapsed, 150)
-        self.assertNotIn("panel_path", setup_vps.read_state(self.state_path))
+        self.assertNotIn("panel_path", profiles.read_state(self.state_path))
 
     def test_first_install_retries_tunnel_timeouts_within_one_deadline(self):
         host = self.state["host"]
@@ -492,17 +496,17 @@ class ReceiptTests(unittest.TestCase):
                     raise error
 
             with self.subTest(name=name), patch.object(Path, "home", return_value=home), \
-                    patch.object(sys, "argv", argv), patch.object(setup_vps, "time") as clock, \
-                    patch.object(setup_vps, "ssh_config", side_effect=[{"hostname": ["my-vps"]}, effective]), \
-                    patch.object(setup_vps, "public_key", return_value="ssh-ed25519 AAAA"), \
-                    patch.object(setup_vps, "provision", side_effect=deploy), \
-                    patch.object(setup_vps, "check_private_panel", return_value=None), \
-                    patch.object(setup_vps, "verify_tunnel", side_effect=probe), \
+                    patch.object(sys, "argv", argv), patch.object(installer, "time") as clock, \
+                    patch.object(installer, "ssh_config", side_effect=[{"hostname": ["my-vps"]}, effective]), \
+                    patch.object(installer, "public_key", return_value="ssh-ed25519 AAAA"), \
+                    patch.object(installer, "provision", side_effect=deploy), \
+                    patch.object(installer, "check_private_panel", return_value=None), \
+                    patch.object(installer, "verify_tunnel", side_effect=probe), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 clock.monotonic.side_effect = lambda: elapsed
                 clock.sleep.side_effect = advance
                 status = setup_vps.main()
                 self.assertEqual(timeouts, expected_timeouts)
                 self.assertEqual(status, 0 if success else 1)
-                saved = setup_vps.read_state(home / ".ssh" / "vps-setup" / "my-vps.state")
+                saved = profiles.read_state(home / ".ssh" / "vps-setup" / "my-vps.state")
                 self.assertEqual(bool(saved.get("verified")), success)

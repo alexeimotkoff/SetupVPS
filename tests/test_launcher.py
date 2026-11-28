@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import os
 import shutil
@@ -7,6 +8,27 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+
+
+class SourceLauncherTests(unittest.TestCase):
+    def run_script(self, script, *args):
+        entry = Path(__file__).resolve().parents[1] / script
+        with tempfile.TemporaryDirectory() as directory:
+            return subprocess.run(
+                [sys.executable, "-E", "-X", "utf8", "-B", str(entry), *args], cwd=directory,
+                env=dict(os.environ, QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=directory),
+                capture_output=True, encoding="utf8", errors="replace", timeout=30,
+            )
+
+    def test_console_help_from_another_directory(self):
+        result = self.run_script("setup_vps.py", "--lang", "en", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--credentials-by-alias", result.stdout)
+
+    @unittest.skipUnless(importlib.util.find_spec("PySide6"), "PySide6 required")
+    def test_desktop_finds_its_icon_and_server_payload_from_another_directory(self):
+        result = self.run_script("setup_desktop.py", "--self-test")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @unittest.skipUnless(os.name == "nt", "Требуется Windows cmd.exe")

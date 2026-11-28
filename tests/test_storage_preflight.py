@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import provision
+from setupvps.server import provision
 
 
 GIB = 1024**3

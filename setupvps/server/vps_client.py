@@ -15,10 +15,16 @@ from collections import Counter
 from http.client import HTTPException
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from panel_api import DuplicateClientEmail, Panel, PanelRejected
-from setup_i18n import ArgumentParser, set_language, system_language, tr
-from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock
-from vps_trojan import available_name, display
+if __package__:
+    from .panel_api import DuplicateClientEmail, Panel, PanelRejected
+    from .setup_i18n import ArgumentParser, set_language, system_language, tr
+    from .vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock
+    from .vps_trojan import available_name, display
+else:
+    from panel_api import DuplicateClientEmail, Panel, PanelRejected
+    from setup_i18n import ArgumentParser, set_language, system_language, tr
+    from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock
+    from vps_trojan import available_name, display
 
 CLIENTS = "panel/api/clients/"
 SCHEMES = {
@@ -806,7 +812,10 @@ def main(argv=None):
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     with installation_lock(DATA):
         stack = Stack(PROJECT)
-        from vps_delete import recover_deletions
+        if __package__:
+            from .vps_delete import recover_deletions
+        else:
+            from vps_delete import recover_deletions
         recover_deletions(stack, DATA)
         address = (DATA / "public-ip").read_text().strip()
         panel = local_panel(stack, DATA)

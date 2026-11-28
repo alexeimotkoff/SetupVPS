@@ -1,13 +1,17 @@
-"""Windows notifications for the portable desktop application."""
+"""Startup and Windows integration for the portable desktop application."""
 
 from functools import cache
 from hashlib import sha256
 import os
+import sys
 from pathlib import Path
 
-from setup_i18n import tr
+from .. import server
+from ..server.setup_i18n import tr
 
 
+DIRECTORY = Path(__file__).resolve().parent
+APP_ICON = DIRECTORY / "setupvps.ico"
 WINDOWS_APP_ID = "SetupVPS.Desktop"
 
 
@@ -15,7 +19,7 @@ def _notification_icon():
     from PySide6.QtCore import QIODevice, QSaveFile
     from PySide6.QtGui import QIcon
 
-    source = Path(__file__).resolve().parent / "assets" / "setupvps.ico"
+    source = APP_ICON
     # The one-file bundle is temporary. Keep old notifications' images across app updates.
     version = sha256(source.read_bytes()).hexdigest()[:16]
     local_data = os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
@@ -59,3 +63,40 @@ def send_windows_notification(title, message, clicked):
     toast = Toast([title, message], images=images)
     toast.on_activated = lambda _: clicked()
     toaster.show_toast(toast)
+
+
+def main():
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from .ui import MainWindow
+
+    # pythonw and a windowed executable have no console streams.
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    check_build = sys.argv[1:] == ["--self-test"]
+    if check_build:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    if sys.platform == "win32":
+        import ctypes
+
+        # Give desktop.cmd and the standalone executable the same taskbar identity.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(WINDOWS_APP_ID)
+    app = QApplication(sys.argv)
+    app.setApplicationName("SetupVPS")
+    app.setWindowIcon(QIcon(str(APP_ICON)))
+    window = MainWindow()
+    window.show()
+    if check_build:
+        if sys.platform == "win32":
+            import windows_toasts  # Verify the frozen WinRT bindings without sending a notification.
+
+        helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
+        if (not helper.is_file() or any(not (server.DIRECTORY / name).is_file() for name in server.FILES)
+                or window.windowIcon().pixmap(16, 16).isNull()):
+            return 1
+        QTimer.singleShot(0, window.close)
+    return app.exec()

@@ -11,10 +11,11 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-import setup_vps
-from provision import SUBSCRIPTION_PORT, normalize_panel_path
-from setup_i18n import tr
-from setup_log import RunLog
+from . import DIRECTORY
+from .. import installer, profiles
+from ..server.provision import SUBSCRIPTION_PORT, normalize_panel_path
+from ..server.setup_i18n import tr
+from ..log import RunLog
 
 
 # Weights are shares of the installation, in execution order. Only a successful
@@ -56,33 +57,38 @@ class _KeyPassphraseRejected(ValueError):
     """ssh-add could not decrypt the private key with the supplied passphrase."""
 
 
-@functools.lru_cache(maxsize=1)
-def _askpass_helper():
-    bundled = setup_vps.HERE / "desktop_askpass.exe"
-    if bundled.is_file():
-        return bundled
+def compile_askpass(executable, *, show_output=False):
+    """Compile the OpenSSH password helper for the portable executable or a source run."""
     framework = Path(os.environ["SystemRoot"]) / "Microsoft.NET"
     compiler = next((p for folder in ("Framework64", "Framework")
                      if (p := framework / folder / "v4.0.30319/csc.exe").is_file()), None)
     if compiler is None:
         raise ValueError(tr(
-            "Для работы OpenSSH с паролем требуется .NET Framework 4.8.",
-            "OpenSSH requires .NET Framework 4.8 for password authentication."
+            "Для сборки помощника OpenSSH требуется компилятор .NET Framework 4.x (csc.exe).",
+            "Building the OpenSSH helper requires the .NET Framework 4.x compiler (csc.exe)."
         ))
+    result = subprocess.run(
+        [str(compiler), "/nologo", "/target:exe", "/optimize+", "/reference:System.Security.dll",
+         "/out:" + str(executable), str(DIRECTORY / "desktop_askpass.cs")],
+        stdin=subprocess.DEVNULL, capture_output=not show_output, timeout=45,
+        creationflags=installer.NO_WINDOW,
+    )
+    if result.returncode:
+        raise ValueError(tr(
+            "Не удалось собрать помощник OpenSSH для ввода пароля.",
+            "Could not build the OpenSSH password helper."
+        ))
+
+
+@functools.lru_cache(maxsize=1)
+def _askpass_helper():
+    bundled = DIRECTORY / "desktop_askpass.exe"
+    if bundled.is_file():
+        return bundled
     folder = tempfile.TemporaryDirectory(prefix="setupvps-askpass-")
     executable = Path(folder.name) / bundled.name
     try:
-        result = subprocess.run(
-            [str(compiler), "/nologo", "/target:exe", "/reference:System.Security.dll",
-             "/out:" + str(executable), str(setup_vps.HERE / "desktop_askpass.cs")],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=45,
-            creationflags=setup_vps.NO_WINDOW,
-        )
-        if result.returncode:
-            raise ValueError(tr(
-                "Не удалось собрать помощник OpenSSH для ввода пароля.",
-                "Could not build the OpenSSH password helper."
-            ))
+        compile_askpass(executable)
     except BaseException:
         folder.cleanup()
         raise
@@ -105,7 +111,7 @@ def _askpass(kind, target, secret):
     env.pop("SSH_ASKPASS_PROMPT", None)
     env.update(SSH_ASKPASS=str(_askpass_helper()), SSH_ASKPASS_REQUIRE="force", DISPLAY="setupvps",
                SETUPVPS_ASKPASS_KIND=kind, SETUPVPS_ASKPASS_TARGET=str(target),
-               SETUPVPS_ASKPASS_DATA=base64.b64encode(setup_vps.dpapi(_secret(secret).encode(), True)).decode("ascii"))
+               SETUPVPS_ASKPASS_DATA=base64.b64encode(profiles.dpapi(_secret(secret).encode(), True)).decode("ascii"))
     try:
         yield env
     finally:
@@ -123,10 +129,10 @@ def generate_key(path, passphrase):
         auth = contextlib.nullcontext(None)
     with auth as env:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env=env,
-                                creationflags=setup_vps.NO_WINDOW, timeout=45)
+                                creationflags=installer.NO_WINDOW, timeout=45)
     if result.returncode:
         raise ValueError(tr("OpenSSH не смог создать ключ Ed25519.", "OpenSSH could not create an Ed25519 key."))
-    if passphrase and setup_vps.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(path)).returncode == 0:
+    if passphrase and installer.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(path)).returncode == 0:
         # Some older clients silently generate an unencrypted key if their askpass helper fails.
         raise ValueError(tr(
             "OpenSSH не применил кодовую фразу. Установите актуальный клиент OpenSSH.",
@@ -135,7 +141,7 @@ def generate_key(path, passphrase):
 
 
 def _unlock_key(path, fingerprint, passphrase, notify):
-    identity = setup_vps.agent_identity(fingerprint)
+    identity = installer.agent_identity(fingerprint)
     if identity:
         return identity
     if not passphrase:
@@ -143,14 +149,14 @@ def _unlock_key(path, fingerprint, passphrase, notify):
             "Введите кодовую фразу SSH-ключа {filename}.",
             "Enter the passphrase for SSH key {filename}."
         ).format(filename=path.name))
-    if not setup_vps.ensure_agent(notify):
+    if not installer.ensure_agent(notify):
         raise ValueError(tr(
             "Не удалось запустить службу ssh-agent Windows для защищённого ключа.",
             "Could not start the Windows ssh-agent service for the protected key."
         ))
     with _askpass("key", path, passphrase) as env:
         result = subprocess.run(["ssh-add", str(path)], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, creationflags=setup_vps.NO_WINDOW, timeout=30)
+                                capture_output=True, creationflags=installer.NO_WINDOW, timeout=30)
     if result.returncode:
         message = tr(
             "Не удалось открыть SSH-ключ {filename}. Проверьте его кодовую фразу.",
@@ -160,7 +166,7 @@ def _unlock_key(path, fingerprint, passphrase, notify):
         if result.returncode == 1 and not result.stderr.strip():
             raise _KeyPassphraseRejected(message)
         raise ValueError(message)
-    identity = setup_vps.agent_identity(fingerprint)
+    identity = installer.agent_identity(fingerprint)
     if identity is None:
         raise ValueError(tr(
             "ssh-agent не подтвердил загрузку ключа {filename}.",
@@ -178,7 +184,7 @@ def unlock_profile(state, identity, progress=None, *, passphrase=None):
             "Restore the original SSH key {identity}"
         ).format(identity=identity))
     saved = state.get("key", "").split()
-    if len(saved) < 2 or setup_vps.private_fingerprint(identity) != setup_vps.key_fingerprint(
+    if len(saved) < 2 or installer.private_fingerprint(identity) != installer.key_fingerprint(
         base64.b64decode(saved[1], validate=True)
     ):
         raise ValueError(tr(
@@ -190,7 +196,7 @@ def unlock_profile(state, identity, progress=None, *, passphrase=None):
         passphrase = state.get("desktop", {}).get("key_passphrase", "")
     desktop = DesktopAuth({}, progress or (lambda _: None), passphrase)
     try:
-        public = setup_vps.usable_public_key(identity, desktop=desktop)
+        public = installer.usable_public_key(identity, desktop=desktop)
     except _KeyPassphraseRejected:
         if use_saved_phrase:
             raise KeyUnlockRequired(tr(
@@ -266,11 +272,11 @@ class DesktopAuth:
 def _settings(values):
     host = str(ipaddress.ip_address(values["host"]))
     alias = values["alias"]
-    if not setup_vps.SAFE_ALIAS.fullmatch(alias):
+    if not profiles.SAFE_ALIAS.fullmatch(alias):
         raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
-    username = setup_vps.validate_username(values["username"])
+    username = profiles.validate_username(values["username"])
     bootstrap_user = values.get("bootstrap_user", "root")
-    if not setup_vps.LOGIN.fullmatch(bootstrap_user):
+    if not profiles.LOGIN.fullmatch(bootstrap_user):
         raise ValueError(tr("Недопустимый логин провайдера.", "Invalid provider username."))
     initial_port = values.get("initial_port", 22)
     vpn_port = values.get("vpn_port")
@@ -316,7 +322,7 @@ def run_install(settings, progress, *, on_phase=None):
                                                           "speedtest", "resume")},
                                desktop=desktop)
         try:
-            setup_vps.install(args, log)
+            installer.install(args, log)
         except Exception as exc:
             log.failed(exc)
             if isinstance(exc, KeyUnlockRequired):

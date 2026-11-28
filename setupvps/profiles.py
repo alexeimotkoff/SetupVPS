@@ -1,0 +1,451 @@
+"""Workstation profiles, encrypted credentials and managed OpenSSH configuration."""
+
+import contextlib
+import ctypes
+import glob
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shlex
+import stat
+import string
+import tempfile
+import unicodedata
+import uuid
+from pathlib import Path
+
+from .server.setup_i18n import tr
+
+
+MAX_DESCRIPTION_LENGTH = 20
+ALIAS_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,55}(?<!\.)"
+SAFE_ALIAS = re.compile(ALIAS_PATTERN + r"\Z")
+INSTANCE_KEY = re.compile(r"vps-setup/instances/[0-9a-f-]{36}/ssh_" + ALIAS_PATTERN + r"\Z")
+LOGIN = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
+KEY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,65}\Z")
+
+
+def normalize_ip(value):
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as exc:
+        raise ValueError(tr("Недопустимый IP-адрес: {}", "Invalid IP address: {}").format(value)) from exc
+
+
+def validate_username(name):
+    if not isinstance(name, str) or not LOGIN.fullmatch(name) or name == "root":
+        raise ValueError(
+            tr(
+                "Имя пользователя ОС и 3x-ui: до 32 символов a–z, 0–9, _ и -, первый символ — буква или _. Имя root зарезервировано.",
+                "Use up to 32 characters for the OS and 3x-ui username: a–z, 0–9, _ or -. Start with a letter or _. The name root is reserved.",
+            )
+        )
+    return name
+
+
+def normalize_description(value):
+    if not isinstance(value, str) or any(
+        unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") for char in value
+    ):
+        raise ValueError(tr(
+            "Описание должно занимать одну строку без управляющих символов.",
+            "Enter a single-line description without control characters.",
+        ))
+    value = value.strip()
+    if len(value) > MAX_DESCRIPTION_LENGTH:
+        raise ValueError(tr(
+            "Описание должно содержать не более {} символов.",
+            "The description can contain up to {} characters.",
+        ).format(MAX_DESCRIPTION_LENGTH))
+    return value
+
+
+def identity_relative(alias, state, *, sshdir=None):
+    if not SAFE_ALIAS.fullmatch(alias):
+        raise ValueError(tr("Недопустимый SSH-алиас", "Invalid SSH alias"))
+    if "layout" not in state:
+        return "ssh_" + alias
+    if state["layout"] == 3:
+        if sshdir is None:
+            sshdir = Path.home() / ".ssh"
+        config = sshdir / "config"
+        if config.is_file():
+            _, owned = split_managed_block(config.read_bytes(), alias, state)
+            match = re.search(rb"(?mi)^\s*IdentityFile[ \t]+~/\.ssh/([\w.-]+)[ \t]*\r?$", owned)
+            if match and KEY_NAME.fullmatch(match[1].decode("ascii")):
+                return match[1].decode("ascii")
+        expected = state.get("key", "").encode("ascii").split()[:2]
+        matches = [
+            p.stem
+            for p in sshdir.glob("*.pub")
+            if KEY_NAME.fullmatch(p.stem)
+            and len(expected) == 2
+            and p.read_bytes().split()[:2] == expected
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        raise ValueError(
+            tr(
+                "Восстановите блок SSH-алиаса с IdentityFile или публичную часть исходного общего ключа в ~/.ssh.",
+                "Restore the SSH alias section with its IdentityFile or the original shared public key in ~/.ssh.",
+            )
+        )
+    if state["layout"] not in (2, 4):
+        raise ValueError(tr(
+            "Неизвестный формат локального состояния SetupVPS",
+            "Unknown local SetupVPS state format",
+        ))
+    instance = str(uuid.UUID(state["installation"]))
+    return f"vps-setup/instances/{instance}/ssh_{alias}"
+
+
+def trust_option(key, state=None):
+    if state and state.get("layout") == 3:
+        instance = uuid.UUID(state["installation"])
+        return f"~/.ssh/vps-setup/instances/{instance}/known_hosts"
+    if INSTANCE_KEY.fullmatch(key):
+        folder = key.rsplit("/", 1)[0]
+        return f"~/.ssh/{folder}/known_hosts"
+    return None
+
+
+def local_known_hosts(sshdir, trust):
+    return sshdir / Path(trust).relative_to("~/.ssh")
+
+
+def ssh_file_value(path):
+    escaped = path.as_posix().replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def installed_known_hosts(trust):
+    return local_known_hosts(Path.home() / ".ssh", trust or "~/.ssh/known_hosts")
+
+
+def uses_reference_options(state):
+    return state is not None and state.get("layout") in (3, 4)
+
+
+def password():
+    groups = [string.ascii_uppercase, string.ascii_lowercase, string.digits, "!@%+,-._="]
+    chars = [secrets.choice(g) for g in groups]
+    chars.extend(secrets.choice("".join(groups)) for _ in range(36 - len(chars)))
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def atomic(path, data, mode=0o600):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def dpapi(data, encrypt):
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    buf = ctypes.create_string_buffer(data)
+    src = Blob(len(data), ctypes.cast(buf, ctypes.c_void_p))
+    dst = Blob()
+    fn = (
+        ctypes.windll.crypt32.CryptProtectData
+        if encrypt
+        else ctypes.windll.crypt32.CryptUnprotectData
+    )
+    if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(dst)):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(dst.data, dst.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
+
+
+def save_state(path, data):
+    raw = json.dumps(data).encode()
+    atomic(path, b"DPAPI\n" + dpapi(raw, True) if os.name == "nt" else raw)
+
+
+def read_state(path):
+    raw = path.read_bytes()
+    if os.name == "nt":
+        if not raw.startswith(b"DPAPI\n"):
+            raise ValueError(tr(
+                "Неизвестный формат файла учётных данных",
+                "Unexpected credentials file format",
+            ))
+        raw = dpapi(raw[6:], False)
+    state = json.loads(raw)
+    if "username" not in state and "installation" in state and "root" in state:
+        # Older versions used the actual OS login as the field name for its password.
+        fields = {
+            "host",
+            "root",
+            "db",
+            "installation",
+            "layout",
+            "ports",
+            "key",
+            "verified",
+            "cutover",
+            "config_existed",
+            "os_update_boot",
+            "os_reboot_from",
+        }
+        names = [
+            name
+            for name in state.keys() - fields
+            if LOGIN.fullmatch(name)
+            and isinstance(state[name], str)
+            and re.fullmatch(r"[A-Za-z0-9!@%+,._=-]{36}", state[name])
+        ]
+        if len(names) != 1:
+            raise ValueError(tr(
+                "Не удалось определить сохранённый логин из старого файла установки.",
+                "Could not determine the saved username from the old installation file.",
+            ))
+        state["username"] = names[0]
+        state["user_password"] = state.pop(names[0])
+    if "username" in state:
+        validate_username(state["username"])
+    return state
+
+
+@contextlib.contextmanager
+def lock_file(path):
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            if not handle.tell():
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def alias_lock(private, alias):
+    name = alias.lower()
+    # Keep the existing locks for ordinary aliases and reserve the two shared locks.
+    if name in ("ssh-config", "known-hosts"):
+        name = "." + name
+    return lock_file(private / (name + ".lock"))
+
+
+def ssh_options(options):
+    return [arg for option in options for arg in ("-o", option)]
+
+
+def alias_ssh_options(state):
+    if state.get("strict_ssh") is True:
+        trust = ("StrictHostKeyChecking=yes", "ForwardAgent=no", "GlobalKnownHostsFile=none",
+                 "HostKeyAlgorithms=ssh-ed25519")
+    else:
+        trust = ("StrictHostKeyChecking=no", "ForwardAgent=yes")
+    return (*trust, "IdentitiesOnly=yes", "AddKeysToAgent=yes", "ServerAliveInterval=60", "ServerAliveCountMax=1200")
+
+
+def alias_block(alias, host, key, ports, state):
+    if not SAFE_ALIAS.fullmatch(alias) or not (
+        KEY_NAME.fullmatch(key) or INSTANCE_KEY.fullmatch(key)
+    ):
+        raise ValueError(tr("Недопустимое имя SSH-алиаса или ключа", "Invalid SSH alias or key name"))
+    normalize_ip(host)
+    username = validate_username(state["username"])
+    trust = trust_option(key, state)
+    pin = f"    UserKnownHostsFile {trust}\n    UpdateHostKeys no\n" if trust else ""
+    if uses_reference_options(state):
+        options = "".join(
+            "    " + option.replace("=", " ", 1) + "\n" for option in alias_ssh_options(state)
+        )
+        return (
+            f"# SetupVPS {alias}\nHost {alias}\n    HostName {host}\n    User {username}\n"
+            f"    Port {ports['ssh']}\n    IdentityFile ~/.ssh/{key}\n"
+            f"{options}{pin}    BatchMode yes\n    GatewayPorts no\n    ExitOnForwardFailure yes\n"
+            f"    LocalForward {ports['local']} 127.0.0.1:{ports['panel']}\nHost *\n# End SetupVPS {alias}\n"
+        )
+    return (
+        f"# SetupVPS {alias}\nHost {alias}\n    HostName {host}\n    User {username}\n"
+        f"    Port {ports['ssh']}\n    IdentityFile ~/.ssh/{key}\n    IdentitiesOnly yes\n"
+        "    PreferredAuthentications publickey\n    ForwardAgent no\n    StrictHostKeyChecking yes\n"
+        f"{pin}"
+        f"    LocalForward 127.0.0.1:{ports['local']} 127.0.0.1:{ports['panel']}\n"
+        "    ExitOnForwardFailure yes\n    ServerAliveInterval 60\n"
+        + ("Host *\n" if trust else "")
+        + f"# End SetupVPS {alias}\n"
+    )
+
+
+def merged_config(original, alias, host, key, ports, state, config_path=None):
+    if original.startswith(b"\xef\xbb\xbf"):
+        raise ValueError(tr(
+            "В начале SSH-конфига обнаружен BOM. OpenSSH ожидает UTF-8 без BOM",
+            "SSH config has a UTF-8 BOM; OpenSSH expects plain UTF-8",
+        ))
+    raw = original.decode("utf8")
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    text = raw.replace("\r\n", "\n")
+    block = alias_block(alias, host, key, ports, state)
+    if block in text:
+        return original
+    if alias.casefold() in configured_aliases(config_path, text):
+        raise ValueError(tr("SSH-алиас {} уже существует", "SSH alias {} already exists").format(alias))
+    # Prepend to win scalar options over wildcard defaults; reset context for old global directives.
+    return (
+        block.replace("\n", newline)
+        + ("Host *" + newline if original and not trust_option(key, state) else "")
+    ).encode() + original
+
+
+def ssh_path(word):
+    home = Path.home()
+    expanded = os.path.expandvars(word.replace("%d", str(home)))
+    if expanded.startswith(("~/", "~\\")):
+        return home / expanded[2:]
+    return Path(os.path.expanduser(expanded))
+
+
+def ssh_directives(path, text=None):
+    """Read declarations, resolving relative user Includes from ~/.ssh, also when nested."""
+    sshdir = path.parent if path is not None else None
+    seen = set()
+
+    def read_file(file, config=None):
+        if file is not None:
+            resolved = file.resolve()
+            if resolved in seen or (config is None and not file.is_file()):
+                return
+            seen.add(resolved)
+            if config is None:
+                config = file.read_text(encoding="utf-8")
+        for line in config.splitlines():
+            match = re.match(
+                r"^\s*(Host|Include|IdentityFile|LocalForward)(?:\s*=\s*|\s+)(.*)$",
+                line,
+                re.IGNORECASE,
+            )
+            if not match:
+                continue
+            lexer = shlex.shlex(match[2], posix=True)
+            lexer.whitespace_split = True
+            lexer.escape = ""  # Keep backslashes in Windows Include paths.
+            words = list(lexer)
+            keyword = match[1].lower()
+            if keyword != "include":
+                yield keyword, words
+            elif sshdir is not None:
+                for word in words:
+                    for found in sorted(glob.glob(str(sshdir / ssh_path(word)))):
+                        yield from read_file(Path(found))
+
+    yield from read_file(path, text)
+
+
+def configured_aliases(path, text=None):
+    """Return the concrete names declared by Host, preserving their original spelling."""
+    aliases = {}
+    for keyword, words in ssh_directives(path, text):
+        if keyword != "host":
+            continue
+        exclusions = [
+            re.escape(word[1:]).replace(r"\*", ".*").replace(r"\?", ".")
+            for word in words
+            if word.startswith("!")
+        ]
+        for name in words:
+            if (
+                name
+                and not name.startswith(("!", "-"))
+                and not any(c in name for c in "*?")
+                and not any(re.fullmatch(pattern, name, re.IGNORECASE) for pattern in exclusions)
+            ):
+                aliases.setdefault(name.casefold(), name)
+    return aliases
+
+
+def add_alias(path, alias, host, key, ports, state):
+    old = path.read_bytes() if path.exists() else b""
+    new = merged_config(old, alias, host, key, ports, state, path)
+    if new != old:
+        atomic(path, new)
+
+
+def backup_directory(private, alias, state):
+    return private / "rollback" / f"{alias}-{uuid.UUID(state['installation'])}"
+
+
+def active_statepath(private, alias):
+    matches = [p for p in private.glob("*.state") if p.stem.casefold() == alias.casefold()]
+    if len(matches) > 1:
+        raise ValueError(tr(
+            "Найдено несколько состояний с одинаковым SSH-алиасом",
+            "Multiple saved installations use the same SSH alias",
+        ))
+    return matches[0] if matches else private / (alias + ".state")
+
+
+def plain_path(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError(tr(
+            "Проверьте путь {}: это ссылка или точка перенаправления",
+            "Check the path {}: it is a link or a reparse point",
+        ).format(path))
+
+
+def split_managed_block(raw, alias, state):
+    lines = raw.splitlines(keepends=True)
+    start = f"# SetupVPS {alias}".encode()
+    end = f"# End SetupVPS {alias}".encode()
+    starts = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == start]
+    ends = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == end]
+    if not starts and not ends:
+        return raw, b""
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise ValueError(
+            tr(
+                "В .ssh/config повреждены границы блока SetupVPS {}. Проверьте обе строки-маркера.",
+                "The SetupVPS section for {} in .ssh/config has damaged boundaries. Check both marker lines.",
+            ).format(alias)
+        )
+    first, last = starts[0], ends[0] + 1
+    section = b"".join(lines[first:last])
+    # Refuse to move unrelated Host, Match or Include directives into the archive.
+    scopes = [
+        line.strip().lower()
+        for line in lines[first + 1 : last - 1]
+        if re.match(rb"\s*(?:host|match|include)(?:\s|=)", line, re.IGNORECASE)
+    ]
+    owned_scopes = [b"host " + alias.encode().lower()]
+    if state.get("layout") in (2, 3, 4):
+        owned_scopes.append(b"host *")
+    if scopes != owned_scopes:
+        raise ValueError(
+            tr(
+                "В блоке SetupVPS {} изменены границы настроек Host. Проверьте .ssh/config.",
+                "The Host boundaries in the SetupVPS section for {} have changed. Check .ssh/config.",
+            ).format(alias)
+        )
+    return b"".join(lines[:first] + lines[last:]), section
