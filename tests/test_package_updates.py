@@ -189,7 +189,7 @@ class PackageFirewallTests(unittest.TestCase):
     def test_stock_nftables_cannot_flush_rules_during_upgrade_or_failed_speedtest(self):
         installation, boot = str(uuid.uuid4()), str(uuid.uuid4())
         for legacy in (False, True):
-            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(legacy=legacy), patch.dict(os.environ), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 guard = root / "run/systemd/system/nftables.service.d/90-setup-vps-apt.conf"
                 order = root / "etc/systemd/system/nftables.service.d/90-setup-vps-order.conf"

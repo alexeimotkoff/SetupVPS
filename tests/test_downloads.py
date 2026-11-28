@@ -16,15 +16,13 @@ from setupvps.server import provision
 
 
 def unix_tool(name):
-    found = shutil.which(name)
-    if found:
-        return found
-    git = shutil.which("git")
-    if git and os.name == "nt":
+    git = shutil.which("git") if os.name == "nt" else None
+    if git:
+        # Use Git's POSIX Perl and shell together so nested commands keep the fixture's PATH.
         path = Path(git).parent.parent / "usr/bin" / (name + ".exe")
         if path.is_file():
             return str(path)
-    return None
+    return shutil.which(name)
 
 
 class SourcePreflightTests(unittest.TestCase):
@@ -268,7 +266,7 @@ systemctl() {
         for target, content, state, active, action, success in cases:
             with self.subTest(target=target, state=state, active=active, content=content), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                (root / "state").write_text(state + "\n", encoding="ascii")
+                (root / "state").write_bytes((state + "\n").encode("ascii"))
                 if active:
                     (root / "active").touch()
                 if content:

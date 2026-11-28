@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from itertools import count
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -77,7 +78,9 @@ class StackNetworkTests(unittest.TestCase):
                 process.stdout = streams.enter_context(self.add_pipe(output))
                 process.wait.return_value = code
                 processes.append(process)
+            # Replayed BuildKit updates arrive in one write but represent distinct points in time.
             with self.subTest(success=success, stopped=stopped), patch.object(provision, "event"), \
+                    patch.object(provision.time, "monotonic", side_effect=count()), \
                     patch.object(provision.time, "sleep") as sleep, \
                     patch.object(provision.sys, "stderr", new_callable=io.StringIO), \
                     patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \
