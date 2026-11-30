@@ -14,6 +14,16 @@ from setupvps.server import ingress
 from setupvps.server import provision
 
 
+@contextlib.contextmanager
+def occupied_tcp_port():
+    with socket.socket() as listener:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("0.0.0.0", 0))
+        listener.listen()
+        yield listener.getsockname()[1]
+
+
 class ApplicationProvisionTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
@@ -50,13 +60,13 @@ class ApplicationProvisionTests(unittest.TestCase):
 
     def test_extend_base_and_retry_reuses_ssh_and_allocated_ports(self):
         self.p(provision, "event")
+        self.p(provision, "docker_reserved_ports", return_value=set())
         path = self.root / "ports.json"
         base = provision.assigned_ports(path, 22, apps=[])
         self.assertEqual(set(base), {"ssh"})
-        with socket.socket() as taken:
-            taken.bind(("127.0.0.1", 0))
+        with occupied_tcp_port() as port:
             with self.assertRaisesRegex(ValueError, "VPN"):
-                provision.assigned_ports(path, None, taken.getsockname()[1], extend=True)
+                provision.assigned_ports(path, None, port, extend=True)
         self.assertEqual(json.loads(path.read_text()), base)
         expanded = provision.assigned_ports(path, None, extend=True)
         self.assertEqual(expanded["ssh"], base["ssh"])
@@ -173,9 +183,8 @@ class ApplicationProvisionTests(unittest.TestCase):
         (self.data / "applications.json").write_text('{"apps":[],"app_status":{},"base_verified":true}')
         req.update(operation="add_apps", app_ids=["3x-ui"])
         req["state"].update(apps=["3x-ui"], db="a" * 52, panel_path="/panel/")
-        with socket.socket() as occupied:
-            occupied.bind(("127.0.0.1", 0))
-            req["vpn_port"] = occupied.getsockname()[1]
+        with occupied_tcp_port() as port:
+            req["vpn_port"] = port
             with self.assertRaisesRegex(ValueError, "VPN"):
                 provision.deploy(req)
         self.assertEqual(json.loads((self.data / "applications.json").read_text())["apps"], [])
