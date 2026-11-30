@@ -8,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import provision
-import setup_vps
+from setupvps.server import provision
+from setupvps import installer, profiles
 
 
 class AccessRecoveryTests(unittest.TestCase):
@@ -387,9 +387,9 @@ class AccessRecoveryTests(unittest.TestCase):
     def test_external_ssh_proof_cannot_use_an_existing_multiplexed_connection(self):
         state = {"username": "operator", "layout": 4}
         response = SimpleNamespace(stdout="operator\n", returncode=0)
-        with patch.object(setup_vps.subprocess, "run", return_value=response) as ssh:
+        with patch.object(installer.subprocess, "run", return_value=response) as ssh:
             self.assertTrue(
-                setup_vps.check_key("192.0.2.1", 22100, "identity", state=state, secured=True)
+                installer.check_key("192.0.2.1", 22100, "identity", state=state, secured=True)
             )
         self.assertIn("ControlPath=none", ssh.call_args.args[0])
 
@@ -408,14 +408,14 @@ class AccessRecoveryTests(unittest.TestCase):
             process = SimpleNamespace(
                 stdin=io.BytesIO(), stdout=io.BytesIO(output), wait=lambda timeout=None: 0,
             )
-            with patch.object(setup_vps.subprocess, "Popen", return_value=process):
-                setup_vps.provision(
+            with patch.object(installer.subprocess, "Popen", return_value=process):
+                installer.provision(
                     args, "192.0.2.1", self.root / "identity", "fixture-key", state,
                     self.root / "state", self.root / "config", "key", None, None, None,
                     resume=resume,
                 )
 
-        with patch.object(setup_vps, "save_state") as save:
+        with patch.object(profiles, "save_state") as save:
             session(False, [{"handoff": True}])
             self.assertFalse(state.get("ssh_secured"))
             save.assert_not_called()

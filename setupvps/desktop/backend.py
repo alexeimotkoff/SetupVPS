@@ -14,18 +14,17 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-import setup_vps
-from desktop_install import KeyUnlockRequired, run_install, unlock_profile
-from panel_probe import check_panel_token
-from provision import (
+from .. import installer, profiles, server
+from .install import run_install, unlock_profile
+from ..server.panel_api import check_panel_token
+from ..server.provision import (
     DESKTOP_SOCKET, TOOL_COMMANDS, TOOL_FILES, TOOL_LOADER, desktop_access_key, tool_hashes, tool_wrapper,
 )
-from setup_log import RunLog, latest_install_log
-from setup_i18n import get_language, tr
-from vps_desktop import desktop_proof
+from ..log import RunLog, latest_install_log
+from ..server.setup_i18n import get_language, tr
+from ..server.vps_desktop import desktop_proof
 
 
-HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SNAPSHOT_RETRY_DELAY = 0.7
 
 # Runs unprivileged on both pre-desktop and current installations. Only digests cross SSH.
@@ -83,7 +82,7 @@ def tool_probe_args(installation, assets, *, system_root="/"):
 
 
 def _identity_check(state):
-    login = setup_vps.validate_username(state["username"])
+    login = profiles.validate_username(state["username"])
     installation = str(uuid.UUID(state["installation"]))
     return f'test "$(/usr/bin/id -un)" = {shlex.quote(login)} && test "$(/bin/cat /etc/setup-vps-install-id)" = {installation}'
 
@@ -220,7 +219,7 @@ class _Session:
     def forward(self, role, ssh, port, destination, command):
         options = ["-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{port}:{destination}"]
         return self.spawn(role, [*ssh[:-1], *options, ssh[-1], command], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=installer.NO_WINDOW)
 
     def request(self, action=None, params=None):
         state = self.state
@@ -285,16 +284,16 @@ class DesktopBackend:
         self._closed = False
 
     def profile(self, alias):
-        if not setup_vps.SAFE_ALIAS.fullmatch(alias):
+        if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
-        path = setup_vps.active_statepath(self.store, alias)
+        path = profiles.active_statepath(self.store, alias)
         if not path.is_file():
             raise ValueError(tr(
                 "Для {alias} нет сохранённых данных установки.",
                 "No saved installation data for {alias}."
             ).format(alias=alias))
-        setup_vps.plain_path(path)
-        state = setup_vps.read_state(path)
+        profiles.plain_path(path)
+        state = profiles.read_state(path)
         if not isinstance(state, dict) or not state.get("username"):
             raise ValueError(tr(
                 "Не удалось прочитать сохранённый профиль VPS.",
@@ -333,13 +332,13 @@ class DesktopBackend:
             if key in ports:
                 rows.append((label, str(ports[key]), False))
         if ports.get("local") and state.get("panel_path"):
-            url = f"http://127.0.0.1:{ports['local']}{setup_vps.saved_panel_path(state)}"
+            url = f"http://127.0.0.1:{ports['local']}{installer.saved_panel_path(state)}"
             rows.append((tr("Адрес панели через SSH", "Panel URL over SSH"), url, True))
         if state.get("verified"):
             command = f"ssh -o StrictHostKeyChecking=yes -o ForwardAgent=no {alias}"
             rows.append((tr("Команда SSH", "SSH command"), command, False))
         try:
-            key = setup_vps.identity_relative(alias, state, sshdir=self.sshdir)
+            key = profiles.identity_relative(alias, state, sshdir=self.sshdir)
         except (OSError, ValueError):
             key = None  # A missing legacy key must not prevent offline recovery of the passwords.
         if key:
@@ -355,17 +354,17 @@ class DesktopBackend:
         return [(label, str(value), secret) for label, value, secret in rows if value not in (None, "")]
 
     def credential_text(self, state):
-        return setup_vps.saved_receipt(state["alias"], state, sshdir=self.sshdir)
+        return installer.saved_receipt(state["alias"], state, sshdir=self.sshdir)
 
     def delete_profile(self, state, progress):
         alias = state["alias"]
-        if not setup_vps.SAFE_ALIAS.fullmatch(alias):
+        if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
         installation = state["installation"]
         with RunLog(self.store, alias, progress=progress) as log:
             try:
                 self.disconnect(alias, installation)
-                return setup_vps.rollback_local(alias, state["host"], log, sshdir=self.sshdir,
+                return installer.rollback_local(alias, state["host"], log, sshdir=self.sshdir,
                                                 expected_installation=installation)
             except Exception as exc:
                 log.failed(exc)
@@ -378,7 +377,7 @@ class DesktopBackend:
         state = self.profile(alias)
         if state.get("verified") is not True:
             raise ValueError(tr("Сначала завершите установку VPS.", "Complete the VPS installation first."))
-        if setup_vps.backup_directory(self.store, state["alias"], state).exists():
+        if profiles.backup_directory(self.store, state["alias"], state).exists():
             raise ValueError(tr(
                 "Для этого алиаса прерван локальный откат.",
                 "A local rollback was interrupted for this alias."
@@ -386,9 +385,9 @@ class DesktopBackend:
         return state
 
     def _identity(self, state):
-        key = setup_vps.identity_relative(state["alias"], state, sshdir=self.sshdir)
-        return self.sshdir / key, setup_vps.local_known_hosts(
-            self.sshdir, setup_vps.trust_option(key, state) or "~/.ssh/known_hosts"
+        key = profiles.identity_relative(state["alias"], state, sshdir=self.sshdir)
+        return self.sshdir / key, profiles.local_known_hosts(
+            self.sshdir, profiles.trust_option(key, state) or "~/.ssh/known_hosts"
         )
 
     def unlock(self, alias, passphrase):
@@ -405,7 +404,7 @@ class DesktopBackend:
                 "Restore the original SSH key and known_hosts file for this installation."
             ))
         unlock_profile(state, identity)
-        return setup_vps.pinned_connection(host, identity, pinfile, state, **mode)
+        return installer.pinned_connection(host, identity, pinfile, state, **mode)
 
     def is_connected(self, alias, installation=None):
         with self._lock:
@@ -475,12 +474,12 @@ class DesktopBackend:
                 "Connecting over SSH and checking server tools…"
             ))
             ssh = self._connection(state, forwarding=True)
-            assets = {name: (setup_vps.HERE / name).read_text(encoding="utf8") for name in TOOL_FILES}
+            assets = server.read_assets(TOOL_FILES)
             command = (_identity_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
                        + " && exec /bin/cat >/dev/null")
             session.port = _available_port(0)
             proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
-            with setup_vps.ssh_deadline(proc, 35, keep_alive=True):
+            with installer.ssh_deadline(proc, 35, keep_alive=True):
                 status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
             if (len(status) != 4 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
                     or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")):
@@ -519,7 +518,7 @@ class DesktopBackend:
     def _update_tools(self, session, ssh, assets, progress):
         state = session.state
         alias = state["alias"]
-        with setup_vps.alias_lock(self.store, alias), RunLog(self.store, alias, progress=progress) as log:
+        with profiles.alias_lock(self.store, alias), RunLog(self.store, alias, progress=progress) as log:
             try:
                 session.check()
                 if self._configured(alias)["installation"] != state["installation"]:
@@ -534,7 +533,7 @@ class DesktopBackend:
                     "VPS · Updating server tools for {alias}"
                 ).format(alias=alias))
                 with log.ssh_stderr() as errors:
-                    setup_vps.send_tool_update(ssh, state, assets, log, errors,
+                    installer.send_tool_update(ssh, state, assets, log, errors,
                                                spawn=lambda *args, **kw: session.spawn("update", *args, **kw))
             except Exception as exc:
                 log.failed(exc)
@@ -561,7 +560,7 @@ class DesktopBackend:
         self._release(alias, session)
 
     def open_log(self, alias):
-        if not setup_vps.SAFE_ALIAS.fullmatch(alias):
+        if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
         subprocess.Popen(["notepad.exe", str(latest_install_log(self.store, alias))])
 
@@ -574,7 +573,7 @@ class DesktopBackend:
     def open_panel(self, alias):
         session = self._active_session(alias)
         state = session.state
-        path = setup_vps.saved_panel_path(state)
+        path = installer.saved_panel_path(state)
         with session.panel_lock:
             with session.lock:
                 session.check()
@@ -597,7 +596,7 @@ class DesktopBackend:
             command = _identity_check(state) + " && printf 'SETUPVPS-TUNNEL\\n' && exec /bin/cat >/dev/null"
             proc = session.forward("panel", ssh, port, f"127.0.0.1:{ports['panel']}", command)
             try:
-                with setup_vps.ssh_deadline(proc, 35, keep_alive=True):
+                with installer.ssh_deadline(proc, 35, keep_alive=True):
                     if not any(line.strip() == b"SETUPVPS-TUNNEL" for line in proc.stdout):
                         raise ValueError(tr(
                             "Не удалось открыть SSH-туннель. Проверьте доступ к VPS и локальный порт.",

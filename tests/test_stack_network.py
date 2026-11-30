@@ -10,14 +10,15 @@ import sys
 import tempfile
 import threading
 import unittest
+from itertools import count
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import provision
+from setupvps.server import provision
 
 
 class StackNetworkTests(unittest.TestCase):
-    template = (Path(__file__).resolve().parents[1] / "compose.yaml").read_text(encoding="utf8")
+    template = (Path(provision.__file__).with_name("compose.yaml")).read_text(encoding="utf8")
 
     def test_watchdog_expires_even_if_buildkit_stops_writing(self):
         for first in ("", "#8 RUN go build -v ./...\n", "#8 sha256:", "#8 sha256:" + "a" * 64 + " 0B / 71.22MB 0.0s\n",
@@ -77,7 +78,9 @@ class StackNetworkTests(unittest.TestCase):
                 process.stdout = streams.enter_context(self.add_pipe(output))
                 process.wait.return_value = code
                 processes.append(process)
+            # Replayed BuildKit updates arrive in one write but represent distinct points in time.
             with self.subTest(success=success, stopped=stopped), patch.object(provision, "event"), \
+                    patch.object(provision.time, "monotonic", side_effect=count()), \
                     patch.object(provision.time, "sleep") as sleep, \
                     patch.object(provision.sys, "stderr", new_callable=io.StringIO), \
                     patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \

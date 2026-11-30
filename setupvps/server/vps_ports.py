@@ -17,7 +17,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from setup_i18n import ArgumentParser, set_language, system_language, tr
+if __package__:
+    from .setup_i18n import ArgumentParser, set_language, system_language, tr
+else:
+    from setup_i18n import ArgumentParser, set_language, system_language, tr
 
 PROJECT = Path("/root/3x-ui")
 DATA = Path("/var/lib/setup-vps")
@@ -869,7 +872,10 @@ def main(argv=None):
         ))
     item = parse_port(args.port) if args.action != "list" else None
     with installation_lock(DATA):
-        from vps_delete import recover_deletions
+        if __package__:
+            from .vps_delete import recover_deletions
+        else:
+            from vps_delete import recover_deletions
         stack = Stack(PROJECT)
         recover_deletions(stack, DATA, keep_port=item if args.action == "add" else None)
         values = manage(PROJECT, DATA, stack, args.action, item)

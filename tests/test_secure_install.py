@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import provision
-import setup_vps
+from setupvps.server import provision
+from setupvps import installer
 
 
 class SecureInstallTests(unittest.TestCase):
@@ -149,7 +149,7 @@ class SecureInstallTests(unittest.TestCase):
 
     def test_resumption_uses_pinned_user_key_and_never_places_root_password_in_argv(self):
         state = {"username": "operator", "ports": {"ssh": 22001}, "root": "fixture-secret"}
-        args = setup_vps.resume_connection("192.0.2.1", "identity", "known_hosts", state)
+        args = installer.resume_connection("192.0.2.1", "identity", "known_hosts", state)
         self.assertIn("operator@192.0.2.1", args)
         self.assertIn("22001", args)
         for setting in (

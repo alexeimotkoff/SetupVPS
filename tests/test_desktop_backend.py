@@ -8,13 +8,16 @@ import tempfile
 import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
+from time import monotonic, sleep
 from unittest.mock import patch
 
-import provision
 import setup_vps
-from vps_desktop import desktop_proof
+from setupvps import installer, profiles
+from setupvps.server import provision
+from setupvps.server.vps_desktop import desktop_proof
 
 
 SNAPSHOT = {"inbounds": [], "clients": [], "ports": []}
@@ -52,7 +55,7 @@ else:
 
 class DesktopBackendTests(unittest.TestCase):
     def setUp(self):
-        import desktop_backend
+        from setupvps.desktop import backend as desktop_backend
 
         self.module = desktop_backend
         self.folder = tempfile.TemporaryDirectory()
@@ -68,7 +71,7 @@ class DesktopBackendTests(unittest.TestCase):
             "desktop": {"remember": True, "initial_port": 2022, "bootstrap_user": "provider-old",
                         "bootstrap_password": "provider-demo"},
         }
-        setup_vps.save_state(self.store / "demo.state", self.state)
+        profiles.save_state(self.store / "demo.state", self.state)
         self.backend = desktop_backend.DesktopBackend(self.sshdir)
         self.addCleanup(self.backend.close)
 
@@ -133,12 +136,12 @@ class DesktopBackendTests(unittest.TestCase):
         (self.store / "broken.state").write_bytes(b"damaged")
         (self.sshdir / "config").write_text("Host unrelated\n  HostName other.example\n")
         with patch("subprocess.Popen", side_effect=AssertionError("Unexpected SSH process")):
-            profiles = self.backend.profiles()
-            self.assertEqual([row["alias"] for row in profiles], ["broken", "demo"])
-            self.assertTrue(profiles[0]["error"])
-            self.assertNotIn("root", profiles[1])
-            self.assertEqual(profiles[1]["description"], "")
-            setup_vps.save_state(self.store / "demo.state", dict(self.state, description="Сервер в Омске"))
+            summaries = self.backend.profiles()
+            self.assertEqual([row["alias"] for row in summaries], ["broken", "demo"])
+            self.assertTrue(summaries[0]["error"])
+            self.assertNotIn("root", summaries[1])
+            self.assertEqual(summaries[1]["description"], "")
+            profiles.save_state(self.store / "demo.state", dict(self.state, description="Сервер в Омске"))
             self.assertEqual(self.backend.profiles()[1]["description"], "Сервер в Омске")
             profile = self.backend.profile("DEMO")
             values = {value: secret for _, value, secret in self.backend.credentials(profile)}
@@ -161,7 +164,7 @@ class DesktopBackendTests(unittest.TestCase):
         for state in (self.state, unfinished, shared):
             for language, title in (("ru", "ДАННЫЕ ДЛЯ ВХОДА"), ("en", "LOGIN DETAILS")):
                 with self.subTest(layout=state["layout"], verified=state["verified"], language=language):
-                    setup_vps.save_state(self.store / "demo.state", state)
+                    profiles.save_state(self.store / "demo.state", state)
                     argv = ["setup_vps.py", "--lang", language, "--credentials-by-alias", "DEMO"]
                     with patch("subprocess.Popen", side_effect=AssertionError("unexpected SSH")), \
                             patch.object(sys, "argv", argv), patch.dict(os.environ), \
@@ -190,10 +193,10 @@ class DesktopBackendTests(unittest.TestCase):
 
     def test_delete_profile_archives_its_files_and_closes_only_its_panel_tunnel(self):
         state = dict(self.state, config_existed=True)
-        setup_vps.save_state(self.store / "demo.state", state)
+        profiles.save_state(self.store / "demo.state", state)
         other = dict(state, installation=str(uuid.uuid4()))
-        setup_vps.save_state(self.store / "second.state", other)
-        relative = setup_vps.identity_relative("demo", state)
+        profiles.save_state(self.store / "second.state", other)
+        relative = profiles.identity_relative("demo", state)
         key = self.sshdir / relative
         key.parent.mkdir(parents=True)
         files = {key: b"private fixture", Path(str(key) + ".pub"): b"public fixture",
@@ -201,7 +204,7 @@ class DesktopBackendTests(unittest.TestCase):
         for path, value in files.items():
             path.write_bytes(value)
         unrelated = b"Host user-owned\n    HostName 192.0.2.34\n"
-        owned = setup_vps.alias_block("demo", state["host"], relative, state["ports"], state).encode()
+        owned = profiles.alias_block("demo", state["host"], relative, state["ports"], state).encode()
         config = self.sshdir / "config"
         config.write_bytes(unrelated + owned)
         with self.transport(alias="second") as second:
@@ -215,7 +218,7 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertIsNone(second[1][0].poll())
         self.assertEqual([row["alias"] for row in self.backend.profiles()], ["second"])
         self.assertEqual(archive, self.store / "rollback" / ("demo-" + state["installation"]))
-        self.assertEqual(setup_vps.read_state(archive / "demo.state"), state)
+        self.assertEqual(profiles.read_state(archive / "demo.state"), state)
         self.assertEqual((archive / "ssh-config-block").read_bytes(), owned)
         self.assertEqual(config.read_bytes(), unrelated)
         for path, value in files.items():
@@ -225,7 +228,7 @@ class DesktopBackendTests(unittest.TestCase):
     def test_delete_rejects_a_replacement_installation_with_the_same_alias_and_ip(self):
         selected = self.backend.profile("demo")
         replacement = dict(self.state, installation=str(uuid.uuid4()))
-        setup_vps.save_state(self.store / "demo.state", replacement)
+        profiles.save_state(self.store / "demo.state", replacement)
         with self.transport() as (_, processes, _, _):
             self.backend.connect("demo", lambda _: None)
             with self.assertRaises(ValueError):
@@ -336,7 +339,7 @@ class DesktopBackendTests(unittest.TestCase):
         with self.transport() as (requests, processes, _, _):
             self.backend.connect("demo", lambda _: None)
             replacement = dict(self.state, installation=str(uuid.uuid4()))
-            setup_vps.save_state(self.store / "demo.state", replacement)
+            profiles.save_state(self.store / "demo.state", replacement)
             self.assertFalse(self.backend.is_connected("demo"))
             with self.assertRaises(ValueError):
                 self.backend.manage("DEMO", "snapshot")
@@ -354,9 +357,6 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertTrue(self.backend.is_connected("demo", replacement["installation"]))
 
     def test_disconnect_interrupts_login_and_the_privileged_update(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from time import monotonic, sleep
-
         signal = self.store / "handshake"
         for mode, expected in (("stall-login", 1), ("stall-update", 2)):
             signal.unlink(missing_ok=True)
@@ -375,8 +375,6 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertFalse(fixture[0])
 
     def test_disconnect_wakes_a_request_waiting_for_the_vps_and_stops_the_panel(self):
-        from concurrent.futures import ThreadPoolExecutor
-
         received, release = threading.Event(), threading.Event()
 
         def reply(request):
@@ -408,8 +406,6 @@ class DesktopBackendTests(unittest.TestCase):
         self.assertFalse(fixture[1])
 
     def test_app_close_waits_until_a_concurrent_disconnect_reaps_its_processes(self):
-        from concurrent.futures import ThreadPoolExecutor
-
         entered, resume = threading.Event(), threading.Event()
         close_tunnel = self.module._close_tunnel
 
@@ -425,7 +421,7 @@ class DesktopBackendTests(unittest.TestCase):
                 try:
                     self.assertTrue(entered.wait(2))
                     closing = pool.submit(self.backend.close)
-                    with self.assertRaises(TimeoutError):
+                    with self.assertRaises(FutureTimeoutError):
                         closing.result(timeout=.1)
                 finally:
                     resume.set()
@@ -447,13 +443,11 @@ class DesktopBackendTests(unittest.TestCase):
             self.assertEqual(len(processes), 2)
 
     def test_replacement_keeps_old_process_owned_until_app_shutdown_finishes(self):
-        from concurrent.futures import ThreadPoolExecutor
-
         entered, resume = threading.Event(), threading.Event()
         close_tunnel = self.module._close_tunnel
         with self.transport() as (_, old, _, _):
             self.backend.connect("demo", lambda _: None)
-            setup_vps.save_state(self.store / "demo.state", dict(self.state, installation=str(uuid.uuid4())))
+            profiles.save_state(self.store / "demo.state", dict(self.state, installation=str(uuid.uuid4())))
             def delayed(proc, **kw):
                 if proc is old[0]:
                     entered.set()
@@ -464,7 +458,7 @@ class DesktopBackendTests(unittest.TestCase):
                 try:
                     self.assertTrue(entered.wait(2))
                     closing = pool.submit(self.backend.close)
-                    with self.assertRaises(TimeoutError):
+                    with self.assertRaises(FutureTimeoutError):
                         closing.result(timeout=.1)
                 finally:
                     resume.set()
@@ -475,7 +469,7 @@ class DesktopBackendTests(unittest.TestCase):
 
     def test_probe_reads_current_installed_bytes_in_stock_and_versioned_layouts(self):
         root = Path(self.folder.name) / "vps"
-        assets = {name: (setup_vps.HERE / name).read_text(encoding="utf8") for name in provision.SERVER_ASSETS}
+        assets = installer.server.read_assets(provision.SERVER_ASSETS)
         with patch.object(provision, "PROJECT", root / "stack"):
             provision.install_server_assets(assets, {"inbound": 443}, system_root=root)
         wanted = {name: assets[name] for name in provision.TOOL_FILES}
@@ -501,7 +495,7 @@ class DesktopBackendTests(unittest.TestCase):
         key = self.sshdir / "identity"
         pin = self.sshdir / "folder with spaces" / "known_hosts"
         for mode, expected in (({"terminal":True}, "yes"), ({"forwarding":True}, "no")):
-            args = setup_vps.pinned_connection(self.state["host"], key, pin, self.state, **mode)
+            args = installer.pinned_connection(self.state["host"], key, pin, self.state, **mode)
             self.assertIn("ClearAllForwardings=" + expected, args)
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertIn("ForwardAgent=no", args)
@@ -522,14 +516,14 @@ class DesktopBackendTests(unittest.TestCase):
 
     def test_new_gui_alias_and_direct_command_pin_the_host_for_future_shells(self):
         state = dict(self.state, strict_ssh=True)
-        key = setup_vps.identity_relative("demo", state)
-        alias = setup_vps.alias_block("demo", state["host"], key, state["ports"], state)
-        command = setup_vps.direct_ssh_command(state["host"], key, state)
+        key = profiles.identity_relative("demo", state)
+        alias = profiles.alias_block("demo", state["host"], key, state["ports"], state)
+        command = installer.direct_ssh_command(state["host"], key, state)
         for option, value in (("StrictHostKeyChecking", "yes"), ("ForwardAgent", "no"),
                               ("GlobalKnownHostsFile", "none")):
             self.assertIn(f"    {option} {value}\n", alias)
             self.assertIn(f"{option}={value}", command)
-        cli = setup_vps.alias_block("demo", state["host"], key, state["ports"], self.state)
+        cli = profiles.alias_block("demo", state["host"], key, state["ports"], self.state)
         self.assertIn("    StrictHostKeyChecking no\n", cli)
         self.assertIn("    ForwardAgent yes\n", cli)
 
@@ -577,7 +571,7 @@ class DesktopBackendTests(unittest.TestCase):
         self.assertEqual(Path(spawn.call_args.args[0][-1]).name, "Demo-20261126-100000-bbbbbbbb.log")
 
     def test_only_maintenance_logs_never_open_as_an_installation(self):
-        from setup_log import RunLog
+        from setupvps.log import RunLog
         with RunLog(self.store, "demo", lambda _: None) as log:
             log.step("VPS · Обновление серверных утилит для demo")
         with patch.object(self.module.subprocess, "Popen") as spawn:
@@ -586,7 +580,7 @@ class DesktopBackendTests(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_installation_log_is_available_while_running_and_after_operations(self):
-        from setup_log import RunLog
+        from setupvps.log import RunLog
         with RunLog(self.store, "demo", lambda _: None, installation=True) as install:
             with patch.object(self.module.subprocess, "Popen") as spawn:
                 self.backend.open_log("demo")

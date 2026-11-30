@@ -11,9 +11,9 @@ SetupVPS provisions a fresh Ubuntu or Debian VPS from Windows over OpenSSH. It i
 
 | Change | Implementation |
 | --- | --- |
-| Installation and resume | `setup.cmd` (Python 3.9+) and the PySide6 desktop (Python 3.10+ from source) share `setup_vps.install`. `desktop_install.py` adapts prompts and maps installer phases and `SETUPVPS` JSON events to progress. |
-| Server payload | `provision.py` runs standalone during bootstrap and recovery. Keep VPS modules compatible with system Python 3.8+. Check its 3x-ui and Xray pins alongside the image tags in `compose.yaml`. Use `SERVER_ASSETS` for shipped files and `TOOL_FILES` for in-place management updates. |
-| Management | `desktop_backend.py` updates stale tools on connect. It sends signed requests through the SSH-forwarded `/run/setup-vps-desktop.sock` to `vps_desktop.py`, which shares operations with the CLI. `panel_api.py` handles 3x-ui sessions. Keep remote work off the UI thread and the busy indicator active through refresh. |
+| Installation and resume | `setup.cmd` (Python 3.9+) and the PySide6 desktop (Python 3.10+ from source) share `setupvps.installer.install`. `setupvps/desktop/install.py` adapts prompts and maps installer phases and `SETUPVPS` JSON events to progress. |
+| Server payload | `setupvps/server/provision.py` runs standalone during bootstrap and recovery. Keep VPS modules compatible with system Python 3.8+. Check its 3x-ui and Xray pins alongside the image tags in `setupvps/server/compose.yaml`. Use `SERVER_ASSETS` for shipped files and `TOOL_FILES` for in-place management updates. |
+| Management | `setupvps/desktop/backend.py` updates stale tools on connect. It sends signed requests through the SSH-forwarded `/run/setup-vps-desktop.sock` to `setupvps/server/vps_desktop.py`, which shares operations with the CLI. `setupvps/server/panel_api.py` handles 3x-ui sessions. Keep remote work off the UI thread and the busy indicator active through refresh. |
 | Language | Use `setup_i18n.tr` for Russian and English text, or the standalone `tr` in `provision.py`. Russian Windows defaults to Russian, all other display languages to English. Desktop preferences use `QSettings("SetupVPS", "Desktop")`. Update both READMEs when a workflow changes. |
 
 ## Behavior to preserve
@@ -27,7 +27,7 @@ SetupVPS provisions a fresh Ubuntu or Debian VPS from Windows over OpenSSH. It i
 
 ## Verification
 
-The desktop app was tested on **Windows 11 x64**. Both the PySide6 UI tests and the packaged executable's startup check (`SetupVPS.exe --self-test`) passed.
+The Windows release checks run on **Windows 11 x64**. The build preceding the package reorganization passed the PySide6 UI tests and `SetupVPS.exe --self-test` on that platform.
 
 Run from the repository root. Install `requirements-desktop.txt` in a Python 3.10+ virtual environment for offscreen Qt tests.
 

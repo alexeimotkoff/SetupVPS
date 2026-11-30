@@ -15,12 +15,20 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
-import vps_client
-import vps_delete
-import vps_trojan
-from panel_api import PanelRejected
-from setup_i18n import set_language, tr
-from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
+if __package__:
+    from . import vps_client
+    from . import vps_delete
+    from . import vps_trojan
+    from .panel_api import PanelRejected
+    from .setup_i18n import set_language, tr
+    from .vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
+else:
+    import vps_client
+    import vps_delete
+    import vps_trojan
+    from panel_api import PanelRejected
+    from setup_i18n import set_language, tr
+    from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
 
 
 INSTALL_ID_FILE = Path("/etc/setup-vps-install-id")

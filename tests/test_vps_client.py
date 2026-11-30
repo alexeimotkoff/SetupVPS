@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
-import vps_client as cli
+from setupvps.server import vps_client as cli
 
 
 def inbound(key, protocol, port, **fields):

@@ -13,8 +13,8 @@ from datetime import datetime
 from itertools import islice
 from urllib.parse import quote
 
-from provision import APT_DAILY_READY, APT_DAILY_READY_EN, APT_DAILY_WAIT, APT_DAILY_WAIT_EN
-from setup_i18n import tr
+from .server.provision import APT_DAILY_READY, APT_DAILY_READY_EN, APT_DAILY_WAIT, APT_DAILY_WAIT_EN
+from .server.setup_i18n import tr
 
 
 INSTALL_CHECK = ("ПК · Проверка адреса, алиаса и локального состояния", "PC · Checking the address, alias and local installation")

@@ -18,11 +18,18 @@ from dataclasses import dataclass
 from typing import Tuple
 from urllib.parse import quote, urlencode
 
-from panel_api import DuplicateClientEmail, Panel, check_xray_config
-from setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
-from vps_ports import (
-    DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
-)
+if __package__:
+    from .panel_api import DuplicateClientEmail, Panel, check_xray_config
+    from .setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
+    from .vps_ports import (
+        DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
+    )
+else:
+    from panel_api import DuplicateClientEmail, Panel, check_xray_config
+    from setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
+    from vps_ports import (
+        DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
+    )
 
 NAME = "trojan-connection"
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
@@ -862,7 +869,10 @@ def create_connection(stack, port, address, *, panel_password=None, routes=None)
     if routes is None:
         routes = default_routes()
     route_preset(routes)
-    from vps_delete import recover_deletions
+    if __package__:
+        from .vps_delete import recover_deletions
+    else:
+        from vps_delete import recover_deletions
     recover_deletions(stack, DATA)
     roles = json.loads((DATA / "ports.json").read_bytes())
     server = Server(stack)

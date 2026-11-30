@@ -11,7 +11,7 @@ if QT_AVAILABLE:
     from PySide6.QtGui import QTextCursor
     from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
 
-    from desktop_ui import InstallProgress, ProfilePage, stylesheet
+    from setupvps.desktop.ui import InstallProgress, ProfilePage, stylesheet
 
 
 @unittest.skipUnless(QT_AVAILABLE, "Для проверки интерфейса требуется PySide6")

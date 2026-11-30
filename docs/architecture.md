@@ -2,17 +2,18 @@
 
 A Windows process owns the SSH identity and installation state. The console and PySide6 front ends call the same Python installer. It sends the provisioner and its assets over SSH to the VPS. Once setup is verified, the operator can manage clients, inbounds and ports through the desktop or the server tools.
 
-## Entry points and ownership
+## Where to find the code
 
-| Area | Start with | Responsibility |
+| Area | Files | Responsibility |
 | --- | --- | --- |
-| Console wizard | [setup.cmd](../setup.cmd), [setup_vps.py](../setup_vps.py) | Windows launcher, interactive questions and CLI flags. `install` coordinates keys, SSH, uploads, resume and verification. `receipt` formats local login details. `rollback_local` archives the local profile. |
-| Desktop wizard | [setup_desktop.py](../setup_desktop.py), [desktop_ui.py](../desktop_ui.py), [desktop_forms.py](../desktop_forms.py), [desktop_widgets.py](../desktop_widgets.py) | Qt entry point, VPS cards, dialogs, form validation and theme. `QSettings("SetupVPS", "Desktop")` persists language and theme. [desktop_notifications.py](../desktop_notifications.py) handles Windows notifications. |
-| Desktop installation and management | [desktop_install.py](../desktop_install.py), [desktop_backend.py](../desktop_backend.py) | `run_install` supplies `DesktopAuth` to `setup_vps.install`. Milestones from the installer and provisioner drive the desktop progress bar. The backend reads the same saved profiles, manages SSH tunnels and checks the server tools when connecting. |
-| Output and languages | [setup_log.py](../setup_log.py), [setup_i18n.py](../setup_i18n.py) | `RunLog` tracks the current stage and masks known secrets. Installation and operation logs have separate suffixes. Translation selection also reaches the provisioner and server utilities. |
-| VPS installation | [provision.py](../provision.py), [ingress.py](../ingress.py), [vpn_security](../vpn_security), [compose.yaml](../compose.yaml) | Bootstrap, OS packages, SSH cutover, rollback, Docker build, firewall and Fail2ban. `SERVER_ASSETS` maps delivered files to their VPS destinations. `VERSION`, `COMMIT` and `XRAY_VERSION` identify the pinned components. |
-| Live operations | [vps_desktop.py](../vps_desktop.py), [vps_ports.py](../vps_ports.py), [vps_trojan.py](../vps_trojan.py), [vps_client.py](../vps_client.py), [vps_delete.py](../vps_delete.py), [panel_api.py](../panel_api.py) | The desktop sends signed requests through an SSH tunnel to `/run/setup-vps-desktop.sock`. Its handlers share the operations used by `vps-port`, `vps-trojan`, `vps-client` and `vps-delete`. |
-| Distribution | [desktop.cmd](../desktop.cmd), [requirements-desktop.txt](../requirements-desktop.txt), [SetupVPS.spec](../SetupVPS.spec), [desktop_askpass.cs](../desktop_askpass.cs) | The launcher runs from a local virtual environment. PyInstaller embeds the Python runtime, UI, server payload, icon and compiled OpenSSH helper in `dist\SetupVPS.exe`. Both entry points use the PC's OpenSSH client. |
+| Console | [setup.cmd](../setup.cmd), [setup_vps.py](../setup_vps.py) | Windows launcher, arguments and interactive prompts. |
+| Workstation installer | [installer.py](../setupvps/installer.py), [profiles.py](../setupvps/profiles.py), [log.py](../setupvps/log.py) | Both front ends call `installer.install`. It orchestrates SSH access, resume and verification. `profiles.py` owns the saved state, DPAPI and managed SSH configuration. `RunLog` records progress and masks secrets. |
+| Desktop | [setup_desktop.py](../setup_desktop.py), [desktop](../setupvps/desktop) | The desktop package starts Qt and handles native notifications. `ui.py` owns the main window, `forms.py` the dialogs and `widgets.py` the reusable controls. `install.py` adapts the shared installer. `backend.py` manages profiles and SSH tunnels and checks the installed tools. |
+| Server installation | [provision.py](../setupvps/server/provision.py), [compose.yaml](../setupvps/server/compose.yaml), [vpn_security](../setupvps/server/vpn_security) | The standalone provisioner handles bootstrap, rollback and recovery. The Compose template and firewall, Fail2ban and log rotation configuration travel with it. |
+| Server management | [server](../setupvps/server) | `vps_desktop.py` serves the local management socket. Its handlers share the port, inbound and client operations used by the `vps-*` commands. `panel_api.py` handles 3x-ui sessions and can run alone over SSH to check access to the panel. `setup_i18n.py` supplies the language and argument parser for both platforms. |
+| Distribution | [desktop.cmd](../desktop.cmd), [requirements-desktop.txt](../requirements-desktop.txt), [SetupVPS.spec](../SetupVPS.spec) | The Windows source launcher uses a local virtual environment. PyInstaller bundles Qt, the server files, the icon and the compiled OpenSSH helper into `dist\SetupVPS.exe`. |
+
+The `setupvps` package sits beside the launchers so the extracted source archive runs directly. PyInstaller uses the same relative resource paths. The workstation reads its server files from `setupvps/server/`. `SERVER_ASSETS` maps their wire names to installation paths, and `TOOL_FILES` selects the subset used for in-place updates. On the VPS the installed Python tools import their siblings from the active release directory. [Python Packaging User Guide](https://packaging.python.org/en/latest/discussions/src-layout-vs-flat-layout/) · [PyInstaller runtime paths](https://pyinstaller.org/en/stable/runtime-information.html#using-file)
 
 ## Installation boundaries
 
@@ -20,7 +21,7 @@ A Windows process owns the SSH identity and installation state. The console and 
 2. **Switch SSH.** The provisioner starts a temporary SSH listener on the new port. The PC proves it can sign in as the new user. A rollback timer protects the SSH and firewall changes until a fresh connection through the firewall succeeds. Account for both `ssh.service` and `ssh.socket`, including the unit that will bind at the next boot.
 3. **Update and reboot.** The wizard waits for first-boot package jobs and locks, upgrades packages, records state and requests a reboot. It checks the installation ID and boot ID after reconnecting. Transient download retries and optional Speedtest failures are handled at their specific stages.
 4. **Start the panel.** The provisioner builds the pinned panel with Xray and starts the Compose `postgres` profile in `/root/3x-ui`. PostgreSQL stays on the Docker bridge. The VPS binds the panel port to loopback. The first VPN port is published for a future inbound.
-5. **Verify from the PC.** Check the effective SSH alias, panel isolation and the full panel URL through the tunnel before marking the profile `verified`. [panel_probe.py](../panel_probe.py) helps resolve ambiguous reachability checks. The login block is available on the operator's PC even when the server is offline.
+5. **Verify from the PC.** Check the effective SSH alias, panel isolation and the full panel URL through the tunnel before marking the profile `verified`. [panel_api.py](../setupvps/server/panel_api.py) helps resolve ambiguous reachability checks. The login block is available on the operator's PC even when the server is offline.
 
 ## State and recovery
 

@@ -13,10 +13,10 @@ from PySide6.QtWidgets import (
     QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-import vps_trojan
-from provision import normalize_panel_path
-from setup_i18n import tr
-from setup_vps import LOGIN, MAX_DESCRIPTION_LENGTH, SAFE_ALIAS, normalize_description, validate_username
+from ..server import vps_trojan
+from ..server.provision import normalize_panel_path
+from ..server.setup_i18n import tr
+from ..profiles import LOGIN, MAX_DESCRIPTION_LENGTH, SAFE_ALIAS, normalize_description, validate_username
 
 
 def label(text="", role=None):

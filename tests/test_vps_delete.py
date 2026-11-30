@@ -6,9 +6,9 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 from urllib.parse import unquote
 
-import vps_delete
-import vps_ports
-from panel_api import PanelRejected
+from setupvps.server import vps_delete
+from setupvps.server import vps_ports
+from setupvps.server.panel_api import PanelRejected
 from tests import test_desktop_remote
 from tests.test_vps_client import PanelFixture
 
@@ -108,7 +108,7 @@ class DesktopDeletions(unittest.TestCase):
         self.panel = DeletingPanel()
         self.open_panel.return_value = self.panel
         self.guards = GuardFixture(self.panel, self.stack)
-        guard_patch = patch("vps_client.ClientAttachPins", return_value=self.guards)
+        guard_patch = patch("setupvps.server.vps_client.ClientAttachPins", return_value=self.guards)
         guard_patch.start()
         self.addCleanup(guard_patch.stop)
         self.owner = self.data / "trojan-24443.json"
@@ -343,7 +343,7 @@ class DesktopDeletions(unittest.TestCase):
 
     def run_console(self, arguments, prompts):
         with patch.object(vps_delete, "DATA", self.data), patch.object(vps_delete, "Stack", return_value=self.stack), \
-                patch("vps_client.local_panel", return_value=self.panel), \
+                patch("setupvps.server.vps_client.local_panel", return_value=self.panel), \
                 patch("builtins.input", side_effect=prompts), redirect_stdout(io.StringIO()) as output:
             vps_delete.main(arguments)
         return output.getvalue()

@@ -1,0 +1,13 @@
+"""Files delivered to the VPS, in their on-wire layout."""
+
+from pathlib import Path
+
+from .provision import SERVER_ASSETS
+
+DIRECTORY = Path(__file__).resolve().parent
+FILES = ("provision.py", "compose.yaml", *SERVER_ASSETS)
+
+
+def read_assets(names):
+    """Read the server files for a fresh installation or an in-place update."""
+    return {name: (DIRECTORY / name).read_text(encoding="utf8") for name in names}

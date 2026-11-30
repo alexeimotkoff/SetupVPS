@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import vps_ports
+from setupvps.server import vps_ports
 
 
 class StackFixture(vps_ports.Stack):

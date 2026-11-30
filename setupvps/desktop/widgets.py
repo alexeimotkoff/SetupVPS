@@ -4,7 +4,7 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextCursor
 from PySide6.QtWidgets import QFrame, QPlainTextEdit, QPushButton
 
-from setup_i18n import tr
+from ..server.setup_i18n import tr
 
 
 class ProfileBusyOverlay(QFrame):
