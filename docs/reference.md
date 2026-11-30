@@ -4,6 +4,7 @@
 
 - [Requirements](#requirements)
 - [Command-line options](#cli)
+- [Add applications to a configured VPS](#add-apps)
 - [If installation is interrupted](#recovery)
 - [Connect to the VPS and open the panel](#panel)
 - [Update the server tools](#server-tools)
@@ -18,18 +19,20 @@
 | --- | --- |
 | Windows PC | For the console wizard from source, install Python 3.9 or later. Select **Add python.exe to PATH** if offered. For the desktop app from source use Python 3.10 or later. The standalone exe includes Python. [Python for Windows](https://www.python.org/downloads/windows/) |
 | SSH client | Windows OpenSSH Client. If Windows cannot find `ssh`, open **Optional features** from Start and add **OpenSSH Client**. [OpenSSH on Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse) |
-| VPS | A fresh Ubuntu 20.04 LTS or later, or Debian 11 or later, on `amd64` or `arm64`, with systemd, system Python 3.8+ and Docker Engine 28+ available for the release. The wizard installs the required packages. Debian 10 with its stock repositories is unsupported. |
-| Memory and storage | With less than 4 GiB of available VPS memory, the wizard requires at least 2 GiB of active swap and can create and verify a swap file before changing SSH. Allow 1 GiB for sources and 6 GiB for Docker image storage. If these share a filesystem, allow 7 GiB, or 9 GiB if the swap file will also go there. The wizard checks `/boot` for kernel and initramfs space before SSH cutover and again before upgrading packages. |
-| Outbound network | The VPS and the Docker build need to reach package repositories, GitHub, image registries and dependency registries. An IPv6-only VPS needs NAT64 or a configured proxy to reach IPv4-only services. |
+| VPS | A fresh Ubuntu 20.04 LTS or later, or Debian 11 or later, on `amd64` or `arm64`, with systemd, system Python 3.8+. Installing 3x-ui also requires Docker Engine 28+ to be available for the release. The wizard installs the required packages. Debian 10 with its stock repositories is unsupported. |
+| Memory and storage | For the 3x-ui build, with less than 4 GiB of available VPS memory, the wizard requires at least 2 GiB of active swap and can create and verify a swap file before changing SSH. Allow 1 GiB for sources and 6 GiB for Docker image storage. If these share a filesystem, allow 7 GiB, or 9 GiB if the swap file will also go there. The wizard checks `/boot` for kernel and initramfs space before SSH cutover and again before upgrading packages. |
+| Outbound network | Base setup needs the OS package repositories. Installing 3x-ui also needs GitHub and the image and build dependency registries. An IPv6-only VPS needs NAT64 or a configured proxy to reach IPv4-only services. |
 | Provider access | Have the VPS IP, initial SSH port, username and initial password or private key ready. Check the provider's welcome email or control panel. The provider account needs `root` access or passwordless `sudo`. |
 
-Full installation, reboot, panel access through the SSH tunnel and a Trojan connection have been tested on Ubuntu 20.04.6 and Debian 11.11 (`amd64`). Unit tests have also passed on Ubuntu 22.04, 24.04, 26.04, 26.10 and Debian 12 and 13.
+The original 3x-ui workflow, including reboot, panel access through the SSH tunnel and a Trojan connection, was tested on Ubuntu 20.04.6 and Debian 11.11 (`amd64`). Unit tests have also passed on Ubuntu 22.04, 24.04, 26.04, 26.10 and Debian 12 and 13.
 
 <a name="cli"></a>
 
 ## Command-line options
 
-Double-click `setup.cmd` to answer the wizard's questions. To use options, open PowerShell in the extracted folder.
+Double-click `setup.cmd` to answer the wizard's questions. In the application catalog, press **Enter** for base setup only or type `1` for 3x-ui. Enter multiple catalog numbers separated by commas when more applications are available. The desktop **Applications** step starts with all boxes clear. Speedtest can be selected independently.
+
+To use options, open PowerShell in the extracted folder. For a new installation started with arguments, omitting `--apps` installs 3x-ui for compatibility. For example, `.\setup.cmd 203.0.113.10 --alias my-vps --apps none` prepares an SSH-only VPS. The wizard rejects unknown IDs and panel options supplied without 3x-ui, such as `--apps none --vpn-port 443`, before changing the server.
 
 | Option | Purpose |
 | --- | --- |
@@ -37,15 +40,17 @@ Double-click `setup.cmd` to answer the wizard's questions. To use options, open 
 | `host` | IP of the new VPS. Enter the address immediately after `.\setup.cmd`. |
 | `--alias my-vps` | Short server name on this PC. Required when starting setup with arguments. |
 | `--description "Backup server"` | Optional local profile description, up to 20 characters. Omitting it keeps an existing description. |
-| `--username vpsuser` | New OS and panel username. Use up to 32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter or underscore. Choose a name distinct from `root` and the provider account. The wizard asks for it if omitted on a new installation. |
+| `--apps none` / `--apps 3x-ui` | Choose base setup only or install the named applications. Separate multiple application IDs with commas. |
+| `--add-apps [IDs]` | Add applications to the configured `--alias`. Supply comma-separated IDs or omit the value to choose interactively. |
+| `--username vpsuser` | New OS username, also used to sign in to 3x-ui when installed. Use up to 32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter or underscore. Choose a name distinct from `root` and the provider account. The wizard asks for it if omitted on a new installation. |
 | `--initial-port 22` | Provider's SSH port for the initial login. Defaults to `22`. |
 | `--bootstrap-user root` | Provider's username for the initial login. Defaults to `root`. |
 | `--bootstrap-key "C:\Keys\vps.key"` | Provider-issued private key for the initial login. |
-| `--vpn-port 24443` | First public VPN TCP port. The wizard chooses an available port if omitted. |
+| `--vpn-port 24443` | First public VPN TCP port for 3x-ui. The wizard chooses an available port if omitted. |
 | `--speedtest` / `--no-speedtest` | Install or skip Ookla Speedtest. Without a flag, the wizard uses the profile's previous choice. New profiles default to skipping it. |
-| `--panel-path /team/desk/` | Panel path. Use ASCII letters, digits, `-`, `_`, `.` or `~` and a single `/` between segments. Spaces and whole segments `.` or `..` are invalid. Use `/` for the root path. The default is 20 random ASCII letters. |
+| `--panel-path /team/desk/` | 3x-ui panel path. Use ASCII letters, digits, `-`, `_`, `.` or `~` and a single `/` between segments. Spaces and whole segments `.` or `..` are invalid. Use `/` for the root path. The default is 20 random ASCII letters. |
 | `--list-aliases` | Show known SSH aliases on the PC. |
-| `--credentials-by-alias my-vps` | Show saved passwords and the panel URL offline. |
+| `--credentials-by-alias my-vps` | Show SSH details and saved passwords offline. The panel URL appears for 3x-ui. |
 | `--credentials --alias my-vps` | Alternative form for displaying the same login details. |
 | `--update-tools --alias my-vps` | Install the server tools from this version on an already configured VPS and show their versions. |
 | `--rollback-local --alias my-vps` | Release the alias and archive the local installation data. |
@@ -64,13 +69,28 @@ Open the `setup.cmd` folder in File Explorer, type `powershell` in the address b
 
 In this mode the wizard asks for the new username. To specify the VPN port and panel path yourself, append options such as `--vpn-port 24443 --panel-path /team/desk/`. Otherwise the wizard chooses both.
 
+<a name="add-apps"></a>
+
+### Add applications to a configured VPS
+
+Select the configured profile and click **Add applications** to see installed and available apps. Choose 3x-ui, review the VPN port and panel path, and start installation. In PowerShell, run one of these commands on the PC that holds the profile.
+
+```powershell
+.\setup.cmd --alias my-vps --add-apps
+.\setup.cmd --alias my-vps --add-apps 3x-ui
+```
+
+The first opens the catalog. Press **Enter** for an empty selection and exit without changes. The second selects 3x-ui directly. Both use the saved SSH user, key, port and pinned host identity. The wizard checks the installation ID, installs the requested additions and verifies their access. This requires neither provider credentials nor another base OS upgrade, SSH cutover or reboot.
+
+If interrupted, repeat the addition for the same alias. The wizard checks what was installed, reuses the saved ports and credentials, and completes pending checks. After 3x-ui is verified, reconnect with `ssh my-vps` to use its panel forward, and find the URL in **Login details**. Existing application data and SSH access are preserved.
+
 <a name="recovery"></a>
 
 ## If installation is interrupted
 
 After a transient network failure, the wizard waits **60 seconds** and retries the download once. This covers APT indexes and packages, 3x-ui sources and dependencies, the PostgreSQL image and optional Speedtest. The log shows the wait. A second failure for a required download stops the wizard. A Speedtest failure produces a warning. Signature and checksum failures require immediate attention.
 
-**To resume on the same VPS**, check the stage, error and log path at the end of the output. Resolve the cause, then run the wizard from the same PC and Windows account. Enter the previous IP, alias, initial SSH port and provider username. If you originally passed command-line options, repeat the command. The wizard reuses the saved key, ports and passwords.
+**To resume on the same VPS**, check the stage, error and log path at the end of the output. Resolve the cause, then run the wizard from the same PC and Windows account. Enter the previous IP, alias, initial SSH port and provider username. If you originally passed command-line options, repeat the command. Resume uses the application plan and progress saved on the PC and VPS, along with the original key, ports and passwords. An explicit empty list means base setup only. Older profiles without an application list retain the original 3x-ui plan. To extend a verified profile, use **Add applications**.
 
 The original provider login can stop working before the local SSH alias is written. Run the same wizard command even if `ssh my-vps` does not resolve yet. If `su` asks for the new root password, you can view the saved value privately in another PowerShell window with `.\setup.cmd --credentials-by-alias my-vps`.
 
@@ -82,9 +102,9 @@ Before cutover it saves the current UFW and nftables rules and the kernel settin
 
 Before using APT, the wizard checks whether the VPS uses `systemd-resolved` for DNS. It starts the service if stopped and enables it at boot if needed, including on resume. The log records this. Before package operations it waits for queued first-boot jobs such as `guestfs-firstboot` and `cloud-final`. If debconf is locked, it shows the filename and waits for the lock. The checks also cover installing Python itself.
 
-Before changing SSH it checks Docker Engine, Compose and Buildx, including on images with a preinstalled Docker client. If APT would replace an existing `nftables`, `ufw`, `iptables` or `openssh-server` package to install missing dependencies, the wizard stops and names the package.
+For a setup that includes 3x-ui, it also checks Docker Engine, Compose and Buildx, including on images with a preinstalled Docker client. If APT would replace an existing `nftables`, `ufw`, `iptables` or `openssh-server` package to install missing dependencies, the wizard stops and names the package.
 
-If local data has already been saved, open PowerShell in the SetupVPS folder and run `.\setup.cmd --credentials-by-alias my-vps` with your alias. An interrupted-installation status indicates that panel access has yet to be confirmed. Ports and the panel URL appear once saved.
+If local data has already been saved, open PowerShell in the SetupVPS folder and run `.\setup.cmd --credentials-by-alias my-vps` with your alias. An interrupted-installation status means verification is pending. For 3x-ui, the panel URL and ports appear once saved.
 
 If the console closes immediately, open the `setup.cmd` folder in File Explorer. Type `powershell` in the address bar and press **Enter**. Run `.\setup.cmd` there to keep the error on screen. Paste `%USERPROFILE%\.ssh\vps-setup\logs` into Explorer's address bar to open the logs.
 
@@ -99,6 +119,8 @@ This releases the alias and archives the keys and saved installation data on the
 <a name="panel"></a>
 
 ## Connect to the VPS and open the panel
+
+For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the desktop. Base profiles have an SSH alias and the OS user and root passwords. Installing 3x-ui adds panel forwarding and database credentials. Follow these steps to open the panel.
 
 1. On your PC, open the folder containing `setup.cmd` in File Explorer. Type `powershell` in the address bar and press **Enter**. Display the saved panel URL and password with your alias. These details are available even when the VPS is offline.
 
@@ -127,7 +149,7 @@ On the same PC, open PowerShell in the folder for the desired SetupVPS version. 
 .\setup.cmd --update-tools --alias my-vps
 ```
 
-The wizard checks the SSH host key and installation ID, updates `vps-port`, `vps-trojan`, `vps-client`, `vps-delete`, `vps-desktop` and their shared modules, and enables the local desktop management socket. It verifies file checksums and shows the first 12 characters of each SHA-256 hash before and after the update. The panel and its inbounds keep running. Repeat the command if it was interrupted.
+Updates follow the installed applications. On an SSH-only VPS the command requires no panel API. For 3x-ui, the wizard checks the SSH host key and installation ID, updates `vps-port`, `vps-trojan`, `vps-client`, `vps-delete`, `vps-desktop` and their shared modules, and enables the local desktop management socket. It verifies file checksums and shows the first 12 characters of each SHA-256 hash before and after the update. The panel and its inbounds keep running. Repeat the command if it was interrupted.
 
 In an SSH shell, you can choose the language for an individual server command, for example `SETUPVPS_LANGUAGE=en vps-port list`.
 
@@ -136,6 +158,8 @@ For older installations, the wizard first checks the saved public IP, `qrencode`
 <a name="connections"></a>
 
 ## Add an inbound and manage its port
+
+These operations require 3x-ui on the selected VPS.
 
 ### Create a Trojan inbound with one command
 
@@ -222,13 +246,15 @@ Type `exit` to return from the root shell to the regular user. A second `exit` c
 
 ### Server access and OS updates
 
-1. Before changing SSH, the wizard downloads the APT packages needed for the upgrade and installation, verifies the pinned 3x-ui commit and checks the Xray download. If Speedtest was selected, it downloads the Ookla package and verifies its SHA-256. On Debian 11, if `bullseye-security` packages are unavailable, it verifies the signed packages can be downloaded from the official Debian archive before switching the affected source. It installs system Python and enables Ubuntu's `universe` component when needed.
+1. Before changing SSH, the wizard downloads the APT packages needed for the upgrade and installation. When 3x-ui is selected, it also verifies the pinned 3x-ui commit and checks the Xray download. If Speedtest was selected, it downloads the Ookla package and verifies its SHA-256. On Debian 11, if `bullseye-security` packages are unavailable, it verifies the signed packages can be downloaded from the official Debian archive before switching the affected source. It installs system Python and enables Ubuntu's `universe` component when needed.
 2. The wizard creates a separate Ed25519 key pair on the PC for each VPS. On the server it sets up `root` and the chosen unprivileged user with separate 36-character passwords. It installs the public key for the chosen user. Once access is verified, it disables shell access for the cloud image's default account.
 3. It saves SSH, UFW and the managed nftables table, and allows the new SSH port in UFW even if UFW is currently inactive. It verifies login from the PC on the new port, disables password and root SSH login, then checks key-based login. It accounts for the unit that will bind the port at the next boot, including an enabled but currently inactive `ssh.socket`. It checks the port again after package upgrades and before rebooting.
 4. UFW and nftables allow external traffic to SSH and published VPN ports on IPv4 and IPv6. The rules run before Docker forwards traffic and are loaded before Docker starts. They preserve required ICMP traffic and DHCP replies. The PC makes a fresh SSH connection after applying the rules and cancels rollback only after it succeeds. Before cutover the wizard reads the effective `MANAGE_BUILTINS` setting from `/etc/default/ufw` and `/etc/ufw/ufw.conf` and stops if it is `yes`. It prevents `nftables.service` from restarting or reloading the rules while it waits for background APT and completes its package operations.
-5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After upgrading packages it reboots the VPS, waits up to eight minutes for SSH and verifies that the boot ID changed. If selected, Speedtest is installed and its version checked after the required packages and Docker.
+5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After upgrading packages it reboots the VPS, waits up to eight minutes for SSH and verifies that the boot ID changed. If selected, Speedtest is installed and its version checked after the required packages.
 
 ### Panel, database and ports
+
+Base setup opens only the managed SSH port. Selecting 3x-ui adds the following components and checks.
 
 - The wizard selects Docker Engine **28.0.0+**, Buildx and a compatible Compose. It prefers `docker compose` and also supports standalone `docker-compose` version 2 or later. Packages come from the distribution or Docker's signed repository for the same OS release. The chosen command is recorded in the log. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 - The Ubuntu 20.04 `focal` archive includes Docker CE **28.1.1**. [Docker Focal archive](https://download.docker.com/linux/ubuntu/dists/focal/pool/stable/amd64/) · [Supported Ubuntu versions](https://docs.docker.com/engine/install/ubuntu/)
@@ -253,7 +279,7 @@ The command preserves the panel's DNS settings and routing strategy. With the de
 
 ### Brute-force protection and logs
 
-Fail2ban blocks an SSH source address for ten hours after three failures within ten minutes. The `setup-vps-auth` rule counts recognizable authentication failures on direct TCP connections where the client's source IP is visible. Five failures from one address in ten minutes block that address from all managed VPN ports for 30 minutes.
+Fail2ban blocks an SSH source address for ten hours after three failures within ten minutes. With 3x-ui installed, the `setup-vps-auth` rule counts recognizable authentication failures on direct TCP connections where the client's source IP is visible. Five failures from one address in ten minutes block that address from all managed VPN ports for 30 minutes.
 
 The rule recognizes unknown Trojan credentials without fallback, unknown VLESS UUIDs logged by Xray, and incorrect SOCKS5 usernames or passwords. It does not count REALITY failures before UUID validation, VMess or WireGuard. For traffic behind a proxy or CDN, configure protection where the source IP is visible. A ban on a shared public address affects everyone using that address.
 
@@ -263,8 +289,8 @@ Xray logs under `/root/3x-ui/logs` contain client IPs and may contain destinatio
 
 | Location | Contents |
 | --- | --- |
-| `%USERPROFILE%\.ssh\config` | SSH aliases, key paths and panel port forwarding. The wizard follows `Include` files. New desktop profiles use `StrictHostKeyChecking yes` and `ForwardAgent no`. Console-created aliases use `StrictHostKeyChecking no` and `ForwardAgent yes`. |
+| `%USERPROFILE%\.ssh\config` | SSH aliases, key paths and any application port forwards. The wizard follows `Include` files. New desktop profiles use `StrictHostKeyChecking yes` and `ForwardAgent no`. Console-created aliases use `StrictHostKeyChecking no` and `ForwardAgent yes`. |
 | `%USERPROFILE%\.ssh\vps-setup\instances\<installation ID>\` | The `ssh_<alias>` private key, its `.pub` public key and the `known_hosts` file. |
-| `%USERPROFILE%\.ssh\vps-setup\<alias>.state` | Installation state and saved login details, encrypted with Windows DPAPI for the current account. |
+| `%USERPROFILE%\.ssh\vps-setup\<alias>.state` | Application selections, base and application verification state, and saved login details, encrypted with Windows DPAPI for the current account. |
 | `%USERPROFILE%\.ssh\vps-setup\logs\` | One log per run with stages, timestamps and errors. The wizard masks generated passwords. |
 | `%USERPROFILE%\.ssh\vps-setup\rollback\` | Local rollback archives containing the alias block managed by the wizard, the installation's keys, its host key file and saved state. |

@@ -467,10 +467,12 @@ def vpn_ports(roles, path):
     return result
 
 
-def nft_rules(ssh, ports):
+def nft_rules(ssh, ports, *, containers=True):
     # Conntrack runs at -200 and Docker DNAT at -100. A separate FORWARD
     # hook rejects direct routes to containers even on an allowed port.
     inside = f'    iifname {{ "lo", "docker0", "{BRIDGE}" }} accept'
+    if not containers:
+        inside = '    iifname "lo" accept'
     replies = "    ct direction reply ct state { established, related } accept"
     rules = [
         "add table inet setup_vps",
@@ -509,7 +511,7 @@ def nft_rules(ssh, ports):
     return "\n".join([*rules, "  }", "}", ""])
 
 
-def ufw_rules(original, prefix, ssh, ports):
+def ufw_rules(original, prefix, ssh, ports, *, containers=True):
     if START in original or END in original:
         if original.count(START) != 1 or original.count(END) != 1:
             raise ValueError(tr(
@@ -534,9 +536,10 @@ def ufw_rules(original, prefix, ssh, ports):
         f"-A {prefix}-after-input -p {proto} --dport {port} -j ACCEPT"
         for port, proto in sorted(ports | {(ssh, "tcp")})
     ]
-    for bridge in ("docker0", BRIDGE):
-        rules.append(f"-A {prefix}-after-forward -i {bridge} -j ACCEPT")
-    rules.append(f"-A {prefix}-after-forward -o {BRIDGE} -j ACCEPT")
+    if containers:
+        for bridge in ("docker0", BRIDGE):
+            rules.append(f"-A {prefix}-after-forward -i {bridge} -j ACCEPT")
+        rules.append(f"-A {prefix}-after-forward -o {BRIDGE} -j ACCEPT")
     return original[:end] + START + "\n".join(rules) + "\n" + END + original[end:]
 
 
@@ -549,11 +552,11 @@ def live_rules():
     return run("nft", "-n", "-s", "list", "table", "inet", "setup_vps")
 
 
-def verify(ssh, ports):
+def verify(ssh, ports, *, containers=True):
     for service in ("ufw.service", "setup-vps-ingress.service"):
         run("systemctl", "is-enabled", "--quiet", service)
         run("systemctl", "is-active", "--quiet", service)
-    if CONFIG.read_text() != nft_rules(ssh, ports) or live_rules() != SNAPSHOT.read_text():
+    if CONFIG.read_text() != nft_rules(ssh, ports, containers=containers) or live_rules() != SNAPSHOT.read_text():
         raise RuntimeError(tr(
             "Активные правила nftables отличаются от сохранённого списка портов",
             "The active nftables rules differ from the saved port list",
@@ -575,7 +578,7 @@ def verify(ssh, ports):
         ))
     for path, prefix in ufw_files():
         original = path.read_text()
-        if original != ufw_rules(original, prefix, ssh, ports):
+        if original != ufw_rules(original, prefix, ssh, ports, containers=containers):
             raise RuntimeError(tr(
                 "Правила UFW отличаются от списка портов: ",
                 "The UFW rules differ from the port list: ",
@@ -598,16 +601,16 @@ def verify(ssh, ports):
             )
 
 
-def apply(ssh, ports, install):
+def apply(ssh, ports, install, *, containers=True):
     ufw_settings()
-    contents = nft_rules(ssh, ports)
+    contents = nft_rules(ssh, ports, containers=containers)
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.
     run("nft", "-f", "-", data=contents)
     replace(CONFIG, contents)
     replace(SNAPSHOT, live_rules())
     for path, prefix in ufw_files():
-        replace(path, ufw_rules(path.read_text(), prefix, ssh, ports), path.stat().st_mode & 0o777)
+        replace(path, ufw_rules(path.read_text(), prefix, ssh, ports, containers=containers), path.stat().st_mode & 0o777)
     if install:
         defaults = Path("/etc/default/ufw")
         original = defaults.read_text()
@@ -628,7 +631,7 @@ def apply(ssh, ports, install):
         run("ufw", "--force", "enable")
         run("systemctl", "enable", "--now", "setup-vps-ingress.service", "ufw.service")
     run("ufw", "reload")
-    verify(ssh, ports)
+    verify(ssh, ports, containers=containers)
 
 
 def main(action, folder=None):
@@ -652,13 +655,14 @@ def main(action, folder=None):
     ssh = roles["ssh"]
     if type(ssh) is not int or not 1 <= ssh <= 65535:
         raise ValueError(tr("Некорректный SSH-порт", "Invalid SSH port"))
-    ports = vpn_ports(roles, PUBLISHED)
+    containers = "panel" in roles
+    ports = vpn_ports(roles, PUBLISHED) if containers else set()
     if action == "--verify":
-        verify(ssh, ports)
+        verify(ssh, ports, containers=containers)
     elif action in ("--install", "--sync"):
         if action == "--install" and CONFIG.is_file() and SNAPSHOT.is_file():
             try:
-                verify(ssh, ports)
+                verify(ssh, ports, containers=containers)
                 return
             except (OSError, RuntimeError, subprocess.CalledProcessError):
                 print(
@@ -667,7 +671,7 @@ def main(action, folder=None):
                         "Applying the saved port list and restoring the firewall.",
                     ), file=sys.stderr
                 )
-        apply(ssh, ports, action == "--install")
+        apply(ssh, ports, action == "--install", containers=containers)
     else:
         raise ValueError(tr(
             "Ожидается --install, --sync или --verify",

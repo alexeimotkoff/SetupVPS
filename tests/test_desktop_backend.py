@@ -38,6 +38,12 @@ if 'SETUPVPS-TOOLS-READY' in remote:
     hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in request['tools'].items()}
     print('SETUPVPS ' + json.dumps({'tools_before': dict.fromkeys(hashes)}))
     print('SETUPVPS ' + json.dumps({'tools_after': hashes}))
+elif 'SETUPVPS-SSH' in remote:
+    if mode == 'base':
+        print('SETUPVPS-SSH ' + installation, flush=True)
+        sys.stdin.buffer.read()
+    else:
+        print('SETUPVPS-SSH invalid', flush=True)
 elif 'SETUPVPS-TUNNEL' in remote:
     if mode != 'failed-panel':
         print('SETUPVPS-TUNNEL', flush=True)
@@ -177,6 +183,44 @@ class DesktopBackendTests(unittest.TestCase):
                     self.assertIn(state["root"], copied)
                     self.assertIn(state["user_password"], copied)
         self.assertFalse((self.store / "logs").exists())
+
+    def test_interrupted_legacy_installation_keeps_saved_recovery_credentials(self):
+        state = dict(self.state, alias="demo", verified=False)
+        values = [value for _, value, _ in self.backend.credentials(state)]
+        self.assertIn("db-demo", values)
+        self.assertIn("http://127.0.0.1:23115/desk/", values)
+
+    def test_base_connection_verifies_identity_without_probing_tools_or_forwarding(self):
+        profiles.save_state(self.store / "demo.state", dict(self.state, apps=[], base_verified=True))
+        with self.transport(mode="base") as (requests, processes, commands, _):
+            self.assertIsNone(self.backend.connect("demo", lambda _: None))
+            self.assertTrue(self.backend.is_connected("demo"))
+            self.assertIsNone(self.backend.connect("demo", lambda _: None))
+            self.assertEqual(len(processes), 1)
+            self.assertNotIn("-L", commands[0])
+            self.assertIn("/etc/setup-vps-install-id", commands[0][-1])
+            self.assertEqual(requests, [])
+            profile = self.backend.profile("demo")
+            values = [value for _, value, _ in self.backend.credentials(profile)]
+            self.assertNotIn("db-demo", values)
+            self.assertNotIn("xui", values)
+            self.assertNotIn("24443", values)
+            self.assertIn("12221", values)
+        with self.transport(mode="wrong-install"):
+            with self.assertRaises(ValueError):
+                self.backend.connect("demo", lambda _: None)
+
+    def test_external_addition_reconnects_with_management_on_the_same_installation(self):
+        path = self.store / "demo.state"
+        base = dict(self.state, apps=[], base_verified=True)
+        profiles.save_state(path, base)
+        with self.transport(mode="base") as (requests, processes, _, _):
+            self.backend.connect("demo", lambda _: None)
+            profiles.save_state(path, dict(base, apps=["3x-ui"], app_status={"3x-ui": "verified"}))
+            self.assertFalse(self.backend.is_connected("demo"))
+            self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
+            self.assertEqual(len(processes), 2)
+            self.assertEqual([request["request"]["action"] for request in requests], ["snapshot"])
 
     def test_management_language_is_signed_per_request_and_does_not_reconnect(self):
         with self.transport() as (requests, processes, _, _):

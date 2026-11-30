@@ -48,7 +48,7 @@ class ConsoleLanguageTests(unittest.TestCase):
 
     def test_language_flag_alone_starts_the_english_wizard_without_language_prompt(self):
         prompts = self.wizard(["--lang", "en"], ["192.0.2.9", "demo", "", "", "", ""], "ru")
-        self.assertEqual(len(prompts), 6)
+        self.assertEqual(len(prompts), 5)
         self.assertNotRegex(" ".join(prompts), r"[А-Яа-яЁё]")
         self.assertIn("IP", prompts[0])
 

@@ -16,6 +16,7 @@ import unicodedata
 import uuid
 from pathlib import Path
 
+from .applications import app_forwards, installed_apps, planned_apps
 from .server.setup_i18n import tr
 
 
@@ -38,8 +39,8 @@ def validate_username(name):
     if not isinstance(name, str) or not LOGIN.fullmatch(name) or name == "root":
         raise ValueError(
             tr(
-                "Имя пользователя ОС и 3x-ui: до 32 символов a–z, 0–9, _ и -, первый символ — буква или _. Имя root зарезервировано.",
-                "Use up to 32 characters for the OS and 3x-ui username: a–z, 0–9, _ or -. Start with a letter or _. The name root is reserved.",
+                "Имя пользователя ОС: до 32 символов a–z, 0–9, _ и -, первый символ — буква или _. Имя root зарезервировано.",
+                "Use up to 32 characters for the OS username: a–z, 0–9, _ or -. Start with a letter or _. The name root is reserved.",
             )
         )
     return name
@@ -270,6 +271,10 @@ def alias_block(alias, host, key, ports, state):
     username = validate_username(state["username"])
     trust = trust_option(key, state)
     pin = f"    UserKnownHostsFile {trust}\n    UpdateHostKeys no\n" if trust else ""
+    forwards = "".join(
+        f"    LocalForward {forward_directive(state, local, remote)}\n"
+        for local, remote in app_forwards(ports, connection_apps(state))
+    )
     if uses_reference_options(state):
         options = "".join(
             "    " + option.replace("=", " ", 1) + "\n" for option in alias_ssh_options(state)
@@ -278,14 +283,14 @@ def alias_block(alias, host, key, ports, state):
             f"# SetupVPS {alias}\nHost {alias}\n    HostName {host}\n    User {username}\n"
             f"    Port {ports['ssh']}\n    IdentityFile ~/.ssh/{key}\n"
             f"{options}{pin}    BatchMode yes\n    GatewayPorts no\n    ExitOnForwardFailure yes\n"
-            f"    LocalForward {ports['local']} 127.0.0.1:{ports['panel']}\nHost *\n# End SetupVPS {alias}\n"
+            f"{forwards}Host *\n# End SetupVPS {alias}\n"
         )
     return (
         f"# SetupVPS {alias}\nHost {alias}\n    HostName {host}\n    User {username}\n"
         f"    Port {ports['ssh']}\n    IdentityFile ~/.ssh/{key}\n    IdentitiesOnly yes\n"
         "    PreferredAuthentications publickey\n    ForwardAgent no\n    StrictHostKeyChecking yes\n"
         f"{pin}"
-        f"    LocalForward 127.0.0.1:{ports['local']} 127.0.0.1:{ports['panel']}\n"
+        f"{forwards}"
         "    ExitOnForwardFailure yes\n    ServerAliveInterval 60\n"
         + ("Host *\n" if trust else "")
         + f"# End SetupVPS {alias}\n"
@@ -449,3 +454,33 @@ def split_managed_block(raw, alias, state):
             ).format(alias)
         )
     return b"".join(lines[:first] + lines[last:]), section
+
+
+def forward_directive(state, local, remote):
+    bind = str(local) if uses_reference_options(state) else f"127.0.0.1:{local}"
+    return f"{bind} 127.0.0.1:{remote}"
+
+
+def connection_apps(state):
+    return installed_apps(state) if state.get("base_verified") else planned_apps(state)
+
+
+def merge_application_forwards(original, alias, state, app_ids):
+    _, section = split_managed_block(original, alias, state)
+    if not section:
+        raise ValueError(tr("В SSH-конфиге нет управляемого блока {}.",
+                            "The SSH config has no managed section for {}.").format(alias))
+    lines = section.splitlines(keepends=True)
+    boundary = b"host *" if uses_reference_options(state) else b"exitonforwardfailure yes"
+    index = next((i for i, line in enumerate(lines) if line.strip().lower() == boundary), len(lines) - 1)
+    newline = b"\r\n" if lines[index].endswith(b"\r\n") else b"\n"
+    forwards = []
+    for local, remote in app_forwards(state["ports"], app_ids):
+        directive = forward_directive(state, local, remote)
+        line = f"LocalForward {directive}".encode()
+        if not any(item.strip() == line for item in lines):
+            forwards.append(b"    " + line + newline)
+    if not forwards:
+        return original
+    updated = b"".join([*lines[:index], *forwards, *lines[index:]])
+    return original.replace(section, updated, 1)

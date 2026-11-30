@@ -5,6 +5,7 @@ import contextlib
 import errno
 import hashlib
 import hmac
+import importlib
 import ipaddress
 import json
 import mmap
@@ -12,10 +13,8 @@ import os
 import re
 import secrets
 import select
-import selectors
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -23,16 +22,14 @@ import tempfile
 import time
 import traceback
 import uuid
-from collections import deque
 from functools import partial
 from http.client import IncompleteRead
 from pathlib import Path
+from types import ModuleType
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote
 from urllib.request import (
-    ProxyHandler,
     Request,
-    build_opener,
     urlopen,
 )
 
@@ -109,6 +106,7 @@ SERVER_ASSETS = {
     "vpn_security/setup-vps-xray-logrotate.service": "/etc/systemd/system/setup-vps-xray-logrotate.service",
     "vpn_security/setup-vps-xray-logrotate.timer": "/etc/systemd/system/setup-vps-xray-logrotate.timer",
 }
+BASE_ASSETS = ("ingress.py", "vpn_security/setup-vps-ingress.service", "vpn_security/sshd.conf")
 XRAY_LOG = {
     "access": "/var/log/x-ui/access.log",
     "error": "/var/log/x-ui/error.log",
@@ -343,22 +341,31 @@ SuccessExitStatus=1
     command("systemctl", "is-active", "--quiet", "setup-vps-desktop.socket", timeout=15)
 
 
-def install_server_assets(assets, ports, *, system_root=Path("/")):
-    if set(assets) != set(SERVER_ASSETS) or not all(
-        isinstance(body, str) and body.strip() for body in assets.values()
+def install_server_assets(assets, ports, *, system_root=Path("/"), defer_publication=False):
+    with_panel = "inbound" in ports
+    required = SERVER_ASSETS if with_panel else BASE_ASSETS
+    if not set(required) <= set(assets) <= set(SERVER_ASSETS) or not all(
+        isinstance(assets[name], str) and assets[name].strip() for name in required
     ):
         raise ValueError(tr(
             "Неполный комплект файлов для управления портами и Fail2ban",
             "The files for port management and Fail2ban are incomplete",
         ))
-    PROJECT.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name, destination in SERVER_ASSETS.items():
+    if with_panel:
+        PROJECT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in required:
+        destination = SERVER_ASSETS[name]
         path = (
             (system_root / destination[1:])
             if destination.startswith("/")
             else PROJECT / destination
         )
-        atomic(path, assets[name], 0o644)
+        content = assets[name]
+        if not with_panel and name.endswith("setup-vps-ingress.service"):
+            content = content.replace(" docker.service", "")
+        atomic(path, content, 0o644)
+    if not with_panel:
+        return
     for name, module in TOOL_COMMANDS.items():
         atomic(system_root / "usr/local/sbin" / name, tool_wrapper(module), 0o755)
     for name in ("logs", "fail2ban-db", "security/ports"):
@@ -370,7 +377,12 @@ def install_server_assets(assets, ports, *, system_root=Path("/")):
         os.close(fd)
     port_file = PROJECT / "security/ports/published"
     if not port_file.exists():
-        atomic(port_file, f"{ports['inbound']}/tcp\n")
+        entry = f"{ports['inbound']}/tcp\n"
+        if defer_publication:
+            # Persist the intention first so a killed installer never mistakes an empty list
+            # for an operator who removed the first inbound after installation.
+            atomic(DATA / "initial-publication", entry)
+        atomic(port_file, "" if defer_publication else entry)
 
 
 # Every entry point resolves the release once. Its imports use the same immutable directory.
@@ -618,43 +630,78 @@ def compose(*args, **kwargs):
     return command(*compose_args(*args), label=" ".join((*COMPOSE_CLI, args[0])), **kwargs)
 
 
-def valid_server_ports(ports, initial):
+def port_roles(apps, registry=None):
+    if registry is None:
+        registry = payload_module("applications", None)
+    roles = ["ssh"]
+    for app_id in apps:
+        for role in registry.APPLICATIONS[app_id].ports:
+            if role in roles:
+                raise ValueError(tr("Роль порта уже выбрана: ", "Duplicate port role: ") + role)
+            roles.append(role)
+    return roles
+
+
+def valid_server_ports(ports, initial, apps=("3x-ui",), *, roles=None):
+    roles = port_roles(apps) if roles is None else roles
     return (
-        isinstance(ports, dict)
-        and ports.keys() == {"ssh", "panel", "inbound"}
+        isinstance(ports, dict) and ports.keys() == set(roles)
         and all(type(port) is int and 1 <= port <= 65535 for port in ports.values())
-        and min(ports["ssh"], ports["panel"]) >= 10001
-        and len(set(ports.values())) == 3
-        and initial not in ports.values()
-        and ports["inbound"] != SUBSCRIPTION_PORT
+        and "ssh" in ports and ports["ssh"] >= 10001 and ports.get("panel", 10001) >= 10001
+        and len(set(ports.values())) == len(roles) and initial not in ports.values()
+        and ports.get("inbound") != SUBSCRIPTION_PORT
     )
 
 
-def assigned_ports(path, initial, vpn_port=None):
+def local_docker():
+    os.environ.pop("DOCKER_CONTEXT", None)
+    os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+
+
+def docker_reserved_ports():
+    local_docker()
+    if not shutil.which("docker") or command("systemctl", "is-active", "--quiet", "docker.service",
+                                             check=False, quiet=True):
+        return set()
+    containers = command("docker", "ps", "-q", capture=True).splitlines()
+    reserved = set()
+    for start in range(0, len(containers), 100):
+        rows = command("docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}",
+                       *containers[start:start + 100], capture=True)
+        for row in rows.splitlines():
+            for key, bindings in (json.loads(row) or {}).items():
+                if key.endswith("/tcp"):
+                    reserved.update(int(mapping["HostPort"]) for mapping in bindings or [])
+    return reserved
+
+
+def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=False, roles=None, save=True):
+    roles = port_roles(apps) if roles is None else roles
+    ports = {}
     if path.exists():
         ports = json.loads(path.read_text())
-        if not valid_server_ports(ports, initial):
+        if valid_server_ports(ports, initial, roles=roles):
+            if vpn_port is not None and ports.get("inbound") != vpn_port:
+                raise ValueError(tr("Порт VPN отличается от сохранённого.",
+                                    "The VPN port differs from the saved port."))
+            return ports
+        if not (extend and isinstance(ports, dict) and set(ports) < set(roles)
+                and valid_server_ports(ports, initial, roles=ports.keys())):
             raise ValueError(tr("Некорректная сохранённая конфигурация портов", "Invalid saved port configuration"))
-        if vpn_port is not None and ports["inbound"] != vpn_port:
-            raise ValueError(tr(
-                "На VPS уже сохранён порт VPN {inbound}/tcp.",
-                "VPN port {inbound}/tcp was already saved on the VPS.",
-            ).format(inbound=ports['inbound']))
-        return ports
-    if vpn_port == SUBSCRIPTION_PORT:
-        raise ValueError(tr(
-            "{vpn_port}/tcp уже используется для подписок 3x-ui.",
-            "3x-ui subscriptions already use {vpn_port}/tcp.",
-        ).format(vpn_port=vpn_port))
-    # Prefer ports below the Linux ephemeral range. Reject existing IPv4 or IPv6 listeners.
-    ports = {}
-    for role in ("inbound", "ssh", "panel"):
+    if vpn_port is not None and ("inbound" not in roles or type(vpn_port) is not int or vpn_port == SUBSCRIPTION_PORT):
+        raise ValueError(tr("Недопустимый порт VPN.", "Invalid VPN port."))
+    reserved = docker_reserved_ports() if len(roles) > 1 else set()
+    # Reserve explicit ports before allocating any random ones.
+    allocation_order = sorted(roles, key=lambda role: role != "inbound")
+    for role in allocation_order:
+        if role in ports:
+            continue
         fixed = role == "inbound" and vpn_port is not None
         candidates = (
             (vpn_port,) if fixed else (10001 + secrets.randbelow(21999) for _ in range(256))
         )
         for port in candidates:
-            if not 1 <= port <= 65535 or port == initial or port in ports.values():
+            if not 1 <= port <= 65535 or port == initial or port in ports.values() or port in reserved:
                 continue
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -680,6 +727,7 @@ def assigned_ports(path, initial, vpn_port=None):
             break
         else:
             if fixed:
+                event(port_rejected={"app": "3x-ui", "role": role, "port": vpn_port})
                 raise ValueError(tr(
                     "Не удалось занять порт VPN {vpn_port}/tcp.",
                     "Could not reserve VPN port {vpn_port}/tcp.",
@@ -687,8 +735,9 @@ def assigned_ports(path, initial, vpn_port=None):
             raise RuntimeError(tr(
                 "Не удалось выделить свободный TCP-порт для {role}",
                 "Cannot allocate a free TCP port for {role}",
-            ).format(role={"inbound": "VPN", "ssh": "SSH", "panel": tr("панели", "the panel")}[role]))
-    atomic(path, json.dumps(ports))
+            ).format(role={"inbound": "VPN", "ssh": "SSH", "panel": tr("панели", "the panel")}.get(role, role)))
+    if save:
+        atomic(path, json.dumps(ports))
     return ports
 
 
@@ -716,47 +765,6 @@ def normalize_panel_path(path):
 
 def saved_panel_path(state):
     return normalize_panel_path(state.get("panel_path"))
-
-
-def panel_settings(port, base_path):
-    return {
-        "webListen": "0.0.0.0",
-        "webDomain": "127.0.0.1",
-        "webPort": port,
-        "webBasePath": base_path,
-        "sessionMaxAge": 360,
-        "trustedProxyCIDRs": "127.0.0.1/32,::1/128",
-        "panelOutbound": "",
-        "pageSize": 25,
-        "restartXrayOnClientDisable": True,
-        "subEnable": True,
-        "subPort": SUBSCRIPTION_PORT,
-    }
-
-
-def configure_panel(panel, port, base_path):
-    desired = panel_settings(port, base_path)
-    settings = panel.request("panel/api/setting/all", {})
-    if any(settings.get(k) != v for k, v in desired.items()):
-        settings.update(desired)
-        panel.request("panel/api/setting/update", settings)
-        return True
-    return False
-
-
-def configure_access_log(panel):
-    response = panel.request("panel/api/xray/", {})
-    settings = json.loads(response) if isinstance(response, str) else response
-    template = settings["xraySetting"]
-    log = template.setdefault("log", {})
-    if all(log.get(key, "") == value for key, value in XRAY_LOG.items()):
-        return
-    log.update(XRAY_LOG)
-    panel.request(
-        "panel/api/xray/update",
-        {"xraySetting": json.dumps(template), "outboundTestUrl": settings["outboundTestUrl"]},
-        form=True,
-    )
 
 
 SWAP_SIZE = 2 * 1024**3
@@ -1998,9 +2006,8 @@ def engine_version():
 
 
 def select_docker_packages(distro, suite, arch, template, *, start_service):
-    os.environ.pop("DOCKER_CONTEXT", None)
-    host = "unix:///var/run/docker.sock"
-    os.environ["DOCKER_HOST"] = host
+    local_docker()
+    host = os.environ["DOCKER_HOST"]
     binary = shutil.which("docker")
     engine = ""
     running = False
@@ -2112,11 +2119,18 @@ HOST_PACKAGES = (
 )
 
 
-def preflight_os_packages(distro, suite, arch=None, template=None):
+BASE_PACKAGES = ("ca-certificates", "openssh-server", "iproute2", "iptables", "ufw", "nftables",
+                 "fail2ban", "python3-systemd")
+
+APP_PACKAGES = tuple(p for p in HOST_PACKAGES if p not in BASE_PACKAGES)
+
+
+def preflight_os_packages(distro, suite, arch=None, template=None, *, base_only=False, app_only=False):
     """Download the OS upgrade and install plan while the provider's SSH login still works."""
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     preflight_apt(distro, suite)
-    if distro == "ubuntu" and not all(apt_candidate(p) for p in ("fail2ban", "qrencode")):
+    universe = ("fail2ban",) if base_only else ("fail2ban", "qrencode")
+    if distro == "ubuntu" and not all(apt_candidate(p) for p in universe):
         event(progress=tr(
             "Подключение компонента universe в настроенных источниках Ubuntu",
             "Enabling the universe component in the configured Ubuntu sources",
@@ -2125,12 +2139,17 @@ def preflight_os_packages(distro, suite, arch=None, template=None):
             install_before_ssh("software-properties-common")
         command("add-apt-repository", "-y", "-n", "universe")
         update_apt_indexes()
-        missing = [p for p in ("fail2ban", "qrencode") if not apt_candidate(p)]
+        missing = [p for p in universe if not apt_candidate(p)]
         if missing:
             raise RuntimeError(tr(
                 "В источниках Ubuntu {suite} нет пакетов universe: {packages}",
                 "The Ubuntu {suite} sources are missing these universe packages: {packages}",
             ).format(suite=suite, packages=', '.join(missing)))
+
+    if base_only:
+        preflight_apt(distro, suite, *OS_UPGRADE)
+        preflight_apt(distro, suite, "--no-remove", "install", *BASE_PACKAGES)
+        return
 
     if arch is None:
         arch = command("dpkg", "--print-architecture", capture=True)
@@ -2140,35 +2159,39 @@ def preflight_os_packages(distro, suite, arch=None, template=None):
             "Ubuntu 20.04 использует архивный Docker CE {version} для focal.",
             "Ubuntu 20.04 uses the archived Docker CE {version} for focal.",
         ).format(version=apt_candidate('docker-ce')))
-    plan = command("apt-get", "-s", "install", *HOST_PACKAGES, *selected, capture=True)
+    host_packages = APP_PACKAGES if app_only else HOST_PACKAGES
+    plan = command("apt-get", "-s", "install", *host_packages, *selected, capture=True)
     removed = check_docker_replacements(plan, selected, engine)
-    event(progress=tr(
-        "Загрузка пакетов для обновления ОС до изменения SSH",
-        "Downloading OS upgrade packages before changing SSH",
-    ))
-    preflight_apt(distro, suite, *OS_UPGRADE)
+    if not app_only:
+        event(progress=tr(
+            "Загрузка пакетов для обновления ОС до изменения SSH",
+            "Downloading OS upgrade packages before changing SSH",
+        ))
+        preflight_apt(distro, suite, *OS_UPGRADE)
     event(progress=tr(
         "Загрузка пакетов для установки Docker и служб VPS",
         "Downloading packages for Docker and VPS services",
     ))
-    preflight_apt(distro, suite, *([] if removed else ["--no-remove"]), "install", *HOST_PACKAGES, *selected)
+    preflight_apt(distro, suite, *([] if removed else ["--no-remove"]), "install", *host_packages, *selected)
     for package in selected:
         if package in ("docker-ce", "docker.io"):
             return major_version(apt_candidate(package)) >= 29
 
 
-def packages(distro, suite, arch, template, *, speedtest=False):
+def packages(distro, suite, arch, template, *, speedtest=False, base_only=False, app_only=False):
     global COMPOSE_CLI
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     update_apt_indexes("-q")
-    change_packages(
-        "-yq",
-        "--no-remove",
-        "-o",
-        "Dpkg::Options::=--force-confold",
-        "install",
-        *HOST_PACKAGES,
-    )
+    host_packages = BASE_PACKAGES if base_only else HOST_PACKAGES
+    if app_only:
+        host_packages = tuple(name for name in APP_PACKAGES if not installed(name))
+    if host_packages:
+        change_packages("-yq", "--no-remove", "-o", "Dpkg::Options::=--force-confold",
+                        "install", *host_packages)
+    if base_only:
+        if speedtest:
+            install_optional_speedtest(arch)
+        return
     selected, engine, cli = select_docker_packages(distro, suite, arch, template, start_service=True)
     install_docker_packages(selected, engine)
     command("systemctl", "enable", "--now", "docker")
@@ -2213,533 +2236,14 @@ INGRESS_BRIDGE = "svps3xui0"
 MIGRATED_NETWORK = "3x-ui_ingress"
 
 
-def stack_bridge():
-    model = json.loads(compose("config", "--format", "json", capture=True))
-    services = model["services"]
-    networks = set(services["3xui"].get("networks") or ())
-    if len(networks) != 1 or set(services["postgres"].get("networks") or ()) != networks:
-        raise RuntimeError(tr(
-            "Для панели и PostgreSQL требуется общая сеть моста {bridge}.",
-            "The panel and PostgreSQL require the shared bridge network {bridge}.",
-        ).format(bridge=INGRESS_BRIDGE))
-    key = networks.pop()
-    return key, model["networks"][key]
-
-
-def prepare_stack_bridge(path):
-    key, network = stack_bridge()
-    interface = (network.get("driver_opts") or {}).get(BRIDGE_OPTION)
-    if network.get("driver", "bridge") == "bridge" and interface == INGRESS_BRIDGE:
-        return network.get("name") == MIGRATED_NETWORK
-    original = path.read_text()
-    if (key != "default" or network.get("name") != "3x-ui_default" or network.get("ipam")
-            or set(network) - {"name", "driver", "ipam"}
-            or network.get("driver", "bridge") != "bridge" or "# END SetupVPS VPN ports" not in original
-            or re.search(r"(?m)^(?:['\"]?networks['\"]?\s*:|\.\.\.)", original)):
-        raise RuntimeError(tr(
-            "Для VPN нужен Docker bridge {bridge}. Проверьте networks в {path}.",
-            "The VPN requires Docker bridge {bridge}. Check the networks section in {path}.",
-        ).format(bridge=INGRESS_BRIDGE, path=path))
-    # The first installer used Docker's implicit default network. Network driver options
-    # are immutable. Migrate services to a separate network without deleting the old one.
-    updated = (original.rstrip("\n") + "\n\nnetworks:\n  default:\n"
-               f"    name: {MIGRATED_NETWORK}\n    driver: bridge\n    driver_opts:\n"
-               f"      {BRIDGE_OPTION}: {INGRESS_BRIDGE}\n")
-    atomic(path, updated, path.stat().st_mode & 0o777)
-    try:
-        _, network = stack_bridge()
-        if (network.get("name") != MIGRATED_NETWORK
-                or network.get("driver_opts", {}).get(BRIDGE_OPTION) != INGRESS_BRIDGE):
-            raise RuntimeError(tr(
-                "Docker Compose не подтвердил мост {bridge}.",
-                "Docker Compose did not confirm bridge {bridge}.",
-            ).format(bridge=INGRESS_BRIDGE))
-    except BaseException:
-        if path.read_text() == updated:
-            atomic(path, original, path.stat().st_mode & 0o777)
-        raise
-    return True
-
-
-def uses_ingress_bridge(container):
-    networks = json.loads(command("docker", "inspect", "--format",
-                                  "{{json .NetworkSettings.Networks}}", container, capture=True)) or {}
-    if len(networks) != 1:
-        return False
-    name, details = next(iter(networks.items()))
-    network = json.loads(command("docker", "network", "inspect", "--format",
-                                 '{"Driver":{{json .Driver}},"Options":{{json .Options}}}',
-                                 details.get("NetworkID") or name, capture=True))
-    return network.get("Driver") == "bridge" and (network.get("Options") or {}).get(BRIDGE_OPTION) == INGRESS_BRIDGE
-
-
-def github_egress():
-    return tr(
-        "Для VPS только с IPv6 проверьте исходящий IPv4, DNS64/NAT64 или HTTPS-прокси. "
-        "Для сборки доступ к GitHub потребуется также из Docker.",
-        "On an IPv6-only VPS, check outbound IPv4, DNS64/NAT64 or an HTTPS proxy. "
-        "The build also needs access to GitHub from Docker.",
-    )
-
-
-def panel_source():
-    PROJECT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    src = PROJECT / "src"
-
-    def verify(path):
-        if command("git", "-C", path, "rev-parse", "HEAD", capture=True) != COMMIT:
-            raise RuntimeError(tr(
-                "Исходники в {path} отличаются от релиза {tag}. Проверьте версию установки",
-                "The source in {path} differs from release {tag}. Check the installation version",
-            ).format(path=path, tag=TAG))
-        if command("git", "-C", path, "diff", "--quiet", "HEAD", check=False):
-            raise RuntimeError(tr("Отслеживаемые исходные файлы 3x-ui изменены", "Tracked 3x-ui source files were modified"))
-
-    if not src.exists():
-        with tempfile.TemporaryDirectory(dir=PROJECT) as tmp:
-            def clone():
-                # A failed Git process may leave a partially populated directory.
-                checkout = Path(tempfile.mkdtemp(dir=tmp)) / "source"
-                command("git", "clone", "--quiet", "--branch", TAG, "--depth", "1",
-                        "https://github.com/MHSanaei/3x-ui.git", checkout, quiet=True)
-                return checkout
-
-            try:
-                checkout = retry_download(tr(
-                    "Загрузка исходников 3x-ui",
-                    "Downloading the 3x-ui source",
-                ), clone)
-            except RuntimeError as exc:
-                raise RuntimeError(tr(
-                    "Не удалось клонировать 3x-ui с github.com: {exc}. {advice}",
-                    "Could not clone 3x-ui from github.com: {exc}. {advice}",
-                ).format(exc=exc, advice=github_egress())) from exc
-            verify(checkout)
-            checkout.rename(src)
-    else:
-        verify(src)
-    return src
-
-
-def preflight_external_sources(arch, *, speedtest=True):
-    missing = [name for name in ("ca-certificates", "git") if not installed(name)]
-    if missing:
-        with apt_daily_session():
-            install_before_ssh(*missing)
-    if speedtest:
-        with optional_speedtest():
-            if not installed("speedtest"):
-                event(progress=tr(
-                    "Загрузка и проверка SHA-256 пакета Ookla Speedtest до изменения SSH",
-                    "Downloading and verifying the Ookla Speedtest package SHA-256 before changing SSH",
-                ))
-                speedtest_package(arch)
-    event(progress=tr(
-        "Загрузка и проверка исходников 3x-ui {tag} до изменения SSH",
-        "Downloading and verifying the 3x-ui {tag} source before changing SSH",
-    ).format(tag=TAG))
-    panel_source()
-    platform = {"amd64": "64", "arm64": "arm64-v8a"}[arch]
-    url = f"https://github.com/XTLS/Xray-core/releases/download/v{XRAY_VERSION}/Xray-linux-{platform}.zip"
-    try:
-        fetch_bytes(Request(url, headers={"Range": "bytes=0-0"}), 1, 30, tr(
-            "Загрузка Xray с github.com для {arch}",
-            "Downloading Xray from github.com for {arch}",
-        ).format(arch=arch))
-    except RuntimeError as exc:
-        raise RuntimeError(f"{exc}. {github_egress()}") from exc
-
-
-def panel_dockerfile(upstream):
-    upstream = upstream.replace(b"\r\n", b"\n")
-    npm = b"\nRUN npm ci\n"
-    go = b"RUN go build "
-    if upstream.count(npm) != 1 or upstream.count(go) != 1:
-        raise RuntimeError(tr("В закреплённом теге изменился сценарий сборки", "Unexpected build recipe in the pinned tag"))
-    # BuildKit owns the retry budget for all stages; reuse npm's verified cache on its second build.
-    install = b"\nRUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --fetch-retries=0\n"
-    return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")
-
-
-def stalled_build_layer(output, idle_seconds, tail=None):
-    # Only complete lines update a transfer. Reading chunks keeps a partial line from blocking the timer.
-    progress = re.compile(r"^(#\d+ sha256:[0-9a-f]{64})\s+([\d.]+[a-zA-Z]+) / ([\d.]+[a-zA-Z]+) (\d+(?:\.\d+)?)s\b")
-    layers = {}
-    last_download = time.monotonic()
-    output_deadline = last_download + idle_seconds
-    partial_line = b""
-    with selectors.DefaultSelector() as selector:
-        selector.register(output, selectors.EVENT_READ)
-        while True:
-            deadline, reason = output_deadline, tr(
-                "BuildKit перестал выводить сообщения",
-                "BuildKit stopped producing output",
-            )
-            for layer, (size, _, changed) in layers.items():
-                # BuildKit queues some layers at zero while another transfer makes progress.
-                since = max(changed, last_download) if size == "0B" else changed
-                if since + idle_seconds <= deadline:
-                    deadline, reason = since + idle_seconds, tr(
-                        "Остановилась загрузка слоя {layer}",
-                        "Download stalled for layer {layer}",
-                    ).format(layer=layer)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return reason
-            if not selector.select(remaining):
-                continue
-            chunk = output.buffer.read1(65536)
-            if not chunk:
-                if partial_line:
-                    line = partial_line.decode("utf8", errors="replace")
-                    print(line, file=sys.stderr, flush=True)
-                    if tail is not None:
-                        tail.append(line[-1600:])
-                return None
-            lines = (partial_line + chunk).split(b"\n")
-            partial_line = lines.pop()
-            for raw in lines:
-                line = raw.decode("utf8", errors="replace").rstrip("\r")
-                print(line, file=sys.stderr, flush=True)
-                if tail is not None:
-                    tail.append(line[-1600:])
-                now = time.monotonic()
-                # Give quiet compilation and layer exports more time than registry transfers.
-                output_deadline = now + BUILD_OUTPUT_TIMEOUT
-                match = progress.match(line)
-                if not match:
-                    finished = re.match(r"^(#\d+) (?:DONE|CACHED|CANCELED)\b", line)
-                    if finished:
-                        layers = {k: v for k, v in layers.items() if not k.startswith(finished[1] + " ")}
-                    continue
-                layer, received, total, elapsed = match.groups()
-                if line.endswith(" done") or (received != "0B" and received == total):
-                    layers.pop(layer, None)
-                    last_download = now
-                    continue
-                seconds = float(elapsed)
-                previous, first_elapsed, changed = layers.get(layer, (None, seconds, now))
-                if received != previous or seconds < first_elapsed or (received == "0B" and last_download > changed):
-                    layers[layer] = received, seconds, now
-                    if received != "0B":
-                        last_download = now
-                elif seconds - first_elapsed >= idle_seconds:
-                    return tr(
-                        "Остановилась загрузка слоя {layer}",
-                        "Download stalled for layer {layer}",
-                    ).format(layer=layer)
-
-
-def stop_image_build(process):
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=15)
-        # Compose can exit on TERM while a plugin in the same group is still downloading.
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-
-
-def build_panel_image(*, no_cache):
-    args = (*compose_project(COMPOSE_CLI, PROJECT, "3x-ui"), "build", *(["--no-cache"] if no_cache else []), "3xui")
-    for idle_seconds in (180, 600):
-        tail = deque(maxlen=40)
-        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding="utf-8", errors="replace", start_new_session=True,
-                              env=dict(os.environ, BUILDKIT_PROGRESS="plain")) as process:
-            try:
-                reason = stalled_build_layer(process.stdout, idle_seconds, tail)
-                if reason is None:
-                    try:
-                        code = process.wait(timeout=idle_seconds)
-                    except subprocess.TimeoutExpired:
-                        reason = tr(
-                            "Docker Compose закрыл поток вывода и не завершил сборку",
-                            "Docker Compose closed its output stream without finishing the build",
-                        )
-            except BaseException:
-                stop_image_build(process)
-                raise
-            if reason is None:
-                if not code:
-                    return
-                if not transient_transfer("\n".join(tail)):
-                    raise RuntimeError(tr(
-                        "Docker Compose не собрал 3x-ui (код {code})",
-                        "Docker Compose could not build 3x-ui (exit code {code})",
-                    ).format(code=code))
-                reason = tr(
-                    "Сетевая ошибка сборки Docker (код {code})",
-                    "Network error during the Docker build (exit code {code})",
-                ).format(code=code)
-            else:
-                stop_image_build(process)
-        if idle_seconds == 180:
-            wait_download_retry(reason)
-    raise RuntimeError(tr(
-        "Повторная сборка Docker остановлена. {reason}.",
-        "The Docker build retry stopped. {reason}.",
-    ).format(reason=reason))
-
-
-def panel_image_versions_match():
-    pattern = XRAY_VERSION.replace(".", "[.]")
-    probe = (f'if test "$(/app/x-ui -v)" = "{VERSION}" && '
-             f'/app/bin/xray-linux-* version | grep -q "^Xray {pattern} "; '
-             'then echo ok; else echo mismatch; fi')
-    result = command("docker", "run", "--rm", "--pull=never", "--network", "none",
-                     "--entrypoint", "/bin/sh", IMAGE, "-ec", probe, capture=True, quiet=True)
-    if result not in ("ok", "mismatch"):
-        raise RuntimeError(tr(
-            "Docker не вернул результат проверки версий 3x-ui и Xray",
-            "Docker did not return the 3x-ui and Xray version check results",
-        ))
-    return result == "ok"
-
-
-def build_stack(compose_yaml, state, ports):
-    built = DATA / "built"
-    incomplete = DATA / "incomplete-image"
-    verified = built.exists() and built.read_text() == COMMIT
-    pending = incomplete.exists() and incomplete.read_text() == COMMIT
-    local_image = (verified or pending) and bool(
-        command("docker", "image", "ls", "-q", IMAGE, capture=True, quiet=True)
-    )
-    no_cache = local_image and pending and not panel_image_versions_match()
-    needs_build = not local_image or no_cache
-    if needs_build:
-        preflight_build_resources()
-    event(phase="build", progress=tr(
-        "Проверка исходников 3x-ui {tag}", "Verifying the 3x-ui {tag} source",
-    ).format(tag=TAG))
-    src = panel_source()
-    atomic(PROJECT / "Dockerfile.setup", panel_dockerfile((src / "Dockerfile").read_bytes()))
-    compose_file = PROJECT / "compose.yaml"
-    if not compose_file.exists() or compose_file.read_text() == "name: 3x-ui\n" + compose_yaml:
-        atomic(compose_file, compose_yaml)
-    credentials = PROJECT / ".env"
-    env = f"POSTGRES_PASSWORD={state['db']}\nPANEL_PORT={ports['panel']}\nXRAY_PORT={ports['inbound']}\n"
-    if not credentials.exists():
-        atomic(credentials, env)
-    if credentials.read_text() != env:
-        raise RuntimeError(tr(
-            "Параметры развёртывания отличаются от сохранённых параметров установки",
-            "Deployment environment differs from the saved installation",
-        ))
-    event(progress=tr("Проверка конфигурации Docker Compose", "Validating the Docker Compose configuration"))
-    migrating = prepare_stack_bridge(compose_file)
-    if needs_build:
-        event(progress=tr(
-            "Сборка Docker-образа 3x-ui {tag}",
-            "Building the 3x-ui {tag} Docker image",
-        ).format(tag=TAG))
-        built.unlink(missing_ok=True)
-        build_panel_image(no_cache=no_cache)
-        # A completed build can be checked again if Docker or the installer stops here.
-        atomic(incomplete, COMMIT)
-        event(progress=tr("Проверка версий в собранном образе", "Checking versions in the built image"))
-        if not panel_image_versions_match():
-            raise RuntimeError(tr(
-                "Образ собран не полностью. Повторите установку, чтобы пересобрать его без кэша слоёв",
-                "The built image is incomplete. Run setup again to rebuild without cached layers",
-            ))
-    if needs_build or pending:
-        atomic(built, COMMIT)
-        incomplete.unlink(missing_ok=True)
-    event(progress=tr("Удаление временного swap после сборки", "Removing temporary swap after the build"))
-    remove_swap()
-    start_panel(state, ports, migrating=migrating)
-
-
-def wait_database():
-    container = compose("ps", "-q", "postgres", capture=True)
-    if not container:
-        raise RuntimeError(tr(
-            "После запуска Compose контейнер PostgreSQL не работает",
-            "The PostgreSQL container is not running after Compose startup",
-        ))
-    deadline = time.monotonic() + 180
-    while True:
-        status = command(
-            "docker",
-            "inspect",
-            "--format",
-            "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
-            container,
-            capture=True,
-        )
-        if status == "running healthy":
-            return
-        if status not in ("created starting", "running starting") or time.monotonic() >= deadline:
-            raise RuntimeError(tr(
-                "Проверка PostgreSQL: {status} (предел ожидания 180 с)",
-                "Checking PostgreSQL: {status} (180 s timeout)",
-            ).format(status=status))
-        time.sleep(2)
-
-
-def log_image_pull(output):
-    """Forward progress; only the final diagnostic decides whether this pull can be retried."""
-    last = ""
-    for line in output:
-        print(line, end="", file=sys.stderr, flush=True)
-        if line.strip():
-            last = line.strip()[-1600:]
-    return last
-
-
-def pull_database_image():
-    args = compose_args("pull", "postgres")
-    for attempt, minutes in enumerate((10, 60), 1):
-        event(phase="database", progress=tr(
-            "Загрузка образа PostgreSQL, попытка {attempt}/2 (до {minutes} мин)",
-            "Pulling the PostgreSQL image, attempt {attempt}/2 (up to {minutes} min)",
-        ).format(attempt=attempt, minutes=minutes))
-        with subprocess.Popen(timeout_command(args, minutes * 60, kill_after=15), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding="utf-8", errors="replace") as process:
-            try:
-                detail = log_image_pull(process.stdout)
-                code = process.wait()
-            except BaseException:
-                process.terminate()
-                raise
-        if code == 0:
-            return
-        timed_out = code in (124, 137, -9)
-        if attempt == 2 or not (timed_out or (code == 1 and transient_transfer(detail))):
-            raise RuntimeError(tr(
-                "Не удалось загрузить образ PostgreSQL (код {code}). {detail}",
-                "Could not pull the PostgreSQL image (exit code {code}). {detail}",
-            ).format(code=code, detail=detail))
-        wait_download_retry(tr("Загрузка образа PostgreSQL", "Pulling the PostgreSQL image"))
-
-
-def start_database(*, recreate):
-    model = json.loads(compose("config", "--format", "json", capture=True))
-    image = model["services"]["postgres"]["image"]
-    if not command("docker", "image", "ls", "-q", image, capture=True):
-        pull_database_image()
-    event(phase="database", progress=tr("Запуск PostgreSQL", "Starting PostgreSQL"))
-    compose("up", "-d", *(["--force-recreate"] if recreate else []), "postgres", timeout=600, kill_after=15)
-    wait_database()
-
-
-def start_panel(state, ports, *, migrating=False):
-    username = state["username"]
-    base_path = saved_panel_path(state)
-    recreate = set()
-    if migrating:
-        for service in ("postgres", "3xui"):
-            container = compose("ps", "-a", "-q", service, capture=True)
-            if container and not uses_ingress_bridge(container):
-                recreate.add(service)
-    start_database(recreate="postgres" in recreate)
-    first = not (DATA / "panel-configured").exists()
-    if first:
-        event(phase="panel", progress=tr(
-            "Создание администратора 3x-ui в PostgreSQL",
-            "Creating the 3x-ui administrator in PostgreSQL",
-        ))
-        # Keep the password out of Docker's stored command.
-        set_admin = (
-            'IFS= read -r pw && exec /app/x-ui setting -username "$1" -password "$pw" '
-            '-port "$2" -webBasePath "$3" -listenIP 0.0.0.0'
-        )
-        compose(
-            "run",
-            "--rm",
-            "--no-deps",
-            "-T",
-            "--entrypoint",
-            "/bin/sh",
-            "3xui",
-            "-c",
-            set_admin,
-            "setup-vps",
-            username,
-            str(ports["panel"]),
-            base_path,
-            data=(state["user_password"] + "\n").encode(),
-            quiet=True,
-        )
-    event(phase="panel", progress=tr(
-        "Запуск контейнера 3x-ui и проверка версий",
-        "Starting the 3x-ui container and checking versions",
-    ))
-    if "3xui" in recreate:
-        compose("up", "-d", "--no-deps", "--force-recreate", "3xui")
-    compose("up", "-d")
-    if first:
-        compose("restart", "3xui", quiet=True)
-    if compose("exec", "-T", "3xui", "/app/x-ui", "-v", capture=True) != VERSION:
-        raise RuntimeError(tr("Версия запущенной 3x-ui отличается от ожидаемой", "Unexpected running 3x-ui version"))
-    core = compose(
-        "exec", "-T", "3xui", "/bin/sh", "-ec", "/app/bin/xray-linux-* version", capture=True
-    )
-    if not core.startswith(f"Xray {XRAY_VERSION} "):
-        raise RuntimeError(tr(
-            "Проверка версии Xray {version} не прошла",
-            "Xray {version} version check failed",
-        ).format(version=XRAY_VERSION))
-    event(progress=tr(
-        "Вход в веб-панель и проверка настроек",
-        "Signing in to the web panel and checking its settings",
-    ))
-    panel = wait_panel(username, state["user_password"], ports["panel"], base_path)
-    if first and configure_panel(panel, ports["panel"], base_path):
-        compose("restart", "3xui", quiet=True)
-        panel = wait_panel(username, state["user_password"], ports["panel"], base_path)
-    if first:
-        event(progress=tr(
-            "Настройка журналов Xray для защиты VPN-подключений",
-            "Configuring Xray logs for VPN connection protection",
-        ))
-        configure_access_log(panel)
-    settings = panel.request("panel/api/setting/all", {})
-    if any(
-        settings.get(key) != value
-        for key, value in panel_settings(ports["panel"], base_path).items()
-    ):
-        raise RuntimeError(tr("Настройки панели не применены", "Panel configuration was not applied"))
-    event(progress=tr(
-        "Проверка администратора панели в PostgreSQL",
-        "Checking the panel administrator in PostgreSQL",
-    ))
-    check_database(username)
-    event(progress=tr(
-        "Проверка журнала работающего Xray и правила Fail2ban",
-        "Checking the running Xray log and the Fail2ban rule",
-    ))
-    verify_security()
-    if first:
-        atomic(DATA / "panel-configured", COMMIT)
-
-
-def verify_security():
-    # Print only logging settings. The rest of config.json may contain client secrets.
-    check = (
-        "import json; from pathlib import Path; "
-        "log=json.loads(Path('/app/bin/config.json').read_text())['log']; "
-        "print(json.dumps({k: log.get(k, '') for k in ('access', 'error', 'maskAddress')}))"
-    )
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
-        try:
-            raw = compose("exec", "-T", "3xui", "python3", "-c", check, capture=True, quiet=True)
-            if json.loads(raw) == XRAY_LOG:
-                break
-        except (RuntimeError, ValueError):
-            pass
-        time.sleep(1)
-    else:
-        raise RuntimeError(tr(
-            "Работающая конфигурация Xray не подтвердила пути журналов и полный IP",
-            "The running Xray configuration did not confirm the log paths and unmasked IP addresses",
-        ))
-    compose("exec", "-T", "3xui", "fail2ban-client", "status", "setup-vps-auth", quiet=True)
+def use_installed_compose(detected=None):
+    global COMPOSE_CLI
+    local_docker()
+    if detected or not COMPOSE_CLI:
+        detected = detected or find_compose()
+        if not detected:
+            raise RuntimeError(tr("Не найдена рабочая команда Docker Compose.", "Docker Compose is unavailable."))
+        COMPOSE_CLI = detected[0]
 
 
 def account(request):
@@ -2785,98 +2289,8 @@ def account(request):
     )
 
 
-def wait_panel(username, password, port, base_path):
-    if __package__:
-        from .panel_api import Panel
-    else:
-        from panel_api import Panel
-
-    url = f"http://127.0.0.1:{port}{base_path}"
-    for attempt in range(60):
-        try:
-            with build_opener(ProxyHandler({})).open(url + "csrf-token", timeout=2) as resp:
-                if resp.status == 200:
-                    break
-        except (OSError, URLError):
-            pass
-        time.sleep(1)
-    return Panel(url, username, password)
-
-
-def check_database(username):
-    query = "SELECT current_database() || ':' || username FROM users ORDER BY id"
-    result = compose(
-        "exec",
-        "-T",
-        "postgres",
-        "psql",
-        "-XAtq",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-U",
-        "xui",
-        "-d",
-        "xui",
-        "-c",
-        query,
-        capture=True,
-    )
-    if result != f"xui:{username}":
-        raise RuntimeError(tr(
-            "В базе PostgreSQL отсутствует ожидаемый администратор 3x-ui",
-            "The PostgreSQL database does not contain the expected 3x-ui administrator",
-        ))
-
-
-def check_publications(ports):
-    bindings = {}
-    containers = {name: compose("ps", "-q", name, capture=True) for name in ("3xui", "postgres")}
-    for service, container in containers.items():
-        raw = command(
-            "docker",
-            "inspect",
-            "--format",
-            "{{json .NetworkSettings.Ports}}",
-            container,
-            capture=True,
-        )
-        bindings[service] = json.loads(raw) or {}
-    panel = str(ports["panel"])
-    expected = [{"HostIp": "127.0.0.1", "HostPort": panel}]
-    if bindings["3xui"].get(panel + "/tcp") != expected or any(bindings["postgres"].values()):
-        raise RuntimeError(tr(
-            "Docker опубликовал посторонний порт панели или PostgreSQL",
-            "Unexpected Docker publication of the panel or PostgreSQL",
-        ))
-    manifest = PROJECT / "security/ports/published"
-    published = (
-        manifest.read_text().splitlines() if manifest.is_file() else [f"{ports['inbound']}/tcp"]
-    )
-    actual = {key for key, rows in bindings["3xui"].items() if rows}
-    if actual != set(published) | {panel + "/tcp"}:
-        raise RuntimeError(tr(
-            "В 3x-ui обнаружены лишние или отсутствующие публикации Docker",
-            "Docker port mappings for 3x-ui are missing or unexpected",
-        ))
-    for key in published:
-        port = key.partition("/")[0]
-        listeners = bindings["3xui"].get(key) or []
-        if not listeners or not all(
-            row["HostIp"] in ("0.0.0.0", "::") and row["HostPort"] == port for row in listeners
-        ):
-            raise RuntimeError(tr(
-                "Docker не подтвердил публикацию VPN-порта {key}",
-                "Docker did not confirm the VPN port mapping for {key}",
-            ).format(key=key))
-    if not uses_ingress_bridge(containers["3xui"]):
-        raise RuntimeError(tr(
-            "Работающий контейнер панели не подключён к мосту {bridge}.",
-            "The running panel container is not connected to bridge {bridge}.",
-        ).format(bridge=INGRESS_BRIDGE))
-
-
-def report_ingress(ports):
-    allowed = set((PROJECT / "security/ports/published").read_text().splitlines())
+def report_ingress(ports, *, containers=True):
+    allowed = set((PROJECT / "security/ports/published").read_text().splitlines()) if containers else set()
     allowed.add(f"{ports['ssh']}/tcp")
     observed = set()
 
@@ -2890,7 +2304,7 @@ def report_ingress(ports):
         fields = line.split()
         address, port = fields[4].rsplit(":", 1)
         remember(address, port, fields[0])
-    containers = command("docker", "ps", "-q", capture=True).splitlines()
+    containers = command("docker", "ps", "-q", capture=True).splitlines() if containers else []
     for start in range(0, len(containers), 100):
         rows = command(
             "docker",
@@ -2904,10 +2318,9 @@ def report_ingress(ports):
             for dest, mappings in (json.loads(row) or {}).items():
                 for mapping in mappings or ():
                     remember(mapping["HostIp"] or "*", mapping["HostPort"], dest.split("/")[1])
-    event(info=tr(
-        "Разрешены входящие SSH/VPN: ",
-        "Allowed incoming SSH/VPN ports: ",
-    ) + ", ".join(sorted(allowed)))
+    label = tr("Разрешены входящие SSH/VPN: ", "Allowed incoming SSH/VPN ports: ") if containers else tr(
+        "Разрешён входящий SSH: ", "Allowed incoming SSH: ")
+    event(info=label + ", ".join(sorted(allowed)))
     blocked = sorted(observed - allowed - {"68/udp", "546/udp"})
     if blocked:
         event(
@@ -3452,7 +2865,7 @@ def change_access(token, action, options):
         elif action == "firewall":
             ports = options["ports"]
             if options["assets"] is not None:
-                install_server_assets(options["assets"], ports)
+                install_server_assets(options["assets"], ports, defer_publication=True)
             order_firewall_boot()
             command("systemctl", "daemon-reload")
             command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
@@ -3587,6 +3000,163 @@ def prepare_ssh(req, ports, provider_accounts):
     return False
 
 
+class ProvisionHost:
+    """Expose base services and bind the selected module's stack operations to this host."""
+
+    def __init__(self, module):
+        self.module = module
+
+    def __getattr__(self, name):
+        if name in globals():
+            return globals()[name]
+        return getattr(self.module.Stack, name).__get__(self)
+
+
+def __getattr__(name):
+    # Compatibility for callers that imported panel helpers before the stack was modular.
+    if name.startswith("_"):
+        raise AttributeError(name)
+    from . import provision_3xui
+    if name not in vars(provision_3xui.Stack):
+        raise AttributeError(name)
+    return getattr(ProvisionHost(provision_3xui), name)
+
+
+def payload_module(name, source):
+    # The initial/root SSH transport streams this program and its selected modules via stdin.
+    # Import from the checkout for local callers and compatibility tests.
+    if source is None:
+        if __package__:
+            prefix = __package__.rsplit(".", 1)[0] if name == "applications" else __package__
+            return importlib.import_module("." + name, package=prefix)
+        return importlib.import_module(name)
+    module = ModuleType(name)
+    exec(compile(source, name + ".py", "exec"), module.__dict__)
+    return module
+
+
+def application_plan(req, platform, *, adding=False):
+    registry = payload_module("applications", req.get("application_source"))
+    state = req["state"]
+    planned = registry.planned_apps(state)
+    selected = registry.parse_app_ids(req["app_ids"]) if adding else planned
+    if adding and (not selected or not set(selected) <= set(planned)):
+        raise ValueError(tr("Приложения отсутствуют в плане установки.", "Applications are missing from the plan."))
+    path = DATA / "applications.json"
+    if path.is_file():
+        record = json.loads(path.read_bytes())
+        saved = registry.parse_app_ids(record["apps"])
+        if (set(record["app_status"]) != set(saved) or
+                any(value not in ("pending", "installed", "verified") for value in record["app_status"].values())):
+            raise ValueError(tr("Повреждено состояние приложений на VPS.", "Invalid application state on the VPS."))
+    else:
+        # Profiles predating app selection always installed the panel. Recheck its running
+        # services before acknowledging a retry. Never infer installation from a client flag.
+        saved = ()
+        if adding:
+            roles = json.loads((DATA / "ports.json").read_bytes())
+            if valid_server_ports(roles, None, roles=port_roles(registry.DEFAULT_APPS, registry)):
+                saved = registry.DEFAULT_APPS
+            elif not valid_server_ports(roles, None, roles=["ssh"]):
+                raise ValueError(tr("Некорректные порты установки.", "Invalid installation ports."))
+        record = {"apps": list(saved), "app_status": dict.fromkeys(saved, "installed")}
+    if adding:
+        expected = registry.parse_app_ids([*saved, *selected])
+        if not set(expected) <= set(planned):
+            raise ValueError(tr("План приложений не совпадает с сохранённым на VPS.",
+                                "The application plan differs from the plan on the VPS."))
+    elif path.exists() and tuple(planned) != tuple(saved):
+        raise ValueError(tr("На VPS уже сохранён другой план приложений.",
+                            "A different application plan was saved on the VPS."))
+    handlers = {}
+    for app_id in selected:
+        name = registry.APPLICATIONS[app_id].server_module
+        source = req.get("app_modules", {}).get(app_id)
+        module = payload_module(name, source)
+        handler = module.Application(ProvisionHost(module), req, *platform)
+        handler.dependencies = registry.APPLICATIONS[app_id].dependencies
+        if adding and app_id not in saved:
+            handler.check_destination()
+        if adding or "apps" in state:
+            digest = handler.settings_digest()
+            existing = record.setdefault("settings_digests", {}).setdefault(app_id, digest)
+            if existing != digest:
+                raise ValueError(tr("Настройки приложения отличаются от сохранённых.",
+                                    "Application settings differ from the saved settings."))
+        record["app_status"].setdefault(app_id, "pending")
+        handlers[app_id] = handler
+    record["apps"] = list(expected if adding else planned)
+    record.setdefault("base_verified", adding)
+    return record, handlers, port_roles(record["apps"], registry)
+
+
+def confirm_ports(ports, *, apps=None):
+    if apps is None:
+        event(ports=ports)
+    else:
+        event(ports=ports, apps=apps)
+    if sys.stdin.buffer.readline().strip() != b"PORTS OK":
+        raise RuntimeError(tr("ПК не подтвердил сохранение портов", "The workstation did not save and confirm the ports"))
+
+
+def apply_applications(handlers, record, ports, *, adding, speedtest=False):
+    prepared = set()
+    for app_id, handler in handlers.items():
+        state = record["app_status"][app_id]
+        if not handler.configured():
+            if state != "pending":
+                raise RuntimeError(tr("На VPS нет подтверждения настройки {}.",
+                                      "The VPS has no configuration record for {}.").format(app_id))
+            if adding:
+                handler.prepare_firewall(ports)
+            for dependency in handler.dependencies:
+                if dependency not in prepared and not handler.dependency_ready(dependency):
+                    with protect_package_firewall(), apt_daily_session():
+                        if adding:
+                            handler.preflight_dependency(dependency, adding=True)
+                        handler.install_dependency(dependency)
+                prepared.add(dependency)
+            if adding:
+                handler.preflight_sources(False)
+            handler.install(ports, adding=adding, speedtest=speedtest)
+        if state != "verified":
+            record["app_status"][app_id] = "installed"
+            atomic(DATA / "applications.json", json.dumps(record))
+        handler.verify(ports)
+        if state != "verified":
+            handler.enable_management()
+            record["app_status"][app_id] = "verified"
+            atomic(DATA / "applications.json", json.dumps(record))
+
+
+def add_apps(req, platform):
+    import fcntl
+
+    state = req["state"]
+    with (DATA / "install.lock").open("r+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (Path("/etc/setup-vps-install-id").read_text().strip() != state["installation"] or
+                (DATA / "installation").read_text().strip() != state["installation"] or
+                (DATA / "username").read_text().strip() != state["username"]):
+            raise ValueError(tr("Не подтверждены завершённая установка и её пользователь.",
+                                "Could not verify the completed installation and its user."))
+        path = DATA / "ports.json"
+        saved = json.loads(path.read_bytes())
+        known = state.get("ports", {})
+        if any(role in known and known[role] != value for role, value in saved.items()):
+            raise ValueError(tr("Порты отличаются от сохранённых на VPS.", "Ports differ from those saved on the VPS."))
+        record, handlers, roles = application_plan(req, platform, adding=True)
+        ports = assigned_ports(path, None, req.get("vpn_port"), extend=True, roles=roles, save=False)
+        # Commit the plan only after conflict checks, but before any new ports reach the client.
+        atomic(DATA / "applications.json", json.dumps(record))
+        atomic(path, json.dumps(ports))
+        confirm_ports(ports, apps=record["apps"])
+        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+        sys.path.insert(0, TOOL_DIRECTORY)
+        apply_applications(handlers, record, ports, adding=True)
+        event(applied=True)
+
+
 def deploy(req):
     import fcntl
     import grp
@@ -3630,6 +3200,9 @@ def deploy(req):
     event(info=tr("Архитектура VPS: {arch}", "VPS architecture: {arch}").format(arch=arch))
     os.umask(0o022)
     st = req["state"]
+    platform = (distro, suite, arch)
+    if req.get("operation") == "add_apps":
+        return add_apps(req, platform)
     username = st["username"]
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username) or username in (
         "root",
@@ -3694,10 +3267,12 @@ def deploy(req):
         if not login_file.exists():
             atomic(login_file, username)
         initial = req["initial_port"]
-        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"))
-        event(ports=ports)
-        if sys.stdin.buffer.readline().strip() != b"PORTS OK":
-            raise RuntimeError(tr("ПК не подтвердил сохранение портов", "The workstation did not save and confirm the ports"))
+        record, handlers, roles = application_plan(req, platform)
+        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"), roles=roles, save=False)
+        atomic(DATA / "applications.json", json.dumps(record))
+        atomic(DATA / "ports.json", json.dumps(ports))
+        confirm_ports(ports)
+        speedtest = req.get("speedtest", bool(handlers))
         os.environ["DEBIAN_FRONTEND"] = "noninteractive"
         ensure_resolved()
         missing_firewall = {
@@ -3710,7 +3285,16 @@ def deploy(req):
                         "Проверка доступности пакетов ОС до изменения SSH",
                         "Checking OS package availability before changing SSH",
                     ))
-                    default_snapshotter = preflight_os_packages(distro, suite, arch, req["compose_yaml"])
+                    preflighted = set()
+                    base_checked = False
+                    for handler in handlers.values():
+                        for dependency in handler.dependencies:
+                            if dependency not in preflighted:
+                                includes_base = handler.preflight_dependency(dependency, adding=False)
+                                base_checked = base_checked or includes_base
+                                preflighted.add(dependency)
+                    if not base_checked:
+                        preflight_os_packages(distro, suite, arch, base_only=True)
                     check_boot_space()
                 else:
                     update_apt_indexes()
@@ -3723,13 +3307,17 @@ def deploy(req):
                             "Firewall commands missing after APT installation: ",
                         ) + ", ".join(missing))
         if not req.get("resume"):
-            preflight_build_resources(default_snapshotter)
-            preflight_external_sources(arch, speedtest=req.get("speedtest", True))
+            for handler in handlers.values():
+                handler.preflight_sources(speedtest)
+            if not handlers and speedtest:
+                with optional_speedtest():
+                    if not installed("speedtest"):
+                        speedtest_package(arch)
         if not prepare_ssh(req, ports, provider_accounts):
             return
         event(phase="firewall", progress=tr(
-            "Включение UFW и фильтра IPv4/IPv6 до публикаций Docker",
-            "Enabling UFW and IPv4/IPv6 filtering before Docker publishes ports",
+            "Включение UFW и фильтра входящих соединений IPv4/IPv6",
+            "Enabling UFW and IPv4/IPv6 ingress filtering",
         ))
         hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
         secure_ingress(req, ports, hostkey, install_assets=True)
@@ -3747,28 +3335,21 @@ def deploy(req):
                 )
             reboot_system(before, confirm=True)
             return
+        event(phase="packages", progress=tr("Установка базовых служб VPS", "Installing base VPS services"))
         with protect_package_firewall(), apt_daily_session():
-            event(phase="packages", progress=tr(
-                "Установка пакетов, Docker и Docker Compose",
-                "Installing packages, Docker and Docker Compose",
-            ))
-            packages(distro, suite, arch, req["compose_yaml"], speedtest=req.get("speedtest", True))
-        event(progress=tr("Настройка Fail2ban и ротации журналов", "Configuring Fail2ban and log rotation"))
+            packages(distro, suite, arch, None, speedtest=speedtest, base_only=True)
+        event(progress=tr("Проверка защиты SSH с Fail2ban", "Checking SSH protection with Fail2ban"))
         configure_fail2ban(ports)
-        command("systemctl", "start", "setup-vps-xray-logrotate.service")
-        command("systemctl", "enable", "--now", "setup-vps-xray-logrotate.timer")
-        command("systemctl", "is-active", "--quiet", "setup-vps-xray-logrotate.timer")
-        build_stack(req["compose_yaml"], st, ports)
-        event(phase="network", progress=tr(
-            "Сверка и восстановление правил firewall, проверка публикаций Docker",
-            "Verifying and restoring firewall rules and checking Docker port mappings",
-        ))
+        command("fail2ban-client", "status", "sshd", quiet=True)
         if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
             secure_ingress(req, ports, hostkey, install_assets=False)
-        check_publications(ports)
-        report_ingress(ports)
         validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
-        install_desktop_access(username, desktop_access_key(st["root"], st["installation"]))
+        record["base_verified"] = True
+        atomic(DATA / "applications.json", json.dumps(record))
+        if handlers:
+            apply_applications(handlers, record, ports, adding=False, speedtest=speedtest)
+        else:
+            report_ingress(ports, containers=False)
         atomic(Path("/etc/setup-vps-install-id"), st["installation"] + "\n", 0o644)
         event(applied=True)
 

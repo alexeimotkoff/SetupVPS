@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 from setupvps import installer, profiles
+from setupvps.applications import APPLICATIONS, PANEL_APP, installed_apps, parse_app_ids, planned_apps
 from setupvps.installer import install, receipt as receipt, rollback_local
 from setupvps.log import RunLog
-from setupvps.server.provision import normalize_panel_path
 from setupvps.server.setup_i18n import ArgumentParser, set_language, system_language, tr
 
 
@@ -64,8 +64,12 @@ def main():
         ).format(profiles.MAX_DESCRIPTION_LENGTH)
     )
     p.add_argument("--username", help=tr(
-        "Имя нового пользователя ОС и администратора 3x-ui",
-        "Username for the new OS account and 3x-ui administrator",
+        "Имя нового пользователя ОС",
+        "Username for the new OS account",
+    ))
+    p.add_argument("--apps", metavar="IDS", help=tr(
+        "Приложения для новой установки через запятую. none — только SSH.",
+        "Comma-separated application IDs for initial setup. Use none for SSH only.",
     ))
     p.add_argument("--speedtest", action=argparse.BooleanOptionalAction,
                    help=tr(
@@ -129,6 +133,10 @@ def main():
             "Update server tools for the completed installation identified by --alias",
         )
     )
+    action.add_argument("--add-apps", nargs="?", const="", metavar="IDS", help=tr(
+        "Добавить приложения к VPS по --alias. Без списка открывается каталог.",
+        "Add apps to the VPS identified by --alias. Omit IDs to open the catalog.",
+    ))
     action.add_argument(
         "--rollback-local",
         action="store_true",
@@ -158,28 +166,21 @@ def main():
                 "SSH username provided by your host [root]: ",
             )).strip() or "root"
             argv = [host, "--alias", alias, "--initial-port", initial, "--bootstrap-user", user]
-            vpn_port = input(tr(
-                "TCP-порт VPN [Enter — случайный для нового VPS]: ",
-                "VPN TCP port [Enter for a random port on a new VPS]: ",
-            )).strip()
-            if vpn_port:
-                argv.extend(["--vpn-port", vpn_port])
-            while True:
-                path = input(tr(
-                    "Путь панели 3x-ui [Enter — случайный для нового VPS]: ",
-                    "3x-ui panel path [Enter for a random path on a new VPS]: ",
-                ))
-                if not path:
-                    break
-                try:
-                    base_path = normalize_panel_path(path)
-                except ValueError as exc:
-                    print(exc, file=sys.stderr)
-                    continue
-                argv.extend(["--panel-path", base_path])
-                break
         args = p.parse_args(argv)
         args.interactive = wizard
+        if args.apps is not None:
+            args.apps = list(parse_app_ids(args.apps))
+        if args.add_apps not in (None, ""):
+            args.add_apps = parse_app_ids(args.add_apps)
+        if args.add_apps is not None and (
+            args.apps is not None or args.username is not None or args.bootstrap_key is not None
+            or args.speedtest is not None or args.description is not None
+            or args.initial_port != 22 or args.bootstrap_user != "root"
+        ):
+            raise ValueError(tr(
+                "--add-apps использует сохранённый SSH-профиль. Уберите параметры первичной настройки.",
+                "--add-apps uses the saved SSH profile. Remove initial setup options.",
+            ))
         if args.list_aliases:
             names = profiles.configured_aliases(Path.home() / ".ssh" / "config")
             for key in sorted(names):
@@ -208,8 +209,51 @@ def main():
             ))
         if not profiles.SAFE_ALIAS.fullmatch(args.alias) or not 1 <= args.initial_port <= 65535:
             raise ValueError(tr("Недопустимый алиас или порт", "Invalid alias or port"))
-        if not args.host and not (args.credentials or args.rollback_local or args.update_tools):
+        if not args.host and not (args.credentials or args.rollback_local or args.update_tools
+                                  or args.add_apps is not None):
             p.error(tr("Укажите IP нового VPS", "Specify the IP address of the new VPS"))
+        private = Path.home() / ".ssh" / "vps-setup"
+        statepath = profiles.active_statepath(private, args.alias)
+        if wizard and not statepath.is_file():
+            args.apps = prompt_applications(tuple(APPLICATIONS))
+            args.app_settings = prompt_app_settings(args.apps, initial_port=args.initial_port)
+        elif wizard:
+            saved = profiles.read_state(statepath)
+            if "panel_path" not in saved and PANEL_APP in planned_apps(saved):
+                args.app_settings = prompt_app_settings((PANEL_APP,), initial_port=args.initial_port,
+                                                       fields={"panel_path"})
+        if args.add_apps is not None:
+            if not statepath.is_file():
+                raise ValueError(tr(
+                    "Для алиаса {} нет сохранённых данных установки.",
+                    "No saved installation data for alias {}.",
+                ).format(args.alias))
+            state = profiles.read_state(statepath)
+            if args.host and profiles.normalize_ip(args.host) != state["host"]:
+                raise ValueError(tr(
+                    "Указанный IP отличается от сохранённого для этого алиаса.",
+                    "The IP address differs from the one saved for this alias.",
+                ))
+            if not state.get("verified"):
+                raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
+            present = installed_apps(state)
+            if args.add_apps == "":
+                available = tuple(app_id for app_id in APPLICATIONS if app_id not in present)
+                args.add_apps = prompt_applications(available, installed=present)
+                if args.add_apps:
+                    args.app_settings = prompt_app_settings(
+                        args.add_apps,
+                        initial_port=state["ports"]["ssh"],
+                        saved_settings={app_id: installer.saved_app_settings(state, app_id) for app_id in args.add_apps},
+                    )
+            if not args.add_apps:
+                if args.panel_path or args.vpn_port is not None:
+                    installer.requested_app_settings(args, ())
+                return 0
+            args.app_settings = installer.requested_app_settings(args, args.add_apps, initial_port=state["ports"]["ssh"])
+        elif not (args.credentials or args.rollback_local or args.update_tools):
+            if args.apps is not None:
+                installer.requested_app_settings(args, args.apps, initial_port=args.initial_port)
         if args.archive_legacy_key and not args.rollback_local:
             p.error(tr(
                 "--archive-legacy-key используется вместе с --rollback-local",
@@ -243,11 +287,23 @@ def main():
                         rollback_local(args.alias, args.host, log, args.archive_legacy_key)
                     elif args.update_tools:
                         installer.update_tools(args.alias, args.host, log)
+                    elif args.add_apps is not None:
+                        state = installer.add_applications(
+                            args.alias, args.add_apps, log, app_settings=args.app_settings,
+                            expected_installation=state["installation"],
+                        )
+                        installer.print_installation_result(installer.saved_receipt(statepath.stem, state), state)
                     else:
                         install(args, log)
                 except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 -- top-level diagnostic boundary
                     log.failed(exc)
-                    if args.update_tools:
+                    if args.update_tools or args.add_apps is not None:
+                        if args.add_apps is not None:
+                            log.note(tr(
+                                "Чтобы продолжить установку приложений, повторите ту же команду --add-apps.",
+                                "To resume adding apps, repeat the same --add-apps command.",
+                            ))
+                            return 130 if isinstance(exc, KeyboardInterrupt) else 1
                         log.note(tr(
                             "Чтобы повторить обновление утилит: {} --update-tools --alias {}",
                             "To retry the tool update: {} --update-tools --alias {}",
@@ -275,6 +331,52 @@ def main():
         print("SetupVPS:", exc, file=sys.stderr)
         return 1
     return 0
+
+
+def prompt_applications(available, *, installed=()):
+    if installed:
+        print(tr("Установленные приложения", "Installed applications"))
+        for app_id in installed:
+            print("  " + APPLICATIONS[app_id].name)
+    if not available:
+        print(tr("Все приложения уже установлены.", "All applications are already installed."))
+        return []
+    print(tr("Приложения", "Applications"))
+    for number, app_id in enumerate(available, 1):
+        print(f"  {number}. {APPLICATIONS[app_id].name}")
+    while True:
+        answer = input(tr(
+            "Номера через запятую [Enter — пропустить]: ",
+            "Numbers separated by commas [Enter to skip]: ",
+        )).strip()
+        if not answer:
+            return []
+        try:
+            numbers = [int(part) for part in answer.split(",")]
+            if all(1 <= number <= len(available) for number in numbers):
+                return [app_id for number, app_id in enumerate(available, 1) if number in numbers]
+        except ValueError:
+            pass
+        print(tr("Укажите номера приложений из списка.", "Enter application numbers from the list."), file=sys.stderr)
+
+
+def prompt_app_settings(app_ids, *, initial_port=None, saved_settings=None, fields=None):
+    result = {}
+    for app_id in app_ids:
+        for field in APPLICATIONS[app_id].settings:
+            if ((fields is not None and field.key not in fields)
+                    or (saved_settings or {}).get(app_id, {}).get(field.key) is not None):
+                continue
+            while True:
+                value = input(f"{field.label} [{field.hint}]: ").strip()
+                try:
+                    checked = installer.application_settings((app_id,), {app_id: {field.key: value}}, initial_port=initial_port)
+                except ValueError as exc:
+                    print(exc, file=sys.stderr)
+                    continue
+                result.setdefault(app_id, {}).update(checked[app_id])
+                break
+    return result
 
 
 if __name__ == "__main__":

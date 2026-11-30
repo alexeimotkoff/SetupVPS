@@ -12,8 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import DIRECTORY
-from .. import installer, profiles
-from ..server.provision import SUBSCRIPTION_PORT, normalize_panel_path
+from .. import applications, installer, profiles
 from ..server.setup_i18n import tr
 from ..log import RunLog
 
@@ -37,16 +36,37 @@ INSTALL_PHASES = {
 }
 
 
-def install_progress(checkpoint):
-    if checkpoint == "configured_update":
-        remaining = ("update", "reboot", "alias", "tunnel")
-    elif checkpoint == "configured_reboot":
-        remaining = ("reboot", "alias", "tunnel")
+def install_phases(app_ids, *, adding=False):
+    base = ("profile",) if adding else ("profile", "preflight", "ssh", "firewall", "update", "reboot")
+    phases = {key: INSTALL_PHASES[key] for key in base}
+    if adding:
+        phases["profile"] = (4, "Проверка сохранённого SSH-профиля", "Checking the saved SSH profile")
+    for app_id in app_ids:
+        module = applications.APPLICATIONS[app_id]
+        for phase in module.phases:
+            phases.setdefault(phase, INSTALL_PHASES.get(phase, (5, *module.names)))
+    if not app_ids and not adding:
+        phases["packages"] = (14, "Установка базовых служб VPS", "Installing base VPS services")
+    tunnel = phases.pop("tunnel", None)
+    phases["alias"] = (INSTALL_PHASES["alias"] if applications.PANEL_APP in app_ids
+                       else (2, "Проверка SSH-алиаса", "Checking the SSH alias"))
+    if tunnel:
+        phases["tunnel"] = tunnel
+    return phases
+
+
+def install_progress(checkpoint, phases):
+    if checkpoint in ("configured_update", "configured_reboot"):
+        remaining = [key for key in ("update", "reboot", "alias", "tunnel") if key in phases]
+        if checkpoint == "configured_reboot" and "update" in remaining:
+            remaining.remove("update")
     else:
-        remaining = tuple(INSTALL_PHASES)
-        if checkpoint in INSTALL_PHASES:
+        remaining = tuple(phases)
+        if checkpoint in phases:
             remaining = remaining[remaining.index(checkpoint):]
-    return 100 - sum(INSTALL_PHASES[key][0] for key in remaining), len(remaining)
+    total = sum(value[0] for value in phases.values())
+    left = sum(phases[key][0] for key in remaining)
+    return 100 * (total - left) // total, len(remaining)
 
 
 class KeyUnlockRequired(ValueError):
@@ -231,7 +251,7 @@ class DesktopAuth:
                  "bootstrap_key", "vpn_port", "panel_path", "remember"]
         if self.settings["remember"]:
             names.extend(["key_passphrase", self.provider_secret_name()])
-        profile = {key: self.settings[key] for key in names}
+        profile = {key: self.settings[key] for key in names if self.settings.get(key) is not None}
         if state.get("ssh_secured"):
             # The desktop hides the provider form once provisioning can only resume via the managed key.
             previous = state.get("desktop", {})
@@ -279,17 +299,17 @@ def _settings(values):
     if not profiles.LOGIN.fullmatch(bootstrap_user):
         raise ValueError(tr("Недопустимый логин провайдера.", "Invalid provider username."))
     initial_port = values.get("initial_port", 22)
-    vpn_port = values.get("vpn_port")
+    app_ids = applications.planned_apps(values)
+    options = {app: dict(opts) for app, opts in values.get("app_settings", {}).items()}
+    for key in ("vpn_port", "panel_path"):
+        if values.get(key) not in (None, ""):
+            options.setdefault("3x-ui", {})[key] = values[key]
+    options = installer.application_settings(app_ids, options, initial_port=initial_port)
+    panel_options = options.get("3x-ui", {})
     if type(initial_port) is not int or not 1 <= initial_port <= 65535:
         raise ValueError(tr(
             "Начальный SSH-порт должен быть от 1 до 65535.",
             "The initial SSH port must be between 1 and 65535."
-        ))
-    if vpn_port is not None and (type(vpn_port) is not int or not 1 <= vpn_port <= 65535
-                                 or vpn_port in (initial_port, SUBSCRIPTION_PORT)):
-        raise ValueError(tr(
-            "Выберите свободный TCP-порт VPN от 1 до 65535.",
-            "Choose an available TCP port from 1 to 65535 for the VPN."
         ))
     mode = values.get("auth", "password")
     if mode not in ("key", "password"):
@@ -300,9 +320,10 @@ def _settings(values):
                 bootstrap_user=bootstrap_user, auth=mode, bootstrap_key=str(Path(key).expanduser().absolute()) if key else "",
                 bootstrap_password=_secret(values.get("bootstrap_password", "")) if mode == "password" else "",
                 bootstrap_key_passphrase=_secret(values.get("bootstrap_key_passphrase", "")) if mode == "key" else "",
-                key_passphrase=_secret(values.get("key_passphrase", "")), vpn_port=vpn_port,
+                key_passphrase=_secret(values.get("key_passphrase", "")), apps=list(app_ids), app_settings=options,
+                vpn_port=panel_options.get("vpn_port"),
                 speedtest=values.get("speedtest"),
-                panel_path=normalize_panel_path(values["panel_path"]) if values.get("panel_path") else "",
+                panel_path=panel_options.get("panel_path"),
                 remember=values.get("remember") is True, resume=values.get("resume") is True)
 
 
@@ -319,7 +340,7 @@ def run_install(settings, progress, *, on_phase=None):
         desktop = DesktopAuth(values, log.note, values["key_passphrase"])
         args = SimpleNamespace(**{k: values[k] for k in ("host", "alias", "description", "username", "initial_port",
                                                           "bootstrap_user", "bootstrap_key", "vpn_port", "panel_path",
-                                                          "speedtest", "resume")},
+                                                          "speedtest", "resume", "apps", "app_settings")},
                                desktop=desktop)
         try:
             installer.install(args, log)

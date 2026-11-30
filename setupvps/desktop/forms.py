@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (
     QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from .. import applications, installer
 from ..server import vps_trojan
-from ..server.provision import normalize_panel_path
 from ..server.setup_i18n import tr
 from ..profiles import LOGIN, MAX_DESCRIPTION_LENGTH, SAFE_ALIAS, normalize_description, validate_username
 
@@ -67,6 +67,68 @@ def fields():
     return form
 
 
+class ApplicationChoices(QFrame):
+    changed = Signal()
+
+    def __init__(self, *, selected=(), installed=(), locked=(), values=None):
+        super().__init__()
+        self.setProperty("card", True)
+        self.installed = set(installed)
+        self.checks = {}
+        self.editors = {}
+        layout = QVBoxLayout(self)
+        values = values or {}
+        for app_id, module in applications.APPLICATIONS.items():
+            name = module.name
+            if app_id in self.installed:
+                name = tr("{} · установлено", "{} · installed").format(name)
+            check = QCheckBox(name)
+            check.setObjectName("choose-" + app_id)
+            check.setChecked(app_id in selected or app_id in self.installed)
+            check.setEnabled(app_id not in self.installed and app_id not in locked)
+            layout.addWidget(check)
+            self.checks[app_id] = check
+            self.editors[app_id] = {}
+            group = QWidget()
+            rows = fields()
+            group.setLayout(rows)
+            for option in module.settings:
+                value = values.get(app_id, {}).get(option.key)
+                editor = port_entry(value) if option.kind == "port" else line(value, option.hint)
+                self.editors[app_id][option.key] = editor
+                rows.addRow(option.label, editor)
+            layout.addWidget(group)
+            group.setVisible(check.isChecked() and app_id not in self.installed)
+            if app_id not in self.installed:
+                check.toggled.connect(group.setVisible)
+            check.toggled.connect(self.changed)
+        layout.addStretch()
+
+    def selected(self):
+        return [key for key, check in self.checks.items() if check.isChecked() and key not in self.installed]
+
+    def values(self, ids):
+        result = {}
+        for app_id in ids:
+            options = {}
+            for key, editor in self.editors[app_id].items():
+                value = editor.value() if isinstance(editor, QSpinBox) else editor.text().strip()
+                if value:
+                    options[key] = value
+            result[app_id] = options
+        return result
+
+
+def saved_app_settings(state):
+    values = {key: dict(options) for key, options in (state.get("app_settings") or {}).items()}
+    panel = values.setdefault("3x-ui", {})
+    for key, value in (("vpn_port", (state.get("ports") or {}).get("inbound") or state.get("vpn_port")),
+                       ("panel_path", state.get("panel_path"))):
+        if value:
+            panel[key] = value
+    return values
+
+
 class InstallForm(QWidget):
     submitted = Signal(dict)
 
@@ -100,7 +162,7 @@ class InstallForm(QWidget):
         layout.addWidget(self.message)
         actions = QHBoxLayout()
         layout.addLayout(actions)
-        self.back = button(tr("Назад", "Back"), "previousStep", lambda: self.set_step(0))
+        self.back = button(tr("Назад", "Back"), "previousStep", lambda: self.set_step(self.steps.currentIndex() - 1))
         actions.addWidget(self.back)
         actions.addStretch()
         self.next = button(tr("Далее", "Next"), "nextStep", self.advance, True)
@@ -182,19 +244,10 @@ class InstallForm(QWidget):
         self.username.setReadOnly(self.resume)
         phrase_hint = protected_hint if self.resume else tr("Необязательно", "Optional")
         self.key_phrase = line(options.get("key_passphrase"), phrase_hint, True)
-        self.vpn_port = port_entry(options.get("vpn_port"))
-        self.vpn_port.setEnabled(not bool(ports.get("inbound")))
-        old_path_missing = self.resume and "panel_path" not in self.profile
-        path_hint = (tr("Путь из прежнего адреса панели", "Path from the previous panel URL") if old_path_missing
-                     else tr("Сгенерировать автоматически", "Generate automatically"))
-        self.panel_path = line(options.get("panel_path"), path_hint)
-        self.panel_path.setReadOnly(bool(self.profile.get("panel_path")))
-        account.addRow(tr("Логин ОС и 3x-ui *", "OS and 3x-ui username *"), self.username)
+        account.addRow(tr("Логин ОС *", "OS username *"), self.username)
         phrase_title = (tr("Фраза SSH-ключа VPS", "VPS SSH key passphrase") if self.resume
                         else tr("Фраза нового SSH-ключа", "New SSH key passphrase"))
         account.addRow(phrase_title, self.key_phrase)
-        account.addRow(tr("Первый VPN-порт, TCP", "First VPN port, TCP"), self.vpn_port)
-        account.addRow(tr("Путь панели 3x-ui", "3x-ui panel path") + (" *" if old_path_missing else ""), self.panel_path)
         self.speedtest = QCheckBox(tr("Установить Ookla Speedtest на VPS", "Install Ookla Speedtest on the VPS"))
         self.speedtest.setToolTip(
             tr(
@@ -219,7 +272,7 @@ class InstallForm(QWidget):
                 "подставит сохранённые данные для входа. При следующих подключениях приложение также сможет "
                 "разблокировать новый ключ. В новом профиле с тем же IP поля заполняются заново.</p><p>При "
                 "снятой галочке вводите пароль или фразу, когда приложение их запросит. Созданные мастером "
-                "пароли root, пользователя ОС и панели, а также PostgreSQL сохраняются в профиле при любом "
+                "пароли root, пользователя ОС и выбранных приложений сохраняются в профиле при любом "
                 "выборе.</p>",
                 "<p>Windows saves the provider password or SSH key passphrase and the new SSH key "
                 "passphrase in this VPS profile. The data is encrypted for your Windows account in "
@@ -228,7 +281,7 @@ class InstallForm(QWidget):
                 "the saved credentials and can unlock the new key for future connections. A new profile "
                 "with the same IP address needs its own credentials.</p><p>If you leave this box unchecked, "
                 "enter the password or passphrase when prompted. The profile always stores the passwords "
-                "generated for root, the OS and panel user, and PostgreSQL.</p>"
+                "generated for root, the OS user and selected applications.</p>"
             )
         )
         self.remember.setChecked(bool(options.get("remember")))
@@ -242,26 +295,37 @@ class InstallForm(QWidget):
         second.addWidget(label(tr("* Обязательное поле", "* Required field"), "muted"))
         second.addStretch()
         self.steps.addWidget(settings)
+        selected = applications.planned_apps(self.profile) if self.resume else options.get("apps", ())
+        self.applications = ApplicationChoices(selected=selected, locked=applications.APPLICATIONS if self.resume else (),
+                                               values=saved_app_settings({**options, **self.profile}))
+        self.steps.addWidget(self.applications)
+        if self.resume and "3x-ui" in selected:
+            panel = self.applications.editors["3x-ui"]
+            panel["vpn_port"].setEnabled(not bool(ports.get("inbound")))
+            panel["panel_path"].setReadOnly(bool(self.profile.get("panel_path")))
+            if "apps" not in self.profile and not self.profile.get("panel_path"):
+                panel["panel_path"].setPlaceholderText(tr("Путь из прежнего адреса панели",
+                                                         "Path from the previous panel URL"))
         self.set_step(0)
 
     def retranslated(self):
-        form = InstallForm(self.profile)
+        form = InstallForm(self.profile, {"apps": self.applications.selected(),
+                                          "app_settings": self.applications.values(self.applications.checks)})
         # A draft can contain blank or partially typed values, including both provider sign-in methods.
         for name in ("host", "alias", "description", "bootstrap_user", "password", "key_path", "provider_phrase",
-                     "username", "key_phrase", "panel_path"):
+                     "username", "key_phrase"):
             source, target = getattr(self, name), getattr(form, name)
             target.setText(source.text())
             target.setCursorPosition(source.cursorPosition())
         form.auth.setCurrentIndex(self.auth.currentIndex())
         form.initial_port.setValue(self.initial_port.value())
-        form.vpn_port.setValue(self.vpn_port.value())
         form.speedtest.setChecked(self.speedtest.isChecked())
         form.remember.setChecked(self.remember.isChecked())
         step = self.steps.currentIndex()
         form.set_step(step)
         if not self.message.isHidden():
             # Regenerate a visible validation message in the chosen language before connecting submitted.
-            if step == 0:
+            if step < 2:
                 form.advance()
                 if form.steps.currentIndex() != step:
                     form.set_step(step)
@@ -273,10 +337,11 @@ class InstallForm(QWidget):
         self.message.hide()
         self.steps.setCurrentIndex(index)
         self.caption.setText((tr("Шаг 1 из 3 · Подключение к VPS", "Step 1 of 3 · Connect to the VPS"),
-                              tr("Шаг 2 из 3 · Учётная запись и панель", "Step 2 of 3 · Account and panel"))[index])
-        self.back.setVisible(index == 1)
-        self.next.setVisible(index == 0)
-        self.start.setVisible(index == 1)
+                              tr("Шаг 2 из 3 · Учётная запись", "Step 2 of 3 · Account"),
+                              tr("Шаг 3 из 3 · Приложения", "Step 3 of 3 · Applications"))[index])
+        self.back.setVisible(index > 0)
+        self.next.setVisible(index < 2)
+        self.start.setVisible(index == 2)
 
     def show_auth(self):
         key = self.auth.currentData() == "key"
@@ -297,6 +362,19 @@ class InstallForm(QWidget):
         field.setFocus()
 
     def advance(self):
+        if self.steps.currentIndex() == 1:
+            name = self.username.text().strip()
+            try:
+                validate_username(name)
+            except ValueError as error:
+                return self.invalid(self.username, str(error))
+            if not self.resume and name == self.bootstrap_user.text().strip():
+                return self.invalid(self.username, tr(
+                    "Выберите логин, отличный от логина провайдера.",
+                    "Choose a username different from the provider username."
+                ))
+            self.set_step(2)
+            return
         try:
             ipaddress.ip_address(self.host.text().strip())
         except ValueError:
@@ -333,40 +411,30 @@ class InstallForm(QWidget):
         self.username.setFocus()
 
     def submit(self):
-        name = self.username.text().strip()
+        selected = self.applications.selected()
+        options = self.applications.values(selected)
+        if self.resume and "apps" not in self.profile and "3x-ui" in selected:
+            if not options["3x-ui"].get("panel_path") and "panel_path" not in self.profile:
+                return self.invalid(self.applications.editors["3x-ui"]["panel_path"], tr(
+                    "Введите путь из прежнего адреса панели после номера порта.",
+                    "Enter the path after the port number in the previous panel URL."
+                ))
         try:
-            validate_username(name)
+            options = installer.application_settings(selected, options, initial_port=self.initial_port.value())
         except ValueError as error:
-            return self.invalid(self.username, str(error))
-        bootstrap = self.bootstrap_user.text().strip()
-        if not self.resume and name == bootstrap:
-            return self.invalid(self.username, tr(
-                "Выберите логин, отличный от логина провайдера.",
-                "Choose a username different from the provider username."
-            ))
-        path = self.panel_path.text().strip()
-        if path:
-            try:
-                path = normalize_panel_path(path)
-            except ValueError as error:
-                return self.invalid(self.panel_path, str(error))
-        elif self.resume and "panel_path" not in self.profile:
-            return self.invalid(self.panel_path, tr(
-                "Введите путь из прежнего адреса панели после номера порта.",
-                "Enter the path after the port number in the previous panel URL."
-            ))
+            return self.invalid(self.applications, str(error))
         auth = self.auth.currentData()
         provider_key = auth == "key"
         include_secret = not self.secured or self.remember.isChecked()
         self.submitted.emit({
             "host": self.host.text().strip(), "alias": self.alias.text().strip(),
-            "description": self.description.text(), "username": name,
-            "initial_port": self.initial_port.value(), "bootstrap_user": bootstrap, "auth": auth,
+            "description": self.description.text(), "username": self.username.text().strip(),
+            "initial_port": self.initial_port.value(), "bootstrap_user": self.bootstrap_user.text().strip(), "auth": auth,
             "bootstrap_key": self.key_path.text().strip() if provider_key else "",
             "bootstrap_password": self.password.text() if auth == "password" and include_secret else "",
             "bootstrap_key_passphrase": self.provider_phrase.text() if provider_key and include_secret else "",
-            "key_passphrase": self.key_phrase.text(), "vpn_port": self.vpn_port.value() or None,
-            "panel_path": path, "speedtest": self.speedtest.isChecked(),
+            "key_passphrase": self.key_phrase.text(), "apps": selected, "app_settings": options,
+            **options.get("3x-ui", {}), "speedtest": self.speedtest.isChecked(),
             "remember": self.remember.isChecked(), "resume": self.resume,
         })
 
@@ -389,6 +457,42 @@ class FormDialog(QDialog):
         self.submit.setDefault(True)
         row.addWidget(self.submit)
         self.body.addLayout(row)
+
+
+class AddApplicationsDialog(FormDialog):
+    def __init__(self, parent, state):
+        super().__init__(parent, tr("Добавить приложения", "Add applications"))
+        installed = applications.installed_apps(state)
+        pending = [app for app in applications.planned_apps(state) if app not in installed]
+        settings = saved_app_settings(state)
+        self.applications = ApplicationChoices(selected=pending, installed=installed, locked=pending, values=settings)
+        self.body.addWidget(self.applications)
+        self.error = label("", "error")
+        self.error.hide()
+        self.body.addWidget(self.error)
+        self.ssh_port = state["ports"]["ssh"]
+        self.add_buttons(tr("Установить", "Install"), self.validate)
+        self.applications.changed.connect(self.update_submit)
+        self.update_submit()
+        for app_id in pending:
+            for key in settings.get(app_id, {}):
+                editor = self.applications.editors[app_id].get(key)
+                if editor:
+                    editor.setEnabled(False)
+
+    def update_submit(self):
+        self.submit.setEnabled(bool(self.applications.selected()))
+
+    def validate(self):
+        self.requested = self.applications.selected()
+        try:
+            self.options = installer.application_settings(self.requested, self.applications.values(self.requested),
+                                                          initial_port=self.ssh_port)
+        except ValueError as error:
+            self.error.setText(str(error))
+            self.error.show()
+            return
+        self.accept()
 
 
 def inbound_title(inbound):

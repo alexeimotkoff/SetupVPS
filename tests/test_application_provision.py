@@ -1,0 +1,249 @@
+import contextlib
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from setupvps.server import ingress
+from setupvps.server import provision
+
+
+class ApplicationProvisionTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.data = self.root / "var/lib/setup-vps"
+        self.project = self.root / "root/3x-ui"
+        self.p(provision, "DATA", new=self.data)
+        self.p(provision, "PROJECT", new=self.project)
+        self.stack.enter_context(patch.dict(os.environ, SETUPVPS_LANGUAGE="en"))
+
+    def p(self, target, name, **kwargs):
+        return self.stack.enter_context(patch.object(target, name, **kwargs))
+
+    def test_base_stages_only_host_assets_without_creating_panel_project(self):
+        source = Path(provision.__file__).parent
+        assets = {name: (source / name).read_text(encoding="utf8") for name in provision.SERVER_ASSETS}
+        provision.install_server_assets(assets, {"ssh": 21001}, system_root=self.root)
+        self.assertFalse(self.project.exists())
+        self.assertTrue((self.root / "etc/fail2ban/filter.d/setup-vps-sshd.conf").is_file())
+        self.assertTrue((self.root / "usr/local/libexec/setup-vps/ingress.py").is_file())
+        self.assertFalse((self.root / "usr/local/sbin/vps-desktop").exists())
+        self.assertFalse((self.root / "etc/setup-vps/xray-logrotate.conf").exists())
+
+    def test_base_firewall_verification_requires_no_publication_file(self):
+        roles = self.root / "ports.json"
+        roles.write_text('{"ssh": 21001}')
+        self.p(ingress, "PORTS", new=roles)
+        self.p(ingress, "PUBLISHED", new=self.root / "missing")
+        check = self.p(ingress, "verify")
+        ingress.main("--verify")
+        self.assertEqual(check.call_args.args[:2], (21001, set()))
+        self.assertNotIn("svps3xui0", ingress.nft_rules(21001, set(), containers=False))
+
+    def test_extend_base_and_retry_reuses_ssh_and_allocated_ports(self):
+        self.p(provision, "event")
+        path = self.root / "ports.json"
+        base = provision.assigned_ports(path, 22, apps=[])
+        self.assertEqual(set(base), {"ssh"})
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            with self.assertRaisesRegex(ValueError, "VPN"):
+                provision.assigned_ports(path, None, taken.getsockname()[1], extend=True)
+        self.assertEqual(json.loads(path.read_text()), base)
+        expanded = provision.assigned_ports(path, None, extend=True)
+        self.assertEqual(expanded["ssh"], base["ssh"])
+        self.assertEqual(set(expanded), {"ssh", "inbound", "panel"})
+        self.assertEqual(provision.assigned_ports(path, None, extend=True), expanded)
+
+    def test_base_package_plan_excludes_docker_git_and_panel(self):
+        self.p(provision, "update_apt_indexes")
+        self.p(provision, "select_docker_packages", side_effect=AssertionError("Docker in base install"))
+        run = self.p(provision, "command", return_value="")
+        provision.preflight_os_packages("debian", "trixie", "amd64", base_only=True)
+        installed = next(c.args for c in run.call_args_list if "--download-only" in c.args and "install" in c.args)
+        self.assertIn("fail2ban", installed)
+        self.assertNotIn("git", installed)
+        self.assertNotIn("qrencode", installed)
+        self.assertTrue(any("upgrade" in c.args for c in run.call_args_list))
+
+    def fixture_host(self):
+        self.data.mkdir(parents=True)
+        (self.root / "run/systemd/system").mkdir(parents=True)
+        (self.root / "etc/ssh").mkdir(parents=True)
+        (self.root / "etc/os-release").write_text("ID=debian\nVERSION_CODENAME=trixie\n")
+        (self.root / "etc/ssh/ssh_host_ed25519_key.pub").write_text("fixture")
+        (self.data / "installation").write_text("example")
+        (self.data / "username").write_text("operator")
+        (self.data / "ports.json").write_text('{"ssh":22001}')
+        (self.data / "install.lock").touch()
+        self.p(provision, "Path", side_effect=lambda path: self.root / str(path).lstrip("/"))
+        # Atomic replaces real temporary files inside the fixture.
+        native_atomic = provision.atomic
+        def write(path, *args):
+            with patch.object(provision, "Path", Path):
+                native_atomic(path, *args)
+        self.p(provision, "atomic", side_effect=write)
+        self.p(provision.shutil, "which", side_effect=lambda tool: tool != "docker")
+        self.p(provision.os, "geteuid", return_value=0, create=True)
+        self.p(provision.os, "umask")
+        self.p(provision.sys, "stdin", new=SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n")))
+        self.commands = []
+        def run(*args, **options):
+            self.commands.append(args)
+            if args[:2] == ("dpkg", "--print-architecture"):
+                return "amd64"
+            return "" if options.get("capture") else 0
+        self.p(provision, "command", side_effect=run)
+        self.p(provision, "apt_daily_session", side_effect=contextlib.nullcontext)
+        self.p(provision, "protect_package_firewall", side_effect=contextlib.nullcontext)
+        self.events = []
+        self.p(provision, "event", side_effect=lambda **ev: self.events.append(ev))
+        self.stack.enter_context(patch.dict(sys.modules, {
+            "pwd": SimpleNamespace(getpwall=list), "grp": SimpleNamespace(getgrall=list),
+            "fcntl": SimpleNamespace(flock=lambda *_: None, LOCK_EX=2, LOCK_NB=4)}))
+        return {"state": {"installation": "example", "username": "operator", "apps": [],
+                          "root": "r" * 36, "user_password": "u" * 36, "ports": {"ssh": 22001}},
+                "bootstrap_user": "root", "initial_port": 22, "pub": "ssh-ed25519 AAAA",
+                "public_ip": "203.0.113.10", "speedtest": False, "resume": True}
+
+    def test_resuming_base_completes_host_checks_without_app_work(self):
+        req = self.fixture_host()
+        for name in ("ensure_resolved", "secure_ingress", "configure_fail2ban", "validate_sshd"):
+            self.p(provision, name)
+        self.p(provision, "prepare_ssh", return_value=True)
+        self.p(provision, "prepare_system", return_value=None)
+        for name in ("select_docker_packages", "build_stack", "install_desktop_access", "panel_source"):
+            self.p(provision, name, side_effect=AssertionError("app work in base"))
+        provision.deploy(req)
+        self.assertEqual((self.root / "etc/setup-vps-install-id").read_text().strip(), "example")
+        self.assertEqual(json.loads((self.data / "applications.json").read_text())["apps"], [])
+        self.assertIn({"ports": {"ssh": 22001}}, self.events)
+        self.assertIn({"applied": True}, self.events)
+        self.assertFalse(any("docker" in cmd for cmd in self.commands))
+
+    def test_addition_requires_both_completed_installation_and_saved_username(self):
+        req = self.fixture_host()
+        req.update(operation="add_apps", app_ids=["3x-ui"])
+        req["state"].update(apps=["3x-ui"], db="a" * 52, panel_path="/panel/")
+        for marker, username in (("other", "operator"), ("example", "someone")):
+            with self.subTest(marker=marker, username=username):
+                (self.root / "etc/setup-vps-install-id").write_text(marker)
+                (self.data / "username").write_text(username)
+                with self.assertRaisesRegex(ValueError, "installation"):
+                    provision.deploy(req)
+                self.assertFalse((self.data / "applications.json").exists())
+                self.assertEqual(json.loads((self.data / "ports.json").read_text()), {"ssh": 22001})
+
+    def test_addition_rechecks_verified_app_without_package_or_ssh_changes(self):
+        req = self.fixture_host()
+        (self.root / "etc/setup-vps-install-id").write_text("example")
+        ports = {"ssh": 22001, "panel": 22002, "inbound": 443}
+        (self.data / "ports.json").write_text(json.dumps(ports))
+        (self.data / "panel-configured").write_text("fixture")
+        (self.data / "applications.json").write_text(json.dumps({
+            "apps": ["3x-ui"], "app_status": {"3x-ui": "verified"}}))
+        req.update(operation="add_apps", app_ids=["3x-ui"])
+        req["state"].update(apps=["3x-ui"], db="a" * 52, panel_path="/panel/")
+        for name in ("prepare_system", "prepare_ssh", "secure_ingress", "packages", "build_stack"):
+            self.p(provision, name, side_effect=AssertionError("unexpected reinstall"))
+        self.project.mkdir(parents=True)
+        (self.project / ".env").write_text("POSTGRES_PASSWORD=" + "a" * 52 + "\nPANEL_PORT=22002\nXRAY_PORT=443\n")
+        self.p(provision, "find_compose", return_value=(("docker", "compose"), "2"))
+        self.p(provision, "wait_database")
+        self.p(provision, "wait_panel")
+        self.p(provision, "check_database")
+        self.p(provision, "check_publications")
+        self.p(provision, "verify_security")
+        verify = self.p(provision, "report_ingress")
+        provision.deploy(req)
+        self.assertTrue(verify.called)
+        self.assertIn({"applied": True}, self.events)
+
+    def test_busy_explicit_port_releases_uncommitted_addition(self):
+        req = self.fixture_host()
+        (self.root / "etc/setup-vps-install-id").write_text("example")
+        (self.data / "applications.json").write_text('{"apps":[],"app_status":{},"base_verified":true}')
+        req.update(operation="add_apps", app_ids=["3x-ui"])
+        req["state"].update(apps=["3x-ui"], db="a" * 52, panel_path="/panel/")
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            req["vpn_port"] = occupied.getsockname()[1]
+            with self.assertRaisesRegex(ValueError, "VPN"):
+                provision.deploy(req)
+        self.assertEqual(json.loads((self.data / "applications.json").read_text())["apps"], [])
+        self.assertEqual(json.loads((self.data / "ports.json").read_text()), {"ssh": 22001})
+        self.assertIn({"port_rejected": {"app": "3x-ui", "role": "inbound", "port": req["vpn_port"]}}, self.events)
+
+    def test_shared_dependency_and_independent_modules_survive_an_uncertain_reply(self):
+        req = self.fixture_host()
+        (self.root / "etc/setup-vps-install-id").write_text("example")
+        (self.data / "applications.json").write_text('{"apps":[],"app_status":{},"base_verified":true}')
+        source = Path(provision.__file__).parents[1].joinpath("applications.py").read_text(encoding="utf8")
+        source += '''
+for name in ("alpha", "beta"):
+    APPLICATIONS[name] = Application(name, (name,name), dependencies=("fixture",),
+                                     ports=(name,), server_module=name)
+'''
+        module = """
+class Application:
+    def __init__(self, host, request, *platform):
+        self.host = host
+    def settings_digest(self): return 'fixture'
+    def configured(self): return (self.host.DATA / NAME).exists()
+    def check_destination(self): pass
+    def prepare_firewall(self, ports): pass
+    def preflight_dependency(self, dependency, adding): pass
+    def dependency_ready(self, dependency): return (self.host.DATA / 'dependency').exists()
+    def install_dependency(self, dependency):
+        with (self.host.DATA / 'dependency').open('a') as f: f.write(dependency + '\\n')
+    def preflight_sources(self, speedtest): pass
+    def install(self, ports, *, adding, speedtest):
+        self.host.atomic(self.host.DATA / NAME, str(ports[NAME]))
+        if NAME == 'alpha': raise OSError('transport lost')
+    def verify(self, ports):
+        assert int((self.host.DATA / NAME).read_text()) == ports[NAME]
+    def enable_management(self): pass
+"""
+        req.update(operation="add_apps", application_source=source, app_ids=["alpha", "beta"],
+                   app_modules={name: f"NAME={name!r}\n" + module for name in ("alpha", "beta")})
+        req["state"]["apps"] = ["alpha", "beta"]
+        with self.assertRaisesRegex(OSError, "transport lost"):
+            provision.deploy(req)
+        first_ports = json.loads((self.data / "ports.json").read_text())
+        self.assertEqual(first_ports["ssh"], 22001)
+        self.assertEqual(set(first_ports), {"ssh", "alpha", "beta"})
+        self.p(provision.sys, "stdin", new=SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n")))
+        provision.deploy(req)
+        self.assertEqual(json.loads((self.data / "ports.json").read_text()), first_ports)
+        self.assertEqual(json.loads((self.data / "applications.json").read_text())["app_status"],
+                         {"alpha":"verified", "beta":"verified"})
+        self.assertEqual((self.data / "dependency").read_text(), "fixture\n")
+
+    def test_docker_nat_conflict_is_rejected_before_allocating_new_ports(self):
+        self.p(provision.shutil, "which", return_value="/usr/bin/docker")
+        self.p(provision, "command", side_effect=[0, "other-container",
+              '{"80/tcp":[{"HostPort":"20443","HostIp":"0.0.0.0"}]}'])
+        self.p(provision, "event")
+        path = self.root / "ports.json"
+        path.write_text('{"ssh":21001}')
+        with self.assertRaisesRegex(ValueError, "VPN"):
+            provision.assigned_ports(path, None, 20443, extend=True)
+        self.assertEqual(json.loads(path.read_text()), {"ssh": 21001})
+
+    def test_database_using_host_network_fails_isolation_check_even_without_published_ports(self):
+        ports = {"ssh": 22001, "panel": 22002, "inbound": 443}
+        self.p(provision, "compose", side_effect=["panel", "db"])
+        bindings = {"22002/tcp": [{"HostIp":"127.0.0.1","HostPort":"22002"}],
+                    "443/tcp": [{"HostIp":"0.0.0.0","HostPort":"443"}]}
+        self.p(provision, "command", side_effect=[json.dumps(bindings), '{}'])
+        self.p(provision, "uses_ingress_bridge", side_effect=lambda container: container == "panel")
+        with self.assertRaisesRegex(RuntimeError, "bridge"):
+            provision.check_publications(ports)
