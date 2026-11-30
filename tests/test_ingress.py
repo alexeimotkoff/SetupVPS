@@ -28,6 +28,7 @@ class IngressTests(unittest.TestCase):
             defaults = Path(directory) / "ufw"
             defaults.write_text("IPV6=yes\n")
             with patch.object(ingress, "run", side_effect=run), \
+                    patch.object(ingress, "CONFIG", Path(directory) / "setup-vps/ingress.nft"), \
                     patch.object(ingress, "Path", return_value=defaults), \
                     patch.object(ingress, "ufw_files", return_value=[]), \
                     patch.object(ingress, "ufw_settings"), \

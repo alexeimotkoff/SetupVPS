@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import gzip
 import hashlib
 import io
 import ipaddress
@@ -40,6 +41,7 @@ from .server.provision import (
     SUBSCRIPTION_PORT,
     TOOL_COMMANDS,
     TOOL_FILES,
+    UBUNTU_APT_MIRROR_SH,
     desktop_access_key,
     normalize_panel_path,
     saved_panel_path,
@@ -967,7 +969,8 @@ exec(compile(source, "provision.py", "exec"), {"__name__": "__main__", "__file__
 
 
 @contextlib.contextmanager
-def staged_system_update(ssh, username, installation, errors, *, unattended=False, speedtest=True):
+def staged_system_update(ssh, username, installation, errors, *, unattended=False, speedtest=True,
+                         apt_security_mirror=None):
     source = (server.DIRECTORY / "provision.py").read_bytes()
     upload = remote_command("/usr/bin/python3", "-IB", "-c", STAGE_UPDATE_SOURCE, str(len(source)))
     guard = (
@@ -992,6 +995,8 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
     ]
     if not speedtest:
         loader_args.append("--no-speedtest")
+    if apt_security_mirror is not None:
+        loader_args.append("--apt-security-mirror" if apt_security_mirror else "--no-apt-security-mirror")
     loader = remote_command(*loader_args)
     cleanup = f"/bin/rm -f -- {path}"
     try:
@@ -1085,7 +1090,8 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
             ))
         with log.ssh_stderr() as errors, \
                 staged_system_update(ssh, username, installation, errors,
-                                     unattended=unattended, speedtest=speedtest) as command, \
+                                     unattended=unattended, speedtest=speedtest,
+                                     apt_security_mirror=saved_apt_mirror(state)) as command, \
                 subprocess.Popen(
                     [ssh[0], "-T" if unattended else "-tt", *ssh[1:], command],
                     stdout=subprocess.PIPE,
@@ -1222,14 +1228,24 @@ def ask_description(current):
 
 
 def ask_speedtest(default):
-    default_answer = tr("да", "yes") if default else tr("нет", "no")
-    prompt = tr(
+    return ask_yes_no(tr(
         "Установить Ookla Speedtest для проверки скорости VPS?\n"
         "Введите «да», чтобы установить, или «нет», чтобы пропустить.\n"
         "Enter без ввода — «{}».\n> ",
         "Install Ookla Speedtest to check the VPS network speed?\n"
         "Enter yes to install or no to skip.\nPress Enter to use the default ({}).\n> ",
-    ).format(default_answer)
+    ), default)
+
+
+def saved_apt_mirror(state, *, adding=False):
+    # Older profiles saved the wizard checkbox even when the operator left it at its default.
+    # Only an explicit CLI override persists now.
+    key = "add_apps_apt_security_mirror" if adding else "apt_security_mirror"
+    return {"regional": True, "configured": False}.get(state.get(key))
+
+
+def ask_yes_no(prompt, default):
+    prompt = prompt.format(tr("да", "yes") if default else tr("нет", "no"))
     while True:
         answer = input(prompt).strip().casefold()
         if not answer:
@@ -1400,9 +1416,12 @@ def install(args, log):
             state["vpn_port"] = vpn_port
         saved_speedtest = state.get("speedtest", False)
         speedtest = getattr(args, "speedtest", None)
+        apt_security_mirror = getattr(args, "apt_security_mirror", None)
         if getattr(args, "interactive", False):
             description = ask_description(state.get("description", ""))
             speedtest = ask_speedtest(saved_speedtest)
+        if apt_security_mirror is not None:
+            state["apt_security_mirror"] = "regional" if apt_security_mirror else "configured"
         if description is not None:
             state["description"] = description
         if speedtest and not saved_speedtest:
@@ -1415,7 +1434,7 @@ def install(args, log):
             state["desktop"]["alias"] = alias
         if not recovering_path and (
             desktop is not None or description is not None or vpn_port is not None or speedtest is not None
-            or not statepath.exists()
+            or apt_security_mirror is not None or not statepath.exists()
         ):
             profiles.save_state(statepath, state)
         username = state["username"]
@@ -1606,6 +1625,7 @@ def install(args, log):
         if "apps" in state and not state.get("verified"):
             state["app_status"] = dict.fromkeys(planned_apps(state), "verified")
         state["verified"] = True
+        state.pop("apt_security_mirror", None)
         profiles.save_state(statepath, state)
         log.note(tr("Установка и проверка доступа завершены", "Installation and access checks complete"))
         if desktop is None:
@@ -1655,18 +1675,19 @@ if ! python_ready 2>/dev/null; then
             message 'SETUP_APT_READY_RU' 'SETUP_APT_READY_EN'
         fi
         (
-            if apt_fetch -q update -o APT::Update::Error-Mode=any; then
+            UBUNTU_MIRROR_OPTIONS
+            if apt_fetch "$@" -q update -o APT::Update::Error-Mode=any; then
                 printf '%s\\n' "$result"
             else
                 printf '%s\\n' "$result"
                 recover_bullseye || exit 1
             fi
-            set -- -o DPkg::Lock::Timeout=-1 -yq --no-remove
+            set -- "$@" -o DPkg::Lock::Timeout=-1 -yq --no-remove
             if ! apt_fetch "$@" --download-only install python3; then
                 printf '%s\\n' "$result"
                 recover_bullseye "$@" --download-only install python3 || exit 1
             fi
-            apt-get "$@" -o "DPkg::Pre-Invoke::=$debconf_wait" --no-download install python3
+            bootstrap_apt_get "$@" -o "DPkg::Pre-Invoke::=$debconf_wait" --no-download install python3
         ) 9>&-
     ) 9>>"${StateDir}/daily_lock" </dev/null >&2 || fail 'APT не удалось установить python3. Подробности в журнале SSH.' 'APT could not install python3. See the SSH log.'
 fi
@@ -1684,7 +1705,18 @@ exec /usr/bin/python3 -u -B -c "$1"
     .replace("RESOLVED_CHECK", shlex.quote(RESOLVED_SH))
     .replace("BULLSEYE_404_PATTERN", BULLSEYE_MIRROR_404)
     .replace("BULLSEYE_ARCHIVE_SCRIPT", BULLSEYE_ARCHIVE_SH)
+    .replace("UBUNTU_MIRROR_OPTIONS", UBUNTU_APT_MIRROR_SH)
 )
+
+
+def bootstrap_command(loader, apt_security_mirror):
+    # Keep ssh.exe and the nested su command under the Windows command-line limit.
+    # Decode separately from stdin, which carries authentication and the installer upload.
+    script = base64.b64encode(gzip.compress(BOOTSTRAP_SH.encode("utf8"), mtime=0)).decode("ascii")
+    unpack = ('export SETUPVPS_APT_SECURITY_MIRROR="$3"; '
+              'script=$(printf %s "$1" | base64 -d | gzip -dc) && exec sh -c "$script" setup-vps "$2"')
+    mode = {None: "auto", True: "1", False: "0"}[apt_security_mirror]
+    return remote_command("sh", "-c", unpack, "setup-vps", script, loader, mode)
 
 
 def resume_connection(host, identity, trust, state, *, forwarding=False, terminal=False):
@@ -1964,6 +1996,7 @@ def provision(
     elevate = (
         "" if args.bootstrap_user == "root" else 'sudo -n -- env SSH_CONNECTION="$SSH_CONNECTION" '
     )
+    apt_security_mirror = saved_apt_mirror(state, adding=add_apps is not None)
     if add_apps is not None:
         installation = str(uuid.UUID(state["installation"]))
         username = profiles.validate_username(state["username"])
@@ -1979,7 +2012,7 @@ def provision(
         )
     elif resume:
         authenticated = "SETUPVPS-SU"
-        bootstrap = remote_command("sh", "-c", BOOTSTRAP_SH, "setup-vps", loader)
+        bootstrap = bootstrap_command(loader, apt_security_mirror)
         remote = (pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
                   if desktop is not None else resume_connection(host, identity, trust, state))
         remote.append(
@@ -1988,7 +2021,7 @@ def provision(
         )
     else:
         authenticated = None
-        bootstrap = remote_command("sh", "-c", BOOTSTRAP_SH, "setup-vps", loader)
+        bootstrap = bootstrap_command(loader, apt_security_mirror)
         remote.extend([args.bootstrap_user + "@" + host, elevate + bootstrap])
     requested_port = state.get("vpn_port")
     if add_apps is not None:
@@ -2008,6 +2041,7 @@ def provision(
             state.get("ports", {}).get("inbound", requested_port) if PANEL_APP in payload_ids else None
         ),
         "speedtest": state.get("speedtest", True) and not getattr(args, "skip_speedtest", False),
+        "apt_security_mirror": apt_security_mirror,
         "bootstrap_user": args.bootstrap_user,
         "expect_new_boot": expect_new_boot,
         "resume": resume,
@@ -2409,7 +2443,8 @@ def check_saved_app_settings(state, app_id, settings):
         ).format(APPLICATIONS[app_id].name))
 
 
-def add_applications(alias, requested, log, *, app_settings=None, unlock=None, expected_installation=None):
+def add_applications(alias, requested, log, *, app_settings=None, unlock=None, expected_installation=None,
+                     apt_security_mirror=None):
     """Extend a verified profile and finish any pending checks for the requested apps."""
     if not profiles.SAFE_ALIAS.fullmatch(alias):
         raise ValueError(tr("Недопустимый SSH-алиас", "Invalid SSH alias"))
@@ -2463,6 +2498,8 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
             verify_alias_config(alias, state, present)
             verify_alias_login(alias, state, errors)
             state["apps"] = list(parse_app_ids((*saved, *additions)))
+            if apt_security_mirror is not None:
+                state["add_apps_apt_security_mirror"] = "regional" if apt_security_mirror else "configured"
             state["base_verified"] = True
             status = state.setdefault("app_status", dict.fromkeys(present, "verified"))
             for app_id in additions:
@@ -2507,6 +2544,8 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
                     if updated != original:
                         profiles.atomic(config, updated)
                     status.update(dict.fromkeys(additions, "verified"))
+                    if all(status.get(app_id) == "verified" for app_id in planned_apps(state)):
+                        state.pop("add_apps_apt_security_mirror", None)
                     profiles.save_state(statepath, state)
                     break
             # The network probe can take minutes. Check the latest config again before publishing.

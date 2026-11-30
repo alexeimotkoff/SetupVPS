@@ -228,7 +228,8 @@ class ApplicationsTests(unittest.TestCase):
         class RequestStream(io.BytesIO):
             def write(self, data):
                 if data.endswith(b"}\n"):
-                    sent.append(json.loads(data.splitlines()[-1])["vpn_port"])
+                    request = json.loads(data.splitlines()[-1])
+                    sent.append((request["vpn_port"], request["apt_security_mirror"]))
                 return super().write(data)
 
         def session(events, code):
@@ -244,12 +245,14 @@ class ApplicationsTests(unittest.TestCase):
                 patch.object(installer, "verify_panel_access"), \
                 patch.object(installer.subprocess, "Popen", side_effect=replies):
             with self.assertRaisesRegex(ValueError, "255"):
-                installer.add_applications("demo", ["3x-ui"], log, app_settings={"3x-ui": {"vpn_port": 443}})
+                installer.add_applications("demo", ["3x-ui"], log, app_settings={"3x-ui": {"vpn_port": 443}},
+                                           apt_security_mirror=True)
             pending = profiles.read_state(profile)
             self.assertNotIn("vpn_port", pending)
             self.assertNotIn("vpn_port", pending["app_settings"]["3x-ui"])
             final = installer.add_applications("demo", ["3x-ui"], log)
-        self.assertEqual(sent, [443, None])
+        self.assertEqual(sent, [(443, True), (None, True)])
+        self.assertNotIn("add_apps_apt_security_mirror", final)
         self.assertEqual(final["ports"]["inbound"], 29956)
         self.assertEqual((final["db"], final["panel_path"]), (state["db"], state["panel_path"]))
 

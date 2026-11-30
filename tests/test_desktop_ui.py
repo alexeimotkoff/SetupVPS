@@ -16,7 +16,9 @@ if QT_AVAILABLE:
     from PySide6.QtCore import QBuffer, QCoreApplication, QEvent, QIODevice, QSettings, Qt
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton, QSystemTrayIcon
+    from PySide6.QtWidgets import (
+        QApplication, QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSystemTrayIcon,
+    )
 
 
 class OfflineBackend:
@@ -1127,6 +1129,7 @@ class DesktopUiTests(unittest.TestCase):
         wizard.username.setText("labuser")
         wizard.key_phrase.setText("different phrase")
         self.assertFalse(wizard.speedtest.isChecked())
+        self.assertFalse(any("зеркал" in box.text().lower() for box in wizard.findChildren(QCheckBox)))
         wizard.speedtest.setChecked(True)
         for word in ("провайдера", "ключа", "профил", "root", "приложений"):
             self.assertIn(word, wizard.remember.toolTip())
@@ -1161,6 +1164,66 @@ class DesktopUiTests(unittest.TestCase):
         self.until(lambda: self.window.job is None)
         self.assertEqual(percentages[-1], 100)
         self.assertEqual(self.window.page.state["alias"], "lab")
+
+    def test_application_step_fits_visible_choices_and_settings(self):
+        from setupvps import applications
+
+        extra = applications.Application("extra", ("Пример", "Example"))
+        with patch.dict(applications.APPLICATIONS, extra=extra):
+            self.button(self.window, "newVps")
+            wizard = self.window.page
+            button_y = wizard.next.y()
+            wizard.set_step(2)
+            self.app.processEvents()
+            card = wizard.applications
+            collapsed = card.height()
+            self.assertEqual(collapsed, card.sizeHint().height())
+            self.assertEqual(wizard.back.y(), button_y)
+            self.assertEqual(wizard.start.y(), button_y)
+
+            card.checks["extra"].click()
+            self.app.processEvents()
+            self.assertEqual(card.height(), collapsed)
+            card.checks["3x-ui"].click()
+            self.app.processEvents()
+            self.assertTrue(card.editors["3x-ui"]["panel_path"].isVisible())
+            self.assertGreater(card.height(), collapsed)
+            self.assertEqual(wizard.start.y(), button_y)
+
+            card.checks["3x-ui"].click()
+            self.until(lambda: card.height() == collapsed)
+            self.assertEqual(wizard.start.y(), button_y)
+
+    def test_long_application_settings_scroll_without_moving_navigation(self):
+        from setupvps import applications
+
+        options = tuple(applications.Setting(f"field{i}", "text", (f"Поле {i}", f"Field {i}")) for i in range(25))
+        extra = applications.Application("extra", ("Пример", "Example"), settings=options)
+        with patch.dict(applications.APPLICATIONS, extra=extra):
+            self.button(self.window, "newVps")
+            wizard = self.window.page
+            button_y = wizard.next.y()
+            wizard.set_step(2)
+            self.app.processEvents()
+            scroll = wizard.findChild(QScrollArea)
+            self.assertIsNotNone(scroll)
+            bar = scroll.verticalScrollBar()
+            self.assertFalse(bar.isVisible())
+
+            card = wizard.applications
+            card.checks["extra"].click()
+            self.until(bar.isVisible)
+            bar.setValue(bar.maximum())
+            last = card.editors["extra"][options[-1].key]
+            self.assertTrue(scroll.viewport().rect().contains(last.mapTo(scroll.viewport(), last.rect().center())))
+            self.assertEqual(self.window.scroll.verticalScrollBar().maximum(), 0)
+            self.assertEqual(wizard.back.y(), button_y)
+            self.assertEqual(wizard.start.y(), button_y)
+
+            card.checks["extra"].click()
+            self.until(lambda: not bar.isVisible())
+            self.assertEqual(bar.value(), 0)
+            self.assertEqual(wizard.start.y(), button_y)
 
     def test_base_setup_submits_an_explicit_empty_plan_and_skips_panel_settings(self):
         self.button(self.window, "newVps")
@@ -1197,6 +1260,7 @@ class DesktopUiTests(unittest.TestCase):
         choice = dialog.findChild(QCheckBox, "choose-3x-ui")
         self.assertFalse(choice.isChecked())
         choice.click()
+        self.assertFalse(any("зеркал" in box.text().lower() for box in dialog.findChildren(QCheckBox)))
         dialog.applications.editors["3x-ui"]["panel_path"].setText("/added/")
         self.backend.release.clear()
         self.button(dialog, "submit")
@@ -1246,7 +1310,8 @@ class DesktopUiTests(unittest.TestCase):
     def test_interrupted_addition_reopens_saved_plan_and_preserves_settings(self):
         state = self.backend.states["demo"]
         state.update(apps=["3x-ui"], app_status={"3x-ui": "installed"}, base_verified=True,
-                     app_settings={"3x-ui": {"vpn_port": 24443}}, panel_path="/pending/")
+                     app_settings={"3x-ui": {"vpn_port": 24443}}, panel_path="/pending/",
+                     add_apps_apt_security_mirror=True)
         self.window.reload_profiles()
         self.assertIsNone(self.window.page.findChild(QPushButton, "openPanel"))
         self.button(self.window.page, "addApplications")
@@ -1338,6 +1403,31 @@ class DesktopUiTests(unittest.TestCase):
             self.assertIn("Installation interrupted", page.current.text())
             self.assertIn("SSH", page.current.text())
             self.assertIn("Steps remaining", page.remaining.text())
+
+    def test_apt_cache_lock_info_updates_the_heading_without_advancing_progress(self):
+        from setupvps.desktop.ui import InstallProgress
+        from setupvps.log import RunLog
+        from setupvps.server import provision
+
+        for lang, waiting in (("ru", "Ожидание освобождения блокировки APT"), ("en", "Waiting for the APT lock")):
+            with self.subTest(lang=lang), patch.dict(os.environ, SETUPVPS_LANGUAGE=lang), tempfile.TemporaryDirectory() as root:
+                page = InstallProgress("fixture", "192.0.2.1", lambda: None)
+                self.addCleanup(page.close)
+                with RunLog(Path(root), "fixture", page.append, on_phase=page.phase_changed.emit) as log, \
+                        patch.object(provision, "event", side_effect=lambda **event: log.note(event["info"])):
+                    log.step("APT", phase="update")
+                    self.app.processEvents()
+                    active, percent = page.current.text(), page.indicator.value()
+                    monitor = provision.AptAcquireProgress()
+                    monitor.line("Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend.", 0)
+                    self.app.processEvents()
+                    self.assertEqual(page.current.text(), waiting)
+                    self.assertEqual(page.indicator.value(), percent)
+                    monitor.line("dlstatus:1:5.0000:Retrieving file 1 of 5", 10)
+                    monitor.tick(10)
+                    self.app.processEvents()
+                    self.assertEqual(page.current.text(), active)
+                    self.assertEqual(page.indicator.value(), percent)
 
     def test_close_waiting_for_setup_reports_only_install_result(self):
         with self.notification_area() as send:
@@ -1449,6 +1539,7 @@ class DesktopUiTests(unittest.TestCase):
         self.until(lambda: self.window.job is None)
         self.assertTrue(self.backend.installed["resume"])
         self.assertIs(self.backend.installed["speedtest"], False)
+        self.assertNotIn("apt_security_mirror", self.backend.installed)
         self.assertEqual(self.backend.installed["vpn_port"], 21000)
         self.assertIn("Проверка SSH прервана", self.window.page.history.toPlainText())
         self.button(self.window.page, "openLog")

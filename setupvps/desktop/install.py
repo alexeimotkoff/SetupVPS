@@ -340,7 +340,8 @@ def run_install(settings, progress, *, on_phase=None):
         desktop = DesktopAuth(values, log.note, values["key_passphrase"])
         args = SimpleNamespace(**{k: values[k] for k in ("host", "alias", "description", "username", "initial_port",
                                                           "bootstrap_user", "bootstrap_key", "vpn_port", "panel_path",
-                                                          "speedtest", "resume", "apps", "app_settings")},
+                                                          "speedtest", "resume", "apps",
+                                                          "app_settings")},
                                desktop=desktop)
         try:
             installer.install(args, log)

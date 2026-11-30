@@ -49,6 +49,42 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertFalse((self.root / "usr/local/sbin/vps-desktop").exists())
         self.assertFalse((self.root / "etc/setup-vps/xray-logrotate.conf").exists())
 
+    def test_base_firewall_first_install_and_resume_persist_rules_without_panel_assets(self):
+        ports = {"ssh": 21001}
+        source = Path(provision.__file__).parent
+        assets = {name: (source / name).read_text(encoding="utf8") for name in provision.BASE_ASSETS}
+        provision.install_server_assets(assets, ports, system_root=self.root)
+        roles = self.root / "ports.json"
+        roles.write_text(json.dumps(ports))
+        rules = self.root / "etc/setup-vps/ingress.nft"
+        snapshot = rules.with_suffix(".active")
+        defaults = self.root / "etc/default/ufw"
+        defaults.parent.mkdir(exist_ok=True)
+        defaults.write_text("IPV6=yes\n")
+        loaded = []
+
+        def run(*args, data=None):
+            if args == ("nft", "-f", "-"):
+                loaded.append(data)
+            if args == ("nft", "-n", "-s", "list", "table", "inet", "setup_vps"):
+                return "active nft rules\n"
+            if args == ("ufw", "status", "verbose"):
+                return "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n"
+            return ""
+
+        self.p(ingress, "PORTS", new=roles)
+        self.p(ingress, "CONFIG", new=rules)
+        self.p(ingress, "SNAPSHOT", new=snapshot)
+        self.p(ingress, "Path", side_effect=lambda name: defaults if name == "/etc/default/ufw" else Path(name))
+        self.p(ingress, "run", side_effect=run)
+        self.p(ingress, "ufw_settings")
+        self.p(ingress, "ufw_files", return_value=[])
+        ingress.main("--install")
+        ingress.main("--install")
+        self.assertEqual(loaded, [ingress.nft_rules(ports["ssh"], set(), containers=False)])
+        self.assertEqual(rules.read_text(), loaded[0])
+        self.assertEqual(snapshot.read_text(), "active nft rules\n")
+
     def test_base_firewall_verification_requires_no_publication_file(self):
         roles = self.root / "ports.json"
         roles.write_text('{"ssh": 21001}')
@@ -175,10 +211,13 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.p(provision.os, "umask")
         self.p(provision.sys, "stdin", new=SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n")))
         self.commands = []
+        self.ssh_jail_status = Mock(return_value=0)
         def run(*args, **options):
             self.commands.append(args)
             if args[:2] == ("dpkg", "--print-architecture"):
                 return "amd64"
+            if args == ("fail2ban-client", "status", "sshd"):
+                return self.ssh_jail_status()
             return "" if options.get("capture") else 0
         self.p(provision, "command", side_effect=run)
         self.p(provision, "apt_daily_session", side_effect=contextlib.nullcontext)
@@ -193,20 +232,65 @@ class ApplicationProvisionTests(unittest.TestCase):
                 "bootstrap_user": "root", "initial_port": 22, "pub": "ssh-ed25519 AAAA",
                 "public_ip": "203.0.113.10", "speedtest": False, "resume": True}
 
-    def test_resuming_base_completes_host_checks_without_app_work(self):
+    def base_resume_request(self):
         req = self.fixture_host()
-        for name in ("ensure_resolved", "secure_ingress", "configure_fail2ban", "validate_sshd"):
+        for name in ("ensure_resolved", "secure_ingress", "validate_sshd"):
             self.p(provision, name)
         self.p(provision, "prepare_ssh", return_value=True)
         self.p(provision, "prepare_system", return_value=None)
+        return req
+
+    def test_resume_scopes_the_security_mirror_to_the_selected_ubuntu_run(self):
+        req = self.fixture_host()
+        (self.root / "etc/os-release").write_text("ID=ubuntu\nVERSION_CODENAME=noble\n")
+        self.p(provision.sys, "stdin", new=SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\nPORTS OK\n")))
+        suites = []
+
+        def stop_before_cutover(*args):
+            suites.append(provision.APT_SECURITY_SUITE.get())
+            return False
+
+        self.p(provision, "prepare_ssh", side_effect=stop_before_cutover)
+        for enabled in (True, False):
+            req["apt_security_mirror"] = enabled
+            provision.deploy(req)
+            self.assertIsNone(provision.APT_SECURITY_SUITE.get())
+        self.assertEqual(suites, ["noble", None])
+
+    def test_resuming_base_waits_for_ssh_jail_and_completes_without_app_work(self):
+        req = self.base_resume_request()
+        self.ssh_jail_status.side_effect = [RuntimeError("Failed to access socket"),
+                                            RuntimeError("Jail 'sshd' does not exist"), 0]
+        self.p(provision.time, "sleep")
         for name in ("select_docker_packages", "build_stack", "install_desktop_access", "panel_source"):
             self.p(provision, name, side_effect=AssertionError("app work in base"))
         provision.deploy(req)
+        self.assertEqual(self.ssh_jail_status.call_count, 3)
+        self.assertEqual(self.commands.count(("systemctl", "restart", "fail2ban")), 1)
         self.assertEqual((self.root / "etc/setup-vps-install-id").read_text().strip(), "example")
         self.assertEqual(json.loads((self.data / "applications.json").read_text())["apps"], [])
         self.assertIn({"ports": {"ssh": 22001}}, self.events)
         self.assertIn({"applied": True}, self.events)
         self.assertFalse(any("docker" in cmd for cmd in self.commands))
+
+    def test_unavailable_ssh_jail_stops_base_verification_with_the_client_error(self):
+        req = self.base_resume_request()
+        self.ssh_jail_status.side_effect = RuntimeError("Jail 'sshd' does not exist")
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            self.assertLessEqual(elapsed, 30)
+
+        self.p(provision.time, "monotonic", side_effect=lambda: elapsed)
+        self.p(provision.time, "sleep", side_effect=sleep)
+        with self.assertRaisesRegex(RuntimeError, "Jail 'sshd' does not exist"):
+            provision.deploy(req)
+        self.assertGreater(elapsed, 0)
+        self.assertFalse(json.loads((self.data / "applications.json").read_text()).get("base_verified"))
+        self.assertFalse((self.root / "etc/setup-vps-install-id").exists())
+        self.assertNotIn({"applied": True}, self.events)
 
     def test_addition_requires_both_completed_installation_and_saved_username(self):
         req = self.fixture_host()

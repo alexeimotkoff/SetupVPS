@@ -13,7 +13,7 @@ from datetime import datetime
 from itertools import islice
 from urllib.parse import quote
 
-from .server.provision import APT_DAILY_READY, APT_DAILY_READY_EN, APT_DAILY_WAIT, APT_DAILY_WAIT_EN
+from .server.provision import APT_CACHE_WAIT, APT_DAILY_READY, APT_DAILY_READY_EN, APT_DAILY_WAIT, APT_DAILY_WAIT_EN
 from .server.setup_i18n import tr
 
 
@@ -175,7 +175,7 @@ class RunLog:
             if safe in DAILY_READY:
                 self._finish_apt_wait()
                 return
-            if safe in DAILY_WAIT or (
+            if safe in DAILY_WAIT or safe in APT_CACHE_WAIT or (
                 kind in ("SSH", "VPS") and safe.startswith(("Waiting for cache lock: ", "Ожидание блокировки APT: "))
             ):
                 self._show_apt_wait(kind, safe)

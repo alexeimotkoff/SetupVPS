@@ -604,6 +604,7 @@ def verify(ssh, ports, *, containers=True):
 def apply(ssh, ports, install, *, containers=True):
     ufw_settings()
     contents = nft_rules(ssh, ports, containers=containers)
+    CONFIG.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.
     run("nft", "-f", "-", data=contents)

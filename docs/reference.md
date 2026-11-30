@@ -48,6 +48,7 @@ To use options, open PowerShell in the extracted folder. For a new installation 
 | `--bootstrap-key "C:\Keys\vps.key"` | Provider-issued private key for the initial login. |
 | `--vpn-port 24443` | First public VPN TCP port for 3x-ui. The wizard chooses an available port if omitted. |
 | `--speedtest` / `--no-speedtest` | Install or skip Ookla Speedtest. Without a flag, the wizard uses the profile's previous choice. New profiles default to skipping it. |
+| `--apt-security-mirror` / `--no-apt-security-mirror` | On Ubuntu, the first flag selects the configured official country mirror immediately. The second disables automatic fallback. The explicit choice is saved until setup completes. Debian ignores both flags. |
 | `--panel-path /team/desk/` | 3x-ui panel path. Use ASCII letters, digits, `-`, `_`, `.` or `~` and a single `/` between segments. Spaces and whole segments `.` or `..` are invalid. Use `/` for the root path. The default is 20 random ASCII letters. |
 | `--list-aliases` | Show known SSH aliases on the PC. |
 | `--credentials-by-alias my-vps` | Show SSH details and saved passwords offline. The panel URL appears for 3x-ui. |
@@ -89,6 +90,10 @@ If interrupted, repeat the addition for the same alias. The wizard checks what w
 ## If installation is interrupted
 
 After a transient network failure, the wizard waits **60 seconds** and retries the download once. This covers APT indexes and packages, 3x-ui sources and dependencies, the PostgreSQL image and optional Speedtest. The log shows the wait. A second failure for a required download stops the wizard. A Speedtest failure produces a warning. Signature and checksum failures require immediate attention.
+
+During APT downloads, the wizard reports the mirror and transfer progress. Three minutes without progress triggers the same retry. When a minimal image first needs Python, APT uses a three-minute timeout per HTTP or HTTPS connection. Applying packages with dpkg can take longer and runs to completion.
+
+On Ubuntu, setup starts with the VPS's configured APT sources. After a network failure reaching `security.ubuntu.com`, it retries using an official country mirror if one is configured for that release. It uses a temporary copy of the sources with their original signature settings. If there is no eligible mirror, setup retries the original source. A signature error stops the operation. Debian uses its own sources.
 
 **To resume on the same VPS**, check the stage, error and log path at the end of the output. Resolve the cause, then run the wizard from the same PC and Windows account. Enter the previous IP, alias, initial SSH port and provider username. If you originally passed command-line options, repeat the command. Resume uses the application plan and progress saved on the PC and VPS, along with the original key, ports and passwords. An explicit empty list means base setup only. Older profiles without an application list retain the original 3x-ui plan. To extend a verified profile, use **Add applications**.
 

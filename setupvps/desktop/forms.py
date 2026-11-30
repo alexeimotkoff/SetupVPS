@@ -10,7 +10,7 @@ from PySide6.QtGui import QPixmap, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
-    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import applications, installer
@@ -89,18 +89,19 @@ class ApplicationChoices(QFrame):
             layout.addWidget(check)
             self.checks[app_id] = check
             self.editors[app_id] = {}
-            group = QWidget()
-            rows = fields()
-            group.setLayout(rows)
-            for option in module.settings:
-                value = values.get(app_id, {}).get(option.key)
-                editor = port_entry(value) if option.kind == "port" else line(value, option.hint)
-                self.editors[app_id][option.key] = editor
-                rows.addRow(option.label, editor)
-            layout.addWidget(group)
-            group.setVisible(check.isChecked() and app_id not in self.installed)
-            if app_id not in self.installed:
-                check.toggled.connect(group.setVisible)
+            if module.settings:
+                group = QWidget()
+                rows = fields()
+                group.setLayout(rows)
+                for option in module.settings:
+                    value = values.get(app_id, {}).get(option.key)
+                    editor = port_entry(value) if option.kind == "port" else line(value, option.hint)
+                    self.editors[app_id][option.key] = editor
+                    rows.addRow(option.label, editor)
+                layout.addWidget(group)
+                group.setVisible(check.isChecked() and app_id not in self.installed)
+                if app_id not in self.installed:
+                    check.toggled.connect(group.setVisible)
             check.toggled.connect(self.changed)
         layout.addStretch()
 
@@ -298,7 +299,15 @@ class InstallForm(QWidget):
         selected = applications.planned_apps(self.profile) if self.resume else options.get("apps", ())
         self.applications = ApplicationChoices(selected=selected, locked=applications.APPLICATIONS if self.resume else (),
                                                values=saved_app_settings({**options, **self.profile}))
-        self.steps.addWidget(self.applications)
+        self.applications.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        # The other steps size the navigation area. Long application lists scroll within it.
+        scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self.applications)
+        self.steps.addWidget(scroll)
         if self.resume and "3x-ui" in selected:
             panel = self.applications.editors["3x-ui"]
             panel["vpn_port"].setEnabled(not bool(ports.get("inbound")))

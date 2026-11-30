@@ -76,6 +76,10 @@ def main():
                        "Установить Ookla Speedtest на VPS (по умолчанию выключено)",
                        "Install Ookla Speedtest on the VPS (disabled by default)",
                    ))
+    p.add_argument("--apt-security-mirror", action=argparse.BooleanOptionalAction, help=tr(
+        "Выбрать региональное зеркало Ubuntu сразу или отключить автоматическое переключение",
+        "Select the Ubuntu country mirror immediately or disable automatic fallback",
+    ))
     p.add_argument(
         "--vpn-port", type=int, help=tr(
             "TCP-порт первого VPN-подключения (по умолчанию случайный)",
@@ -290,6 +294,7 @@ def main():
                     elif args.add_apps is not None:
                         state = installer.add_applications(
                             args.alias, args.add_apps, log, app_settings=args.app_settings,
+                            apt_security_mirror=args.apt_security_mirror,
                             expected_installation=state["installation"],
                         )
                         installer.print_installation_result(installer.saved_receipt(statepath.stem, state), state)

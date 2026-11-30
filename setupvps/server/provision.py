@@ -15,6 +15,7 @@ import secrets
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,12 +23,13 @@ import tempfile
 import time
 import traceback
 import uuid
+from contextvars import ContextVar
 from functools import partial
 from http.client import IncompleteRead
 from pathlib import Path
 from types import ModuleType
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from urllib.request import (
     Request,
     urlopen,
@@ -43,10 +45,16 @@ APT_DAILY_WAIT = "Ожидание фонового обновления APT"
 APT_DAILY_READY = "Блокировка фонового обновления APT освобождена."
 APT_DAILY_WAIT_EN = "Waiting for the background APT update"
 APT_DAILY_READY_EN = "The background APT update lock was released."
+APT_CACHE_WAIT = ("Ожидание блокировки APT", "Waiting for the APT cache lock")
 DOWNLOAD_RETRY_DELAY = 60
+APT_ACQUIRE_IDLE = 180
+APT_PROGRESS_OPTIONS = ("-o", "quiet=0", "-o", "APT::Color=0", "-o", "APT::Status-Fd=1",
+                        "-o", "Debug::Acquire::Progress=1", "-o", "Debug::pkgAcquire=1")
+APT_SECURITY_SUITE = ContextVar("apt_security_suite", default=None)
+APT_FALLBACK_SUITE = ContextVar("apt_fallback_suite", default=None)
 # Also used by grep -Ei before system Python is available. LC_ALL=C for APT and Git.
 TRANSIENT_TRANSFER = (
-    r"connection (was )?(reset|refused|aborted|timed out)|could not connect|couldn.t connect|"
+    r"connection (was )?(reset|refused|aborted|timed out|failed)|could not connect|couldn.t connect|"
     r"failed to connect to|network is unreachable|no route to host|broken pipe|"
     r"temporary failure (in name resolution|resolving)|could not resolve (host|proxy)|"
     r"i/o timeout|timed out|tls handshake timeout|timeout awaiting response headers|client\.timeout exceeded|"
@@ -158,6 +166,35 @@ def retry_download(label, fetch, *args, **kwargs):
     return fetch(*args, **kwargs)
 
 
+class UbuntuMirrorUnavailable(RuntimeError):
+    """The configured sources have no eligible replacement for this security suite."""
+
+
+def retry_apt_download(label, fetch, *args, refresh_indexes=False, **kwargs):
+    try:
+        return fetch(*args, **kwargs)
+    except (OSError, RuntimeError, IncompleteRead) as exc:
+        if not transient_transfer(exc):
+            raise
+        suite = APT_FALLBACK_SUITE.get() if not APT_SECURITY_SUITE.get() and re.search(
+            r"(?<![\w.-])security\.ubuntu\.com(?=[:,/\s)]|$)", str(exc), re.I) else None
+    wait_download_retry(label)
+    if suite:
+        token = APT_SECURITY_SUITE.set(suite)
+        try:
+            if refresh_indexes:
+                # APT needs the new origin's signed indexes to resolve package downloads.
+                _update_apt_indexes()
+            return fetch(*args, **kwargs)
+        except UbuntuMirrorUnavailable as exc:
+            APT_SECURITY_SUITE.reset(token)
+            event(info=str(exc))
+        except BaseException:
+            APT_SECURITY_SUITE.reset(token)
+            raise
+    return fetch(*args, **kwargs)
+
+
 def fetch_bytes(request, size, timeout, label):
     def fetch():
         try:
@@ -182,22 +219,234 @@ def timeout_command(args, seconds, kill_after=None):
     return ["/usr/bin/timeout", stop, str(seconds), *args]
 
 
+def apt_safe_uri(match):
+    # Keep the public repository identity used by mirror recovery. Paths in private
+    # sources, userinfo and query parameters can contain credentials.
+    try:
+        uri = urlsplit(match[0])
+        host = uri.hostname or ""
+        if not re.fullmatch(r"[a-zA-Z0-9.:-]+", host):
+            return "<repository>"
+    except ValueError:
+        return "<repository>"
+    path = "/"
+    if host in ("deb.debian.org", "security.debian.org") and re.match(r"/debian-security(?:/|$)", uri.path):
+        path = "/debian-security/"
+    if ":" in host:
+        host = "[" + host + "]"
+    return uri.scheme + "://" + host + path
+
+
+APT_URI = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]+")
+
+
+class AptAcquireProgress:
+    def __init__(self):
+        self.sizes = {}
+        self.observed = 0
+        self.amount = ""
+        self.counted = 0
+        self.item = self.percent = 0
+        self.host = ""
+        self.queued = {}
+        self.expect_path = False
+        self.last_progress = None
+        self.next_report = self.next_sample = 0
+        self.waiting_lock = False
+
+    @staticmethod
+    def file_size(path):
+        # APT may already have renamed a completed download.
+        try:
+            return path.lstat().st_size
+        except OSError:
+            return 0
+
+    def line(self, line, now):
+        # APT may connect and wait for HTTP headers without ever printing Get:.
+        # Its acquisition queue records the repositories before that first response.
+        queued = re.search(r"(?:^|\])Fetching (\S+)$", line)
+        if queued:
+            host = (urlsplit(APT_URI.sub(apt_safe_uri, queued[1])).hostname
+                    if queued[1].startswith(("http://", "https://")) else None)
+            self.expect_path = bool(host)
+            if host:
+                self.queued[host] = self.queued.get(host, 0) + 1
+                if self.last_progress is None:
+                    self.last_progress = now
+            return
+        if self.expect_path and line.startswith("to "):
+            self.expect_path = False
+            path = Path(line[3:])
+            if path.is_absolute():
+                self.sizes[path] = self.file_size(path)
+            return
+        if line.startswith("Dequeuing "):
+            self.sizes.pop(Path(line[10:]), None)
+            return
+        done = re.search(r"Dequeued from https?:([a-zA-Z0-9.:-]+)$", line)
+        if done:
+            host = done[1].lower()
+            if self.queued.get(host, 0) > 1:
+                self.queued[host] -= 1
+            else:
+                self.queued.pop(host, None)
+            return
+        if "Waiting for cache lock:" in line:
+            if not self.waiting_lock:
+                event(info=tr(*APT_CACHE_WAIT))
+            self.waiting_lock = True
+            self.last_progress = None
+            return
+        if line.startswith(("Fetched ", "Reading package lists", "Download complete")):
+            self.last_progress = None
+            fetched = re.match(r"Fetched ([0-9.,]+ *[kMGTPEZY]?B)\b", line)
+            if fetched:
+                event(info=tr("APT получил ", "APT fetched ") + fetched[1])
+            return
+        # With quiet=0 APT reports the connecting host before it receives any headers.
+        # The status FD and the terminal's CR-delimited meter can share one pipe record.
+        host = re.search(r"\[Connecting to ([a-zA-Z0-9.:-]+)(?: |\])", line)
+        source = re.match(r"(?:Get|Hit|Ign|Err):[0-9]+ (\S+://\S+)", line)
+        if source:
+            safe = APT_URI.sub(apt_safe_uri, source[1])
+            host_name = urlsplit(safe).hostname
+        else:
+            host_name = host[1] if host else None
+        if host_name:
+            if not self.host:
+                self.next_report = now
+            self.host = host_name
+        pulse = re.search(r"dlstatus:(\d+):(\d+(?:\.\d+)?):", line)
+        if not (host_name or pulse):
+            # The machine status stream contains percentages. APT's aggregate byte
+            # counter is emitted by Debug::Acquire::Progress on the same pulse.
+            amount = re.search(r"\] Bytes: (\d+(?:\.\d+)?) *([kMGTPEZY]?)\s*/", line)
+            if amount:
+                count = float(amount[1]) * 1000 ** " kMGTPEZY".index(amount[2] or " ")
+                self.amount = (amount[1] + " " + amount[2]).rstrip() + "B"
+                if count > self.counted and self.last_progress is not None:
+                    self.last_progress = now
+                self.counted = max(self.counted, count)
+            return
+        self.waiting_lock = False
+        if self.last_progress is None:
+            self.last_progress = now
+        if pulse:
+            item, percent = int(pulse[1]), float(pulse[2])
+            if item > self.item:
+                self.last_progress = now
+            self.item, self.percent = max(self.item, item), percent
+            if percent >= 100:
+                self.last_progress = None
+
+    def tick(self, now):
+        if self.last_progress is None:
+            return
+        if now >= self.next_sample:
+            # The queue supplies exact destination filenames, including custom APT
+            # paths. Sample only network items, excluding local decompression.
+            sizes = {path: self.file_size(path) for path in self.sizes}
+            growth = sum(max(0, size - self.sizes[path]) for path, size in sizes.items())
+            if growth:
+                self.observed += growth
+                self.last_progress = now
+            self.sizes = sizes
+            self.next_sample = now + 1
+        idle = int(now - self.last_progress)
+        hosts = ", ".join(list(self.queued)[:4]) if self.queued else self.host
+        source = " · " + hosts if hosts else ""
+        if now - self.last_progress >= APT_ACQUIRE_IDLE:
+            raise TimeoutError(tr(
+                "Загрузка APT{source} остановлена после {sec} с без прогресса.",
+                "APT download{source} timed out after {sec} s without progress.",
+            ).format(source=source, sec=APT_ACQUIRE_IDLE))
+        if now >= self.next_report:
+            amount = self.amount
+            if not amount or (self.observed and amount == "0B"):
+                amount = tr("{n} байт во временных файлах", "{n} bytes in partial files").format(n=self.observed)
+            status = f"APT{source} · {amount} · {self.percent:g}%"
+            if idle >= 15:
+                status += tr(" · без прогресса {sec} с", " · no progress for {sec} s").format(sec=idle)
+            event(info=status)
+            self.next_report = now + 15
+
+
+def run_apt_acquire(argv):
+    progress = AptAcquireProgress()
+    diagnostics = []
+    warning = invalid = ""
+    pending = b""
+    # Only update and --download-only reach this process group. dpkg and its
+    # maintainer scripts always run separately, without the acquisition timer.
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True, env=dict(os.environ, LC_ALL="C")) as process:
+        try:
+            while True:
+                readable, _, _ = select.select([process.stdout], [], [], min(1, APT_ACQUIRE_IDLE))
+                now = time.monotonic()
+                if readable:
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    records = re.split(br"[\r\n]", pending + chunk)
+                    pending = records.pop()[-8192:] if chunk else b""
+                    for record in records:
+                        line = record.decode(errors="replace").strip()
+                        if not line:
+                            continue
+                        progress.line(line, now)
+                        if line.startswith(("E:", "W:", "N:")) or record.startswith(b"  "):
+                            line = re.sub(r"[\x00-\x1f\x7f]", " ", APT_URI.sub(apt_safe_uri, line))[:600]
+                            diagnostics.append(line)
+                            del diagnostics[:-8]
+                            if line.startswith("W: Failed to fetch "):
+                                warning = line
+                            if re.search(INVALID_TRANSFER, line, re.I):
+                                invalid = line
+                    if not chunk:
+                        while process.poll() is None:
+                            progress.tick(time.monotonic())
+                            with contextlib.suppress(subprocess.TimeoutExpired):
+                                process.wait(timeout=min(1, APT_ACQUIRE_IDLE))
+                        break
+                progress.tick(now)
+        except BaseException as exc:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5)
+                # apt-get can exit on TERM while a method in its group is still alive.
+                os.killpg(process.pid, signal.SIGKILL)
+            if isinstance(exc, TimeoutError) and invalid:
+                raise RuntimeError(invalid) from exc
+            raise
+    # Retain a failed index warning even if APT exits zero or reports more messages.
+    priority = [line for line in (warning, invalid) if line]
+    detail = "\n".join([*(line for line in diagnostics if line not in priority), *priority]).encode()
+    return subprocess.CompletedProcess(argv, process.returncode, stdout=detail, stderr=detail)
+
+
 def command(*args, data=None, capture=False, quiet=False, check=True, label=None, timeout=None, kill_after=None,
-            combined_output=False):
+            combined_output=False, apt_progress=False):
     # Command arguments can contain the panel password. Never interpolate argv into errors.
     stream = subprocess.PIPE if capture else (subprocess.DEVNULL if quiet else sys.stderr)
-    argv = [str(v) for v in args]
-    if timeout is not None:
-        argv = timeout_command(argv, timeout, kill_after)
     errors = subprocess.PIPE if quiet and check else (subprocess.DEVNULL if quiet else sys.stderr)
-    p = subprocess.run(
-        argv,
-        input=data,
-        stdin=subprocess.DEVNULL if data is None else None,
-        stdout=stream,
-        stderr=subprocess.STDOUT if combined_output else errors,
-        check=False,
-    )
+    with apt_mirror_args([str(v) for v in args], APT_SECURITY_SUITE.get()) as argv:
+        if timeout is not None:
+            argv = timeout_command(argv, timeout, kill_after)
+        if apt_progress:
+            # Last options override package operations' -q. Status-Fd gives a
+            # locale-independent acquisition phase and progress, including over SSH.
+            argv = [*argv, *APT_PROGRESS_OPTIONS]
+            p = run_apt_acquire(argv)
+        else:
+            p = subprocess.run(
+                argv,
+                input=data,
+                stdin=subprocess.DEVNULL if data is None else None,
+                stdout=stream,
+                stderr=subprocess.STDOUT if combined_output else errors,
+                check=False,
+            )
     if check and p.returncode:
         if label is None:
             label = Path(str(args[0])).name
@@ -1383,11 +1632,12 @@ def apt_daily_session():
 
 
 def download_apt_packages(*args):
-    retry_download(tr(
+    retry_apt_download(tr(
         "Загрузка пакетов APT",
         "Downloading APT packages",
     ), command, "apt-get", "-o", "Acquire::Retries=0",
-                   "-o", "DPkg::Lock::Timeout=-1", "--download-only", *args, quiet=True)
+                   "-o", "DPkg::Lock::Timeout=-1", "--download-only", *args, quiet=True, apt_progress=True,
+                   refresh_indexes=True)
 
 
 def change_packages(*args, before_ssh=False, local_deb=None):
@@ -1565,7 +1815,7 @@ def ensure_resolved():
 
 
 def update_apt_indexes(*options):
-    retry_download(tr("Обновление индексов APT", "Updating APT package indexes"), _update_apt_indexes, *options)
+    retry_apt_download(tr("Обновление индексов APT", "Updating APT package indexes"), _update_apt_indexes, *options)
 
 
 def _update_apt_indexes(*options):
@@ -1573,11 +1823,10 @@ def _update_apt_indexes(*options):
     while True:
         try:
             output = command("apt-get", "-o", "Acquire::Retries=0", "-o", "APT::Update::Error-Mode=any",
-                             *options, "update", quiet=True, capture=True, combined_output=True)
+                             *options, "update", quiet=True, capture=True, combined_output=True, apt_progress=True)
             if output:
-                warnings = [line for line in output.splitlines() if line.startswith("W: Failed to fetch ")]
-                if warnings:
-                    raise RuntimeError("\n".join(warnings))
+                if any(line.startswith("W: Failed to fetch ") for line in output.splitlines()):
+                    raise RuntimeError(output)
                 print(output, file=sys.stderr, flush=True)
             return
         except RuntimeError as exc:
@@ -1594,11 +1843,68 @@ def _update_apt_indexes(*options):
 
 # Used by the Python bootstrap and the staged archive check. Keep result available
 # to their lock/404 handlers and report the wait before sleeping.
+APT_BOOTSTRAP_OUTPUT = r'''
+use strict;
+use warnings;
+my ($host, $next_report, @tail, $warning, $invalid);
+while (<STDIN>) {
+    chomp;
+    # Only the hostname of a private source is safe to expose. The official
+    # Debian security path is needed by the signed archive recovery check.
+    s{([a-z][a-z0-9+.-]*://)(\S+)}{
+        my ($scheme, $uri) = ($1, $2);
+        $uri =~ s{\A[^/?#]*@}{};
+        my ($name) = $uri =~ m{\A(\[[\da-f:]+\]|[a-z\d.-]+)(?=[:/?#]|\z)}i;
+        !$name ? "<repository>" : $scheme . $name .
+            ($uri =~ m{\A(?:security|deb)\.debian\.org/debian-security(?:/|\z)}i ? "/debian-security/" : "/")
+    }gei;
+    if (/^(?:Fetching|(?:Get|Ign|Err|Hit):\d+) https?:\/\/([^\/ ]+)/) {
+        $host = $1;
+        next;
+    }
+    if (/^\[ *[\d.e+-]+\] Bytes: ([\d.]+ *[kMGTPEZY]?) *\/.*# Files: (\d+) \/ (\d+)/i) {
+        if (!$next_report || time >= $next_report) {
+            my ($amount, $done, $total) = ($1, $2, $3);
+            $amount =~ s/ +$//;
+            print STDERR "APT ", ($host // ""), " · ${amount}B · $done/$total\n";
+            $next_report = time + 15;
+        }
+        next;
+    }
+    next if /^\s*(?:to |Queue is:|Dequeu|Fetching |Starting |Done |$)/;
+    $_ = substr($_, 0, 600);
+    $warning = $_ if /^W: Failed to fetch /;
+    $invalid = $_ if /INVALID_TRANSFER/i;
+    push @tail, $_;
+    shift @tail if @tail > 8;
+}
+print "$_\n" for grep { defined } @tail, $warning, $invalid;
+'''.replace("INVALID_TRANSFER", INVALID_TRANSFER)
+
 APT_FETCH_SH = SHELL_MESSAGE + (r'''
+bootstrap_apt_get() {
+    if [ -n "${ubuntu_mirror_main:-}" ]; then
+        set -- -o "Dir::Etc::sourcelist=$ubuntu_mirror_main" -o "Dir::Etc::sourceparts=$mirror_dir/parts" \
+            -o APT::Get::List-Cleanup=0 "$@"
+    fi
+    apt-get "$@"
+}
+apt_fetch_once() (
+    status_file=$(mktemp) || exit 1
+    trap 'rm -f "$status_file"' EXIT
+    {
+        code=0
+        bootstrap_apt_get -o Acquire::Retries=0 -o Acquire::http::Timeout=IDLE -o Acquire::https::Timeout=IDLE \
+            -o Debug::pkgAcquire=1 -o Debug::Acquire::Progress=1 "$@" 2>&1 || code=$?
+        printf '%s\n' "$code" > "$status_file"
+    } | perl -e APT_BOOTSTRAP_FILTER || exit 1
+    read -r code < "$status_file" || exit 1
+    exit "$code"
+)
 apt_fetch() {
     retried= waiting=
     while :; do
-        if result=$(apt-get -o Acquire::Retries=0 "$@" 2>&1); then
+        if result=$(apt_fetch_once "$@"); then
             if ! printf '%s\n' "$result" | grep -Eq '^W: Failed to fetch '; then return 0; fi
             status=100
         else
@@ -1612,19 +1918,34 @@ apt_fetch() {
                 fi
                 waiting=yes; sleep 2 || return $?; continue ;;
         esac
-        if [ -n "$retried" ] || printf '%s\n' "$result" | grep -Eiq 'INVALID_TRANSFER' ||
+        if printf '%s\n' "$result" | grep -Eiq 'INVALID_TRANSFER' ||
            ! printf '%s\n' "$result" | grep -Eiq 'TRANSIENT_TRANSFER'; then
             return "$status"
         fi
+        [ -z "$retried" ] || return "$status"
         printf '%s\n' "$result" >&2
         setupvps_message 'Загрузка APT. Повтор через RETRY_DELAY с (попытка 2 из 2).' \
             'APT download. Retrying in RETRY_DELAY s (attempt 2 of 2).' >&2
         sleep RETRY_DELAY || return $?
         retried=yes
+        if [ "${ID:-}" = ubuntu ] && [ "${SETUPVPS_APT_SECURITY_MIRROR:-auto}" = auto ] &&
+           [ -z "${ubuntu_mirror_main:-}" ] &&
+           printf '%s\n' "$result" | grep -Eiq '(^|[^[:alnum:]_.-])security[.]ubuntu[.]com([:,/)[:space:]]|$)'; then
+            if stage_ubuntu_mirror; then
+                case " $* " in *' --download-only '*)
+                    (apt_fetch -q -o APT::Update::Error-Mode=any update || { printf '%s\n' "$result" >&2; exit 1; }) || return 1 ;;
+                esac
+            else
+                mirror_status=$?
+                [ "$mirror_status" -eq 3 ] || return "$mirror_status"
+            fi
+        fi
     done
 }
 '''.replace("INVALID_TRANSFER", INVALID_TRANSFER)
    .replace("TRANSIENT_TRANSFER", TRANSIENT_TRANSFER)
+   .replace("APT_BOOTSTRAP_FILTER", shlex.quote(APT_BOOTSTRAP_OUTPUT))
+   .replace("IDLE", str(APT_ACQUIRE_IDLE))
    .replace("RETRY_DELAY", str(DOWNLOAD_RETRY_DELAY)))
 
 
@@ -1732,6 +2053,196 @@ BULLSEYE_ARCHIVE_SH = (
     'eval "$(apt-config shell Main Dir::Etc::sourcelist/f Parts Dir::Etc::sourceparts/d)"\n'
     + "perl -e " + shlex.quote(BULLSEYE_ARCHIVE) + ' -- "$Main" "$Parts" "$@"'
 )
+
+
+# perl-base is present before Python on supported Ubuntu images. Both bootstrap
+# paths use the same source selection, without changing the provider's files.
+UBUNTU_SECURITY_SOURCES = r'''use strict;
+use warnings;
+
+my ($main, $parts, $suite, $stage) = @ARGV;
+my $security = "$suite-security";
+my $field = qr{[^\r\n]*(?:(?:\r?\n\#[^\r\n]*)*\r?\n[ \t]+[^\r\n]*)*};
+my ($mirror, $https_security, $changed);
+sub message { return ($ENV{SETUPVPS_LANGUAGE} // '') eq 'en' ? $_[1] : $_[0]; }
+
+sub official_host {
+    my ($uri) = @_;
+    return '' unless $uri =~ m{\A(https?)://((?:[a-z]{2}\.archive|security)\.ubuntu\.com)(?::([0-9]+))?/ubuntu/?\z}i;
+    my ($scheme, $host, $port) = (lc($1), lc($2), $3);
+    return '' if defined($port) && $port ne ($scheme eq 'https' ? '443' : '80');
+    return $host;
+}
+
+sub words {
+    my ($value) = @_;
+    return () unless defined $value;
+    $value =~ s/^#[^\r\n]*//mg;
+    return split ' ', $value;
+}
+
+sub replace_field {
+    my ($text, $name, @values) = @_;
+    $text =~ s{^($name:)($field)}{
+        my ($key, $old) = ($1, $2);
+        my @comments = ($old =~ /^(#[^\r\n]*)/mg);
+        join "\n", @comments, "$key " . join(' ', @values)
+    }eim;
+    return $text;
+}
+
+sub source_entry {
+    my ($text, $deb822, $discover) = @_;
+    my (@types, @uris, @suites);
+    my ($prefix, $rest);
+    if ($deb822) {
+        my $enabled = join ' ', words(($text =~ /^Enabled:($field)/im)[0]);
+        return $text if $enabled =~ /\A(?:no|false|off|disable|without|[+-]?0+)\z/i;
+        @types = words(($text =~ /^Types:($field)/im)[0]);
+        @uris = words(($text =~ /^URIs:($field)/im)[0]);
+        @suites = words(($text =~ /^Suites:($field)/im)[0]);
+    } else {
+        return $text unless $text =~ /^([ \t]*(deb(?:-src)?)[ \t]+(?:\[[^\]\r\n#]*\][ \t]+)?)([^\s#]+)([ \t]+([^\s#]+).*)\z/s;
+        ($prefix, $rest) = ($1, $4);
+        @types = ($2);
+        @uris = ($3);
+        @suites = ($5);
+    }
+    my $binary = grep { $_ eq 'deb' } @types;
+    my @security_uris = grep { official_host($_) eq 'security.ubuntu.com' } @uris;
+    my $is_security = @security_uris && ($binary || grep { $_ eq 'deb-src' } @types)
+        && (grep { $_ eq $security } @suites);
+    if ($discover) {
+        $https_security ||= grep { m{^https://}i } @security_uris if $is_security;
+        if (!$mirror && $binary && (grep { $_ eq $suite } @suites)) {
+            for my $uri (@uris) {
+                my $host = official_host($uri);
+                if ($host && $host ne 'security.ubuntu.com') {
+                    # Minimal images can have APT and its Ubuntu keyring before
+                    # ca-certificates. Retain a configured HTTP source there.
+                    my $scheme = $uri =~ m{^https://}i || -s '/etc/ssl/certs/ca-certificates.crt' ? 'https' : 'http';
+                    $mirror = "$scheme://$host/ubuntu";
+                    last;
+                }
+            }
+        }
+        return $text;
+    }
+    return $text unless $is_security;
+    $changed = 1;
+    return "$prefix$mirror$rest" unless $deb822;
+    my @new_uris = map { official_host($_) eq 'security.ubuntu.com' ? $mirror : $_ } @uris;
+    my $seen_mirror = 0;
+    my $replacement = replace_field($text, 'URIs', grep { $_ ne $mirror || !$seen_mirror++ } @new_uris);
+    my @other_suites = grep { $_ ne $security } @suites;
+    return $replacement unless @other_suites;
+    return replace_field($text, 'Suites', @other_suites) . "\n\n" . replace_field($replacement, 'Suites', $security);
+}
+
+umask 0077;
+mkdir "$stage/parts" or die "$stage/parts: $!";
+my $main_name = $main =~ /\.sources\z/ ? 'sources.sources' : 'sources.list';
+my @paths = ([$main, "$stage/$main_name"]);
+if (-d $parts) {
+    opendir my $dir, $parts or die "$parts: $!";
+    for my $name (sort readdir $dir) {
+        next unless $name =~ /\A(?!\.)[a-zA-Z0-9_.-]+\.(?:list|sources)\z/ && -f "$parts/$name";
+        push @paths, ["$parts/$name", "$stage/parts/$name"];
+    }
+    closedir $dir;
+}
+my @sources;
+for my $pair (@paths) {
+    my ($path, $target) = @$pair;
+    my $text = '';
+    if (-f $path) {
+        open my $in, '<:raw', $path or die "$path: $!";
+        local $/;
+        $text = <$in> // '';
+        close $in or die "$path: $!";
+    }
+    my $deb822 = $path =~ /\.sources\z/;
+    my @entries = $deb822 ? split(/(\r?\n[ \t]*\r?\n)/, $text, -1) : split(/(?<=\n)/, $text, -1);
+    source_entry($_, $deb822, 1) for @entries;
+    push @sources, [$target, $deb822, \@entries];
+}
+sub unavailable { print STDERR message(@_), "\n"; exit 3; }
+unavailable("Не найдено настроенное официальное региональное зеркало Ubuntu для $suite.",
+            "No configured official Ubuntu country mirror for $suite.") unless $mirror;
+$mirror =~ s{^http:}{https:} if $https_security;
+for my $source (@sources) {
+    my ($target, $deb822, $entries) = @$source;
+    open my $out, '>:raw', $target or die "$target: $!";
+    print {$out} source_entry($_, $deb822, 0) or die "$target: $!" for @$entries;
+    close $out or die "$target: $!";
+}
+unavailable("Не найден действующий источник security.ubuntu.com для $security.",
+            "No active security.ubuntu.com source for $security.") unless $changed;
+print "$mirror\n";
+'''
+
+UBUNTU_APT_MIRROR_SH = r'''
+ubuntu_mirror_main=
+stage_ubuntu_mirror() {
+    mirror_config=$(apt-config shell Main Dir::Etc::sourcelist/f Parts Dir::Etc::sourceparts/d) || return 1
+    eval "$mirror_config"
+    mirror_dir=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$mirror_dir"' 0
+    trap 'exit 1' HUP INT TERM
+    suite=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
+    mirror=$(perl -e STAGE_SOURCES -- "${Main:-}" "${Parts:-}" "$suite" "$mirror_dir") || {
+        status=$?
+        rm -rf -- "$mirror_dir"
+        trap - 0 HUP INT TERM
+        return "$status"
+    }
+    case "${Main:-}" in *.sources) ubuntu_mirror_main=$mirror_dir/sources.sources ;; *) ubuntu_mirror_main=$mirror_dir/sources.list ;; esac
+    setupvps_message "Зеркало Ubuntu для $suite-security: $mirror" "Ubuntu mirror for $suite-security: $mirror" >&2
+}
+set --
+if [ "$ID" = ubuntu ] && [ "${SETUPVPS_APT_SECURITY_MIRROR:-auto}" = 1 ]; then
+    stage_ubuntu_mirror || exit 1
+fi
+'''.replace("STAGE_SOURCES", shlex.quote(UBUNTU_SECURITY_SOURCES))
+
+
+@contextlib.contextmanager
+def apt_mirror_args(args, suite):
+    index = 0
+    if args and os.path.basename(str(args[0])) == "env":
+        index = 1
+        while index < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", str(args[index])):
+            index += 1
+    if not suite or index >= len(args) or os.path.basename(str(args[index])) not in ("apt-get", "apt-cache"):
+        yield args
+        return
+    # Isolated repository checks supply their own paths and must keep that scope.
+    if any(re.match(r"^(?:-o|--option=)?(?:dir|dir::etc(?:::(?:sourcelist|sourceparts))?|rootdir)=", str(arg), re.I)
+           or str(arg).startswith(("-c", "--config-file")) for arg in args[index + 1:]):
+        yield args
+        return
+    setting = command(*args[:index], "apt-config", "shell", "Main", "Dir::Etc::sourcelist/f",
+                      "Parts", "Dir::Etc::sourceparts/d", capture=True)
+    paths = dict(item.split("=", 1) for item in shlex.split(setting, posix=True))
+    with tempfile.TemporaryDirectory(prefix="setup-vps-apt-") as directory:
+        stage = Path(directory)
+        main = paths.get("Main", "")
+        parts = paths.get("Parts", "")
+        result = subprocess.run(
+            ["perl", "-e", UBUNTU_SECURITY_SOURCES, "--", main.replace(os.sep, "/"), parts.replace(os.sep, "/"),
+             suite, stage.as_posix()], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if result.returncode == 3:
+            raise UbuntuMirrorUnavailable(result.stderr.decode("utf-8", "replace").strip())
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace").strip())
+        if "update" in args[index + 1:]:
+            event(info=tr("Зеркало Ubuntu для {suite}-security: {url}", "Ubuntu mirror for {suite}-security: {url}")
+                  .format(suite=suite, url=result.stdout.decode("ascii").strip()))
+        staged_main = stage / ("sources.sources" if main.endswith(".sources") else "sources.list")
+        options = ("-o", "Dir::Etc::sourcelist=" + str(staged_main), "-o", "Dir::Etc::sourceparts=" + str(stage / "parts"),
+                   "-o", "APT::Get::List-Cleanup=0")
+        yield (*args[:index + 1], *options, *args[index + 1:])
 
 
 def preflight_apt(distro, suite, *packages):
@@ -1884,7 +2395,7 @@ def reboot_system(before, confirm):
     command("systemctl", "--no-block", "reboot")
 
 
-def update_installed(installation, *, speedtest=True):
+def update_installed(installation, *, speedtest=True, apt_security_mirror=None):
     """Run as root via su on a previously verified, key-only VPS."""
     import fcntl
 
@@ -1902,7 +2413,7 @@ def update_installed(installation, *, speedtest=True):
     os.environ.update(
         LC_ALL="C", PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     )
-    with (DATA / "install.lock").open("a") as handle:
+    with (DATA / "install.lock").open("a") as handle, select_apt_mirror(apt_security_mirror):
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         arch = command("dpkg", "--print-architecture", capture=True)
         if arch not in ("amd64", "arm64"):
@@ -2360,6 +2871,17 @@ def configure_fail2ban(ports):
     command("fail2ban-client", "-t", quiet=True)
     command("systemctl", "enable", "--now", "fail2ban")
     command("systemctl", "restart", "fail2ban")
+    # The Type=simple service becomes active before its socket and sshd jail are ready.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            command("fail2ban-client", "status", "sshd", quiet=True,
+                    timeout=max(1, deadline - time.monotonic()))
+            return
+        except RuntimeError:
+            if time.monotonic() + 1 >= deadline:
+                raise
+            time.sleep(1)
 
 
 def validate_sshd(conf, ssh_port, username):
@@ -3160,6 +3682,26 @@ def add_apps(req, platform):
         event(applied=True)
 
 
+def system_release():
+    release = Path("/etc/os-release")
+    if not release.is_file():
+        release = Path("/usr/lib/os-release")
+    return read_release(release.read_text())
+
+
+@contextlib.contextmanager
+def select_apt_mirror(enabled, release=None):
+    distro, _, codename = release or system_release()
+    suite = codename if distro == "ubuntu" else None
+    token = APT_SECURITY_SUITE.set(suite if enabled is True else None)
+    fallback = APT_FALLBACK_SUITE.set(suite if enabled is None else None)
+    try:
+        yield
+    finally:
+        APT_FALLBACK_SUITE.reset(fallback)
+        APT_SECURITY_SUITE.reset(token)
+
+
 def deploy(req):
     import fcntl
     import grp
@@ -3172,10 +3714,8 @@ def deploy(req):
     os.environ.update(
         PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C"
     )
-    release = Path("/etc/os-release")
-    if not release.is_file():
-        release = Path("/usr/lib/os-release")
-    distro, version, suite = read_release(release.read_text())
+    release = system_release()
+    distro, version, suite = release
     event(info=tr(
         "Обнаружена ОС: {distro} {version} ({suite})",
         "Detected OS: {distro} {version} ({suite})",
@@ -3204,8 +3744,10 @@ def deploy(req):
     os.umask(0o022)
     st = req["state"]
     platform = (distro, suite, arch)
+    mirror = select_apt_mirror(req.get("apt_security_mirror"), release)
     if req.get("operation") == "add_apps":
-        return add_apps(req, platform)
+        with mirror:
+            return add_apps(req, platform)
     username = st["username"]
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username) or username in (
         "root",
@@ -3240,7 +3782,7 @@ def deploy(req):
         raise RuntimeError(tr("На VPS есть посторонние интерактивные учётные записи: ",
                               "Extra interactive accounts on the VPS: ") + ", ".join(humans))
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (DATA / "install.lock").open("a") as handle:
+    with (DATA / "install.lock").open("a") as handle, mirror:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         owner = DATA / "installation"
         if owner.exists() and owner.read_text() != st["installation"]:
@@ -3343,7 +3885,6 @@ def deploy(req):
             packages(distro, suite, arch, None, speedtest=speedtest, base_only=True)
         event(progress=tr("Проверка защиты SSH с Fail2ban", "Checking SSH protection with Fail2ban"))
         configure_fail2ban(ports)
-        command("fail2ban-client", "status", "sshd", quiet=True)
         if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
             secure_ingress(req, ports, hostkey, install_assets=False)
         validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
@@ -3369,12 +3910,16 @@ if __name__ == "__main__":
         elif len(sys.argv) == 3 and sys.argv[1] == "--restore-ssh":
             restore_ssh(DATA / "ssh-rollback", sys.argv[2])
         elif len(sys.argv) >= 3 and sys.argv[1] == "--update-installed":
-            if sys.argv[3:] not in ([], ["--no-speedtest"]):
+            options = sys.argv[3:]
+            mirror_flags = {"--apt-security-mirror", "--no-apt-security-mirror"}.intersection(options)
+            if (len(set(options)) != len(options) or len(mirror_flags) > 1
+                    or set(options) - {"--no-speedtest"} - mirror_flags):
                 raise ValueError(tr(
                     "Неизвестный параметр обновления настроенного VPS",
                     "Unknown option for updating a configured VPS",
                 ))
-            update_installed(sys.argv[2], speedtest=not sys.argv[3:])
+            update_installed(sys.argv[2], speedtest="--no-speedtest" not in options,
+                             apt_security_mirror=("--apt-security-mirror" in mirror_flags) if mirror_flags else None)
         else:
             deploy(json.loads(sys.stdin.buffer.readline()))
     except Exception as exc:  # noqa: BLE001 -- report every remote failure across the SSH protocol

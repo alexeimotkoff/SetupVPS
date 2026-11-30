@@ -136,6 +136,7 @@ class ConsoleLanguageTests(unittest.TestCase):
             self.assertEqual(shlex.split(upload_command)[:3], ["/usr/bin/env", "SETUPVPS_LANGUAGE=en", "/usr/bin/python3"])
             root_command = shlex.split(command.split("su - -c ", 1)[1])[0]
             self.assertEqual(shlex.split(root_command)[:3], ["/usr/bin/env", "SETUPVPS_LANGUAGE=en", "/usr/bin/python3"])
+            self.assertNotIn("--apt-security-mirror", shlex.split(root_command))
 
     def test_bootstrap_and_resume_set_language_after_privilege_change(self):
         os.environ["SETUPVPS_LANGUAGE"] = "en"
@@ -203,6 +204,30 @@ class ProfileDescriptionTests(unittest.TestCase):
         self.assertEqual(profiles.read_state(self.profile), dict(original, description=description))
         self.run_wizard("--description", "")
         self.assertEqual(profiles.read_state(self.profile), dict(original, description=""))
+
+    def test_ubuntu_security_mirror_is_optional_and_can_be_changed_on_resume(self):
+        self.run_wizard()
+        self.assertIsNone(installer.saved_apt_mirror(profiles.read_state(self.profile)))
+        for flags, expected in ((("--apt-security-mirror",), True), ((), True), (("--no-apt-security-mirror",), False)):
+            with self.subTest(flags=flags):
+                self.run_wizard(*flags)
+                self.assertIs(installer.saved_apt_mirror(profiles.read_state(self.profile)), expected)
+
+        prompts = []
+
+        def answer(prompt):
+            if "security.ubuntu.com" in prompt:
+                prompts.append(prompt)
+                return "да"
+            if prompt.startswith("IP"):
+                return "192.0.2.24"
+            if "алиас" in prompt:
+                return "demo"
+            return ""
+
+        self.run_wizard(answer=answer)
+        self.assertEqual(prompts, [])
+        self.assertIs(installer.saved_apt_mirror(profiles.read_state(self.profile)), False)
 
     def test_invalid_cli_description_leaves_the_saved_profile_intact(self):
         self.run_wizard()
