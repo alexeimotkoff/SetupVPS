@@ -680,14 +680,17 @@ def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=Fals
     ports = {}
     if path.exists():
         ports = json.loads(path.read_text())
-        if valid_server_ports(ports, initial, roles=roles):
-            if vpn_port is not None and ports.get("inbound") != vpn_port:
-                raise ValueError(tr("Порт VPN отличается от сохранённого.",
-                                    "The VPN port differs from the saved port."))
-            return ports
-        if not (extend and isinstance(ports, dict) and set(ports) < set(roles)
+        complete = valid_server_ports(ports, initial, roles=roles)
+        if not complete and not (extend and isinstance(ports, dict) and set(ports) < set(roles)
                 and valid_server_ports(ports, initial, roles=ports.keys())):
             raise ValueError(tr("Некорректная сохранённая конфигурация портов", "Invalid saved port configuration"))
+        if vpn_port is not None and "inbound" in ports and ports["inbound"] != vpn_port:
+            if extend:
+                event(port_rejected={"app": "3x-ui", "role": "inbound", "port": vpn_port})
+            raise ValueError(tr("На VPS уже сохранён порт VPN {}. Повторите с этим портом.",
+                                "The VPS already reserved VPN port {}. Retry with that port.").format(ports["inbound"]))
+        if complete and (vpn_port is None or "inbound" in ports):
+            return ports
     if vpn_port is not None and ("inbound" not in roles or type(vpn_port) is not int or vpn_port == SUBSCRIPTION_PORT):
         raise ValueError(tr("Недопустимый порт VPN.", "Invalid VPN port."))
     reserved = docker_reserved_ports() if len(roles) > 1 else set()

@@ -50,10 +50,15 @@ class Application:
             if host.major_version(host.engine_version()) < 28 or not detected:
                 return False
             host.command("docker", "buildx", "version", quiet=True)
-            host.use_installed_compose(detected)
-            return True
         except RuntimeError:
             return False
+        enabled = ("systemctl", "is-enabled", "docker.service")
+        if host.command(*enabled, capture=True, check=False, quiet=True) != "enabled":
+            host.command("systemctl", "enable", "docker.service", quiet=True)
+            if host.command(*enabled, capture=True) != "enabled":
+                raise RuntimeError(host.tr("Не удалось включить автозапуск Docker.", "Could not enable Docker at boot."))
+        host.use_installed_compose(detected)
+        return True
 
     def install_dependency(self, dependency):
         host = self.host
@@ -95,7 +100,13 @@ class Application:
                                                      "Checking the panel, PostgreSQL and Docker port mappings"))
         host.use_installed_compose()
         host.check_stack_credentials(self.state, ports)
+        stopped = host.compose("ps", "--all", "--status", "exited", "--services", "postgres", "3xui",
+                               capture=True).splitlines()
+        if "postgres" in stopped:
+            host.compose("start", "postgres")
         host.wait_database()
+        if "3xui" in stopped:
+            host.compose("start", "3xui")
         host.wait_panel(self.state["username"], self.state["user_password"], ports["panel"],
                         host.saved_panel_path(self.state))
         host.check_database(self.state["username"])

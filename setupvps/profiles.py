@@ -341,7 +341,7 @@ def ssh_directives(path, text=None):
                 config = file.read_text(encoding="utf-8")
         for line in config.splitlines():
             match = re.match(
-                r"^\s*(Host|Include|IdentityFile|LocalForward)(?:\s*=\s*|\s+)(.*)$",
+                r"^\s*(Host|Include|IdentityFile|LocalForward|DynamicForward)(?:\s*=\s*|\s+)(.*)$",
                 line,
                 re.IGNORECASE,
             )

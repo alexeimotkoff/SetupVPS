@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from setupvps.server import ingress
 from setupvps.server import provision
+from setupvps.server import provision_3xui
 
 
 @contextlib.contextmanager
@@ -83,6 +84,74 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertNotIn("git", installed)
         self.assertNotIn("qrencode", installed)
         self.assertTrue(any("upgrade" in c.args for c in run.call_args_list))
+
+    def test_retry_reports_previously_reserved_inbound_and_rejects_only_the_new_request(self):
+        path = self.root / "ports.json"
+        ports = {"ssh": 22001, "panel": 26200, "inbound": 29956}
+        path.write_text(json.dumps(ports))
+        report = self.p(provision, "event")
+        with self.assertRaisesRegex(ValueError, "29956"):
+            provision.assigned_ports(path, None, 443, extend=True)
+        report.assert_called_once_with(port_rejected={"app": "3x-ui", "role": "inbound", "port": 443})
+        self.assertEqual(json.loads(path.read_text()), ports)
+        for choice in (None, 29956):
+            self.assertEqual(provision.assigned_ports(path, None, choice, extend=True), ports)
+
+    def test_configured_stack_starts_only_stopped_containers_before_checks(self):
+        host = Mock(DATA=self.data)
+        host.tr = provision.tr
+        app = provision_3xui.Application(host, {"state": {"username": "operator", "user_password": "example"}},
+                                        "debian", "trixie", "amd64")
+        ports = {"panel": 26200, "inbound": 443}
+        for stopped in ({"postgres"}, {"3xui"}, {"postgres", "3xui"}, set()):
+            with self.subTest(stopped=sorted(stopped)):
+                remaining = set(stopped)
+                started = []
+
+                def compose(verb, *args, **kwargs):
+                    if verb == "ps":
+                        self.assertEqual(args, ("--all", "--status", "exited", "--services", "postgres", "3xui"))
+                        host.check_stack_credentials.assert_called_with(app.state, ports)
+                        return "\n".join(sorted(remaining))
+                    self.assertEqual(verb, "start")
+                    for service in args:
+                        remaining.remove(service)
+                        started.append(service)
+
+                host.compose.side_effect = compose
+                host.wait_database.side_effect = lambda: self.assertNotIn("postgres", remaining)
+                host.wait_panel.side_effect = lambda *args: self.assertFalse(remaining)
+                app.verify(ports)
+                self.assertEqual(started, [s for s in ("postgres", "3xui") if s in stopped])
+
+    def test_reused_docker_must_be_persistently_enabled(self):
+        host = Mock(APP_PACKAGES=("git",))
+        host.major_version.return_value = 28
+        app = provision_3xui.Application(host, {"state": {}}, "debian", "trixie", "amd64")
+        for initial in ("disabled", "enabled-runtime", "enabled"):
+            with self.subTest(initial=initial):
+                enabled = initial
+                changes = []
+
+                def command(*args, **kwargs):
+                    nonlocal enabled
+                    if args == ("docker", "buildx", "version"):
+                        return 0
+                    if args == ("systemctl", "is-enabled", "docker.service"):
+                        return enabled
+                    self.assertEqual(args, ("systemctl", "enable", "docker.service"))
+                    changes.append(args)
+                    enabled = "enabled"
+
+                host.command.side_effect = command
+                self.assertTrue(app.dependency_ready("docker"))
+                self.assertEqual(enabled, "enabled")
+                self.assertEqual(len(changes), int(initial != "enabled"))
+
+        host.tr = provision.tr
+        host.command.side_effect = lambda *args, **kwargs: "static" if "is-enabled" in args else 0
+        with self.assertRaisesRegex(RuntimeError, "enable Docker"):
+            app.dependency_ready("docker")
 
     def fixture_host(self):
         self.data.mkdir(parents=True)

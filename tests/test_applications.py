@@ -1,6 +1,9 @@
 import contextlib
 import io
+import json
 import os
+import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -213,6 +216,104 @@ class ApplicationsTests(unittest.TestCase):
         self.assertNotIn("vpn_port", pending)
         installer.check_saved_app_settings(pending, "3x-ui", {"vpn_port": 10443})
         self.assertEqual(config.read_bytes(), original)
+
+    def test_retry_port_without_acknowledgement_does_not_replace_automatic_choice(self):
+        profile, _, _, _ = self.base_profile()
+        state = profiles.read_state(profile)
+        state.update(apps=["3x-ui"], app_status={"3x-ui": "pending"})
+        installer.prepare_app_credentials(state, "3x-ui", {})
+        profiles.save_state(profile, state)
+        sent = []
+
+        class RequestStream(io.BytesIO):
+            def write(self, data):
+                if data.endswith(b"}\n"):
+                    sent.append(json.loads(data.splitlines()[-1])["vpn_port"])
+                return super().write(data)
+
+        def session(events, code):
+            ready = f"SETUPVPS-SU {state['installation']}\nSETUPVPS-READY\n".encode()
+            return SimpleNamespace(stdin=RequestStream(), stdout=io.BytesIO(ready + events),
+                                   wait=lambda timeout=None: code)
+
+        ports = b'SETUPVPS {"ports":{"ssh":24521,"panel":26200,"inbound":29956},"apps":["3x-ui"]}\n'
+        replies = [session(b"", 255), session(ports + b'SETUPVPS {"applied":true}\n', 0)]
+        with RunLog(profile.parent, "demo", lambda _: None) as log, \
+                patch.object(installer, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
+                patch.object(installer, "verify_alias_login"), patch.object(installer, "verify_alias_config"), \
+                patch.object(installer, "verify_panel_access"), \
+                patch.object(installer.subprocess, "Popen", side_effect=replies):
+            with self.assertRaisesRegex(ValueError, "255"):
+                installer.add_applications("demo", ["3x-ui"], log, app_settings={"3x-ui": {"vpn_port": 443}})
+            pending = profiles.read_state(profile)
+            self.assertNotIn("vpn_port", pending)
+            self.assertNotIn("vpn_port", pending["app_settings"]["3x-ui"])
+            final = installer.add_applications("demo", ["3x-ui"], log)
+        self.assertEqual(sent, [443, None])
+        self.assertEqual(final["ports"]["inbound"], 29956)
+        self.assertEqual((final["db"], final["panel_path"]), (state["db"], state["panel_path"]))
+
+    @unittest.skipUnless(shutil.which("ssh"), "requires OpenSSH ssh -G")
+    def test_forward_added_during_probe_keeps_its_target_and_panel_gets_a_new_port(self):
+        profile, config, _, _ = self.base_profile()
+        ssh_config = installer.ssh_config
+        probed = []
+
+        def deploy(_args, _host, _identity, _pub, state, path, *_tail, **_options):
+            state["ports"].update(panel=26200, inbound=443, local=26700)
+            profiles.save_state(path, state)
+
+        def probe(_alias, _host, ports, *_tail, **_options):
+            probed.append(ports["local"])
+            if len(probed) == 1:
+                config.write_bytes(config.read_bytes().replace(
+                    b"    LocalForward 31700", b"    LocalForward 127.0.0.1:26700 127.0.0.1:8001\n    LocalForward 31700",
+                ))
+
+        with RunLog(profile.parent, "demo", lambda _: None) as log, \
+                patch.object(installer, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
+                patch.object(installer, "verify_alias_login"), patch.object(installer, "provision", side_effect=deploy), \
+                patch.object(installer, "ssh_config", side_effect=lambda alias, path=None: ssh_config(alias, path or config)), \
+                patch.object(installer, "local_port", return_value=27111), \
+                patch.object(installer, "verify_panel_access", side_effect=probe):
+            final = installer.add_applications("demo", ["3x-ui"], log)
+        self.assertEqual(probed, [26700, 27111])
+        self.assertEqual(final["ports"]["local"], 27111)
+        self.assertEqual(profiles.read_state(profile)["ports"]["local"], 27111)
+        self.assertEqual(final["app_status"]["3x-ui"], "verified")
+        self.assertIn(b"LocalForward 127.0.0.1:26700 127.0.0.1:8001", config.read_bytes())
+        self.assertIn(b"LocalForward 27111 127.0.0.1:26200", config.read_bytes())
+        self.assertNotIn(b"LocalForward 26700 127.0.0.1:26200", config.read_bytes())
+
+    def test_forward_conflict_depends_on_listener_address_and_forward_type(self):
+        profile, _, _, _ = self.base_profile()
+        state = profiles.read_state(profile)
+        state["ports"].update(panel=26200, inbound=443, local=26700)
+        effective = {"hostname": [state["host"]], "port": ["24521"], "user": ["operator"]}
+        for layout in (2, 4):
+            state["layout"] = layout
+            expected = profiles.forward_directive(state, 26700, 26200)
+            effective["localforward"] = [expected, "[192.0.2.10]:26700 [127.0.0.1]:8000"]
+            with patch.object(installer, "ssh_config", return_value=effective):
+                effective["dynamicforward"] = ["[127.0.0.1]:26701"]
+                installer.verify_alias_config("demo", state, ("3x-ui",))
+                effective["dynamicforward"] = ["[127.0.0.1]:26700"]
+                with self.assertRaisesRegex(ValueError, "26700"):
+                    installer.verify_alias_config("demo", state, ("3x-ui",))
+
+    def test_staged_config_keeps_inherited_listeners_in_the_conflict_check(self):
+        profile, config, _, _ = self.base_profile()
+        state = profiles.read_state(profile)
+        state["ports"].update(panel=26200, inbound=443, local=26700)
+        candidate = config.with_suffix(".candidate")
+        common = {"hostname": [state["host"]], "user": ["operator"], "port": ["24521"]}
+        staged = dict(common, localforward=["26700 [127.0.0.1]:26200"])
+        live = dict(common, localforward=["[loopback.test]:26700 [127.0.0.1]:8000"])
+        lookup = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+        with patch.object(installer, "ssh_config", side_effect=lambda alias, path=None: staged if path else live), \
+                patch.object(socket, "getaddrinfo", return_value=lookup), \
+                self.assertRaisesRegex(ValueError, "26700"):
+            installer.verify_alias_config("demo", state, ("3x-ui",), candidate=candidate)
 
     def test_alias_accepts_a_subsequent_reboot_during_initial_resume(self):
         installation = "12345678-1234-4abc-8def-123456789abc"

@@ -713,7 +713,7 @@ def check_key(host, port, identity, installation=None, trust=None, stderr=None, 
 def local_port(config_bytes, avoid, config_path=None):
     busy = set(avoid)
     for kind, words in profiles.ssh_directives(config_path, config_bytes.decode("utf8")):
-        if kind == "localforward" and words:
+        if kind in ("localforward", "dynamicforward") and words:
             port = words[0].rsplit(":", 1)[-1]
             if port.isdecimal():
                 busy.add(int(port))
@@ -1990,6 +1990,9 @@ def provision(
         authenticated = None
         bootstrap = remote_command("sh", "-c", BOOTSTRAP_SH, "setup-vps", loader)
         remote.extend([args.bootstrap_user + "@" + host, elevate + bootstrap])
+    requested_port = state.get("vpn_port")
+    if add_apps is not None:
+        requested_port = getattr(args, "vpn_port", None) or requested_port
     request = {
         "state": {
             k: state[k]
@@ -2002,7 +2005,7 @@ def provision(
         "server_assets": server.read_assets(asset_names),
         "initial_port": args.initial_port,
         "vpn_port": (
-            state.get("ports", {}).get("inbound", state.get("vpn_port")) if PANEL_APP in payload_ids else None
+            state.get("ports", {}).get("inbound", requested_port) if PANEL_APP in payload_ids else None
         ),
         "speedtest": state.get("speedtest", True) and not getattr(args, "skip_speedtest", False),
         "bootstrap_user": args.bootstrap_user,
@@ -2124,6 +2127,9 @@ def provision(
                             allocated[local] = local_port(original, set(allocated.values()), config)
                 if saved != allocated:
                     state["ports"] = allocated
+                    if add_apps is not None and request["vpn_port"] is not None:
+                        state["vpn_port"] = ports["inbound"]
+                        state.setdefault("app_settings", {}).setdefault(PANEL_APP, {})["vpn_port"] = ports["inbound"]
                     profiles.save_state(statepath, state)
                 description = f"VPS {host}, SSH {ports['ssh']}"
                 if PANEL_APP in deployment:
@@ -2262,18 +2268,52 @@ def prepare_app_credentials(state, app_id, settings):
     state.setdefault("app_settings", {})[app_id] = settings
 
 
+class LocalForwardConflict(ValueError):
+    def __init__(self, port):
+        self.port = port
+        super().__init__(tr("Локальный порт {} уже используется другим перенаправлением SSH.",
+                            "Another SSH forward uses local port {}.").format(port))
+
+
+def overlaps_loopback(bind, addresses):
+    if bind.lower() in addresses:
+        return True
+    try:
+        resolved = socket.getaddrinfo(bind, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    return any(sockaddr[0] in addresses for _, _, _, _, sockaddr in resolved)
+
+
 def verify_alias_config(alias, state, app_ids, *, candidate=None):
     effective = ssh_config(alias) if candidate is None else ssh_config(alias, candidate)
     ports = state["ports"]
     expected = {"hostname": state["host"], "user": state["username"], "port": str(ports["ssh"])}
     forwards = {item.replace("[", "").replace("]", "") for item in effective.get("localforward", [])}
+    required = app_forwards(ports, app_ids)
     if (any(effective.get(key, [None])[0] != value for key, value in expected.items())
             or any(profiles.forward_directive(state, local, remote) not in forwards
-                   for local, remote in app_forwards(ports, app_ids))):
+                   for local, remote in required)):
         raise ValueError(tr(
             "Неожиданные параметры SSH на ПК. Проверьте ssh -G ",
             "Unexpected effective local SSH config. Check ssh -G ",
         ) + alias)
+    dynamic = set(effective.get("dynamicforward", ()))
+    if candidate is not None and required:
+        # ssh -F omits the system config. Existing listeners still apply after this additive edit.
+        current = ssh_config(alias)
+        forwards.update(item.replace("[", "").replace("]", "") for item in current.get("localforward", ()))
+        dynamic.update(current.get("dynamicforward", ()))
+    listeners = [entry.split(maxsplit=1) for entry in forwards]
+    listeners.extend((entry.replace("[", "").replace("]", ""), None) for entry in dynamic)
+    bind_addresses = {"", "*", "localhost", "0.0.0.0", "127.0.0.1"}
+    if profiles.uses_reference_options(state):
+        bind_addresses.update(("::", "::1"))
+    for local, remote in required:
+        for source, target in listeners:
+            address, _, port = source.rpartition(":")
+            if port == str(local) and target != f"127.0.0.1:{remote}" and overlaps_loopback(address, bind_addresses):
+                raise LocalForwardConflict(local)
 
 
 def verify_alias_login(alias, state, errors, *, require_updated_boot=False):
@@ -2428,15 +2468,12 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
             for app_id in additions:
                 if app_id not in saved:
                     prepare_app_credentials(state, app_id, settings.get(app_id, {}))
-                elif app_id == PANEL_APP and "vpn_port" in settings.get(app_id, {}):
-                    port = settings[app_id]["vpn_port"]
-                    state["vpn_port"] = port
-                    state.setdefault("app_settings", {}).setdefault(app_id, {})["vpn_port"] = port
                 status.setdefault(app_id, "pending")
             path = state.get("panel_path")
             log.hide(state["root"], state.get("user_password"), state.get("db"), path if path != "/" else None)
             profiles.save_state(statepath, state)
-            args = SimpleNamespace(alias=alias, initial_port=22, bootstrap_key=None, bootstrap_user="root")
+            args = SimpleNamespace(alias=alias, initial_port=22, bootstrap_key=None, bootstrap_user="root",
+                                   vpn_port=settings.get(PANEL_APP, {}).get("vpn_port"))
             provision(args, host, identity, state["key"], state, statepath, config, key, trust, log, errors,
                       resume=True, add_apps=additions)
 
@@ -2444,21 +2481,37 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         profiles.save_state(statepath, state)
         active = parse_app_ids((*present, *additions))
         log.step(tr("ПК · Проверка перенаправлений SSH", "PC · Checking SSH forwarding"), phase="alias")
-        if PANEL_APP in additions:
+        probed_local = None
+        reassigned = False
+        while True:
+            with profiles.lock_file(private / "ssh-config.lock"):
+                original = config.read_bytes()
+                updated = profiles.merge_application_forwards(original, alias, state, active)
+                try:
+                    if updated == original:
+                        verify_alias_config(alias, state, active)
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="setupvps-config-", dir=config.parent) as staging:
+                            candidate = Path(staging) / "config"
+                            profiles.atomic(candidate, updated)
+                            verify_alias_config(alias, state, active, candidate=candidate)
+                except LocalForwardConflict as conflict:
+                    ports = state["ports"]
+                    if PANEL_APP not in additions or conflict.port != ports["local"] or reassigned:
+                        raise
+                    ports["local"] = local_port(original, set(ports.values()), config)
+                    profiles.save_state(statepath, state)
+                    reassigned = True
+                    continue
+                if PANEL_APP not in additions or probed_local == state["ports"]["local"]:
+                    if updated != original:
+                        profiles.atomic(config, updated)
+                    status.update(dict.fromkeys(additions, "verified"))
+                    profiles.save_state(statepath, state)
+                    break
+            # The network probe can take minutes. Check the latest config again before publishing.
             connection = pinned_connection(host, identity, pinfile, state, forwarding=True)
             verify_panel_access(alias, host, state["ports"], saved_panel_path(state), log, connection=connection)
-        with profiles.lock_file(private / "ssh-config.lock"):
-            original = config.read_bytes()
-            updated = profiles.merge_application_forwards(original, alias, state, active)
-            if updated != original:
-                with tempfile.TemporaryDirectory(prefix="setupvps-config-", dir=config.parent) as staging:
-                    candidate = Path(staging) / "config"
-                    profiles.atomic(candidate, updated)
-                    verify_alias_config(alias, state, active, candidate=candidate)
-                profiles.atomic(config, updated)
-            else:
-                verify_alias_config(alias, state, active)
-            status.update(dict.fromkeys(additions, "verified"))
-            profiles.save_state(statepath, state)
+            probed_local = state["ports"]["local"]
         log.note(tr("Приложения установлены и проверены.", "Applications installed and verified."))
         return state
