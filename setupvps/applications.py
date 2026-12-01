@@ -59,7 +59,8 @@ APPLICATIONS = {
         server_module="provision_3xui",
         server_assets=(
             "compose.yaml", "vps_ports.py", "vps_trojan.py", "vps_client.py", "vps_desktop.py",
-            "vps_delete.py", "panel_api.py", "setup_i18n.py", "vpn_security/filter.conf",
+            "vps_delete.py", "vps_delete_journal.py", "vps_state.py", "panel_api.py", "setup_i18n.py",
+            "vpn_security/filter.conf",
             "vpn_security/fail2ban.local", "vpn_security/action.conf", "vpn_security/jail.local",
             "vpn_security/firewall.py", "vpn_security/logrotate.conf",
             "vpn_security/setup-vps-xray-logrotate.service", "vpn_security/setup-vps-xray-logrotate.timer",

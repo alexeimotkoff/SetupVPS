@@ -18,12 +18,14 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 if __package__:
     from .panel_api import DuplicateClientEmail, Panel, PanelRejected
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
-    from .vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock
+    from .vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
+    from .vps_state import OperatorError, RecordDatabase, client_path
     from .vps_trojan import available_name, display
 else:
     from panel_api import DuplicateClientEmail, Panel, PanelRejected
     from setup_i18n import ArgumentParser, set_language, system_language, tr
-    from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock
+    from vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
+    from vps_state import OperatorError, RecordDatabase, client_path
     from vps_trojan import available_name, display
 
 CLIENTS = "panel/api/clients/"
@@ -46,19 +48,6 @@ API_ERRORS = (OSError, HTTPException, RuntimeError, ValueError)
 
 def clean(value):
     return "".join(c if c.isprintable() else "?" for c in str(value))
-
-
-def client_path(name):
-    if (
-        not name
-        or name in (".", "..")
-        or any(ch in "/\\" or ch.isspace() or not ch.isprintable() for ch in name)
-    ):
-        raise OperatorError(tr(
-            "В имени клиента укажите печатные символы без пробелов и косых черт.",
-            "Use printable characters in the client name, without spaces or slashes.",
-        ))
-    return quote(name, safe="")
 
 
 def compatible(row):
@@ -334,43 +323,8 @@ def saved_credentials(client):
     return {key: client[key] for key in fields if client.get(key)}
 
 
-class ClientAttachPins:
+class ClientAttachPins(RecordDatabase):
     """Prevent the panel's email-based write from resolving to a different client."""
-
-    def __init__(self, stack):
-        self.stack = stack
-
-    def sql(self, query, **values):
-        variables = []
-        for key, value in values.items():
-            variables.extend(("-v", f"{key}={value}"))
-        return self.stack.compose(
-            "exec", "-T", "postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
-            "-U", "xui", "-d", "xui", *variables, data=query.encode(),
-        )
-
-    def generation(self):
-        info = self.stack.inspect("3xui")
-        if not re.fullmatch("[a-f0-9]{64}", info["id"]) or not info["started"]:
-            raise RuntimeError(tr(
-                "Docker не подтвердил запущенный экземпляр панели 3xui.",
-                "Docker did not confirm a running instance of the 3xui panel.",
-            ))
-        return info["id"], info["started"]
-
-    def generation_alive(self, container, started):
-        # Inspect the recorded container even if Compose now points at a replacement.
-        if not re.fullmatch("[a-f0-9]{64}", container):
-            raise ValueError(tr("Некорректный идентификатор контейнера.", "Invalid container ID."))
-        running = self.stack.run(["docker", "ps", "--no-trunc", "-q", "--filter", "id=" + container])
-        if running and running != container:
-            raise RuntimeError(tr(
-                "Docker не подтвердил состояние контейнера 3xui.",
-                "Docker did not confirm the state of the 3xui container.",
-            ))
-        return bool(running) and self.stack.run(
-            ["docker", "inspect", "--format", "{{.State.StartedAt}}", container]
-        ) == started
 
     def recover(self, notify=print):
         rows = self.sql(r"""
@@ -812,10 +766,6 @@ def main(argv=None):
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     with installation_lock(DATA):
         stack = Stack(PROJECT)
-        if __package__:
-            from .vps_delete import recover_deletions
-        else:
-            from vps_delete import recover_deletions
         recover_deletions(stack, DATA)
         address = (DATA / "public-ip").read_text().strip()
         panel = local_panel(stack, DATA)

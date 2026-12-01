@@ -21,14 +21,14 @@ if __package__:
     from . import vps_trojan
     from .panel_api import PanelRejected
     from .setup_i18n import set_language, tr
-    from .vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
+    from .vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port, recover_deletions
 else:
     import vps_client
     import vps_delete
     import vps_trojan
     from panel_api import PanelRejected
     from setup_i18n import set_language, tr
-    from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port
+    from vps_ports import DATA, PROJECT, OperatorError, Stack, installation_lock, manage, parse_port, recover_deletions
 
 
 INSTALL_ID_FILE = Path("/etc/setup-vps-install-id")
@@ -278,7 +278,7 @@ def execute(request, *, access_key=None):
         password = request["panel_password"]
         if action.startswith("port."):
             item = (request["port"], request["protocol"])
-            vps_delete.recover_deletions(stack, DATA, keep_port=item if action == "port.add" else None)
+            recover_deletions(stack, DATA, keep_port=item if action == "port.add" else None)
             values = manage(PROJECT, DATA, stack, action.split(".")[1], item)
             return {"ports": published_ports(values)}
         if action == "trojan.create":
@@ -291,7 +291,7 @@ def execute(request, *, access_key=None):
             ).format(port=port), "url": link}], "notes": []})
 
         # Port recovery may recreate the panel container. Log in after recovery.
-        vps_delete.recover_deletions(stack, DATA)
+        recover_deletions(stack, DATA)
         if action == "snapshot":
             ports = manage(PROJECT, DATA, stack, "list")
         panel = vps_client.local_panel(stack, DATA, password)

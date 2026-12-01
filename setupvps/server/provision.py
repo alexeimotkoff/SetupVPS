@@ -98,7 +98,9 @@ TOOL_COMMANDS = {
     "vps-delete": "vps_delete.py",
     "vps-desktop": "vps_desktop.py",
 }
-TOOL_FILES = (*TOOL_COMMANDS.values(), "panel_api.py", "ingress.py", "setup_i18n.py")
+TOOL_FILES = (
+    *TOOL_COMMANDS.values(), "vps_state.py", "vps_delete_journal.py", "panel_api.py", "ingress.py", "setup_i18n.py",
+)
 
 # Relative destinations are inside the root-owned Compose project.
 SERVER_ASSETS = {

@@ -34,7 +34,7 @@ class StackFixture(vps_ports.Stack):
     def config(self, path, roles, entries):
         return {
             (p, proto, p, "")
-            for p, proto in vps_ports.Block(path.read_bytes(), roles["inbound"]).entries
+            for p, proto in vps_ports.Block(path.read_bytes(), roles["inbound"]).ports
         }
 
     def up(self):
