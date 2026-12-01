@@ -7,8 +7,9 @@ from pathlib import Path
 
 from setupvps import installer, profiles
 from setupvps.applications import APPLICATIONS, PANEL_APP, installed_apps, parse_app_ids, planned_apps
-from setupvps.installer import install, receipt as receipt, rollback_local
+from setupvps.installer import install, receipt as receipt
 from setupvps.log import RunLog
+from setupvps.rollback import rollback_local
 from setupvps.server.setup_i18n import ArgumentParser, set_language, system_language, tr
 
 

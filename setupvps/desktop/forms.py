@@ -75,7 +75,7 @@ class ApplicationChoices(QFrame):
         self.setProperty("card", True)
         self.installed = set(installed)
         self.checks = {}
-        self.editors = {}
+        self._editors = {}
         layout = QVBoxLayout(self)
         values = values or {}
         for app_id, module in applications.APPLICATIONS.items():
@@ -88,7 +88,7 @@ class ApplicationChoices(QFrame):
             check.setEnabled(app_id not in self.installed and app_id not in locked)
             layout.addWidget(check)
             self.checks[app_id] = check
-            self.editors[app_id] = {}
+            self._editors[app_id] = {}
             if module.settings:
                 group = QWidget()
                 rows = fields()
@@ -96,7 +96,8 @@ class ApplicationChoices(QFrame):
                 for option in module.settings:
                     value = values.get(app_id, {}).get(option.key)
                     editor = port_entry(value) if option.kind == "port" else line(value, option.hint)
-                    self.editors[app_id][option.key] = editor
+                    editor.setObjectName(f"setting-{app_id}-{option.key}")
+                    self._editors[app_id][option.key] = editor
                     rows.addRow(option.label, editor)
                 layout.addWidget(group)
                 group.setVisible(check.isChecked() and app_id not in self.installed)
@@ -112,12 +113,30 @@ class ApplicationChoices(QFrame):
         result = {}
         for app_id in ids:
             options = {}
-            for key, editor in self.editors[app_id].items():
+            for key, editor in self._editors[app_id].items():
                 value = editor.value() if isinstance(editor, QSpinBox) else editor.text().strip()
                 if value:
                     options[key] = value
             result[app_id] = options
         return result
+
+    def configure_panel_resume(self, *, port_allocated, path_saved, legacy_path_hint):
+        panel = self._editors[applications.PANEL_APP]
+        panel["vpn_port"].setEnabled(not port_allocated)
+        path = panel["panel_path"]
+        path.setReadOnly(path_saved)
+        if legacy_path_hint:
+            path.setPlaceholderText(tr("Путь из прежнего адреса панели", "Path from the previous panel URL"))
+
+    def lock_saved_settings(self, app_ids, settings):
+        for app_id in app_ids:
+            saved = settings.get(app_id, {})
+            for key, editor in self._editors[app_id].items():
+                if key in saved:
+                    editor.setEnabled(False)
+
+    def focus_setting(self, app_id, key):
+        self._editors[app_id][key].setFocus()
 
 
 def saved_app_settings(state):
@@ -308,13 +327,10 @@ class InstallForm(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(self.applications)
         self.steps.addWidget(scroll)
-        if self.resume and "3x-ui" in selected:
-            panel = self.applications.editors["3x-ui"]
-            panel["vpn_port"].setEnabled(not bool(ports.get("inbound")))
-            panel["panel_path"].setReadOnly(bool(self.profile.get("panel_path")))
-            if "apps" not in self.profile and not self.profile.get("panel_path"):
-                panel["panel_path"].setPlaceholderText(tr("Путь из прежнего адреса панели",
-                                                         "Path from the previous panel URL"))
+        if self.resume and applications.PANEL_APP in selected:
+            path_saved = bool(self.profile.get("panel_path"))
+            self.applications.configure_panel_resume(port_allocated=bool(ports.get("inbound")), path_saved=path_saved,
+                                                     legacy_path_hint="apps" not in self.profile and not path_saved)
         self.set_step(0)
 
     def retranslated(self):
@@ -365,9 +381,12 @@ class InstallForm(QWidget):
         if path:
             self.key_path.setText(path)
 
-    def invalid(self, field, message):
+    def show_error(self, message):
         self.message.setText(message)
         self.message.show()
+
+    def invalid(self, field, message):
+        self.show_error(message)
         field.setFocus()
 
     def advance(self):
@@ -424,10 +443,12 @@ class InstallForm(QWidget):
         options = self.applications.values(selected)
         if self.resume and "apps" not in self.profile and "3x-ui" in selected:
             if not options["3x-ui"].get("panel_path") and "panel_path" not in self.profile:
-                return self.invalid(self.applications.editors["3x-ui"]["panel_path"], tr(
+                self.show_error(tr(
                     "Введите путь из прежнего адреса панели после номера порта.",
                     "Enter the path after the port number in the previous panel URL."
                 ))
+                self.applications.focus_setting(applications.PANEL_APP, "panel_path")
+                return
         try:
             options = installer.application_settings(selected, options, initial_port=self.initial_port.value())
         except ValueError as error:
@@ -483,11 +504,7 @@ class AddApplicationsDialog(FormDialog):
         self.add_buttons(tr("Установить", "Install"), self.validate)
         self.applications.changed.connect(self.update_submit)
         self.update_submit()
-        for app_id in pending:
-            for key in settings.get(app_id, {}):
-                editor = self.applications.editors[app_id].get(key)
-                if editor:
-                    editor.setEnabled(False)
+        self.applications.lock_saved_settings(pending, settings)
 
     def update_submit(self):
         self.submit.setEnabled(bool(self.applications.selected()))

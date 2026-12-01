@@ -14,8 +14,9 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-from .. import applications, installer, profiles, server
+from .. import applications, installer, openssh, profiles, server
 from .install import KeyUnlockRequired, run_install, unlock_profile
+from ..rollback import rollback_local
 from ..server.panel_api import check_panel_token
 from ..server.provision import (
     DESKTOP_SOCKET, TOOL_COMMANDS, TOOL_FILES, TOOL_LOADER, desktop_access_key, tool_hashes, tool_wrapper,
@@ -182,7 +183,7 @@ class _Session:
         self.panel_lock = threading.Lock()
         self.close_lock = threading.Lock()
         self.closed = False
-        self.ready = False
+        self._ready = False
         self.processes = {}
         self.channel = None
         self.port = None
@@ -195,7 +196,19 @@ class _Session:
     def connected(self):
         with self.lock:
             proc = self.processes.get("management")
-            return self.ready and not self.closed and proc is not None and proc.poll() is None
+            return self._ready and not self.closed and proc is not None and proc.poll() is None
+
+    def mark_ready(self, installation, watch_ssh):
+        with self.lock:
+            self.check()
+            proc = self.processes.get("management")
+            if installation != self.state["installation"] or proc is None or proc.poll() is not None:
+                raise _ConnectionLost(tr(
+                    "Профиль или SSH-соединение изменились. Подключитесь к VPS.",
+                    "The profile or SSH connection changed. Reconnect to the VPS."
+                ))
+            self._ready = True
+            threading.Thread(target=watch_ssh, args=(self, proc), daemon=True).start()
 
     def check_transport(self):
         self.check()
@@ -219,7 +232,7 @@ class _Session:
     def forward(self, role, ssh, port, destination, command):
         options = ["-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{port}:{destination}"]
         return self.spawn(role, [*ssh[:-1], *options, ssh[-1], command], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=installer.NO_WINDOW)
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW)
 
     def request(self, action=None, params=None):
         state = self.state
@@ -258,7 +271,7 @@ class _Session:
         with self.close_lock:
             with self.lock:
                 self.closed = True
-                self.ready = False
+                self._ready = False
                 processes, self.processes = self.processes, {}
                 channel, self.channel = self.channel, None
                 if channel is not None:
@@ -370,8 +383,8 @@ class DesktopBackend:
         with RunLog(self.store, alias, progress=progress) as log:
             try:
                 self.disconnect(alias, installation)
-                return installer.rollback_local(alias, state["host"], log, sshdir=self.sshdir,
-                                                expected_installation=installation)
+                return rollback_local(alias, state["host"], log, sshdir=self.sshdir,
+                                      expected_installation=installation)
             except Exception as exc:
                 log.failed(exc)
                 raise
@@ -427,7 +440,7 @@ class DesktopBackend:
                 "Restore the original SSH key and known_hosts file for this installation."
             ))
         unlock_profile(state, identity)
-        return installer.pinned_connection(host, identity, pinfile, state, **mode)
+        return openssh.pinned_connection(host, identity, pinfile, state, **mode)
 
     def is_connected(self, alias, installation=None, *, app_ids=None):
         with self._lock:
@@ -498,27 +511,20 @@ class DesktopBackend:
         try:
             ssh = self._connection(state, forwarding=has_panel)
             if has_panel:
-                proc, snapshot = self._connect_panel(session, ssh, installation, progress)
+                snapshot = self._connect_panel(session, ssh, installation, progress)
             else:
                 progress(tr("Проверка SSH-доступа к VPS…", "Checking SSH access to the VPS…"))
                 marker = "SETUPVPS-SSH " + installation
                 command = _identity_check(state) + " && echo " + shlex.quote(marker) + " && exec /bin/cat >/dev/null"
                 proc = session.spawn("management", [*ssh, command], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=installer.NO_WINDOW)
-                with installer.ssh_deadline(proc, 35, keep_alive=True):
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW)
+                with openssh.ssh_deadline(proc, 35, keep_alive=True):
                     if not any(line.strip() == marker.encode("ascii") for line in proc.stdout):
                         raise ValueError(tr("VPS не подтвердил пользователя и установку.",
                                             "The VPS could not verify the user and installation."))
                 snapshot = None
-            with self._lock, session.lock:
-                session.check()
-                if self._configured(alias)["installation"] != state["installation"] or proc.poll() is not None:
-                    raise _ConnectionLost(tr(
-                        "Профиль или SSH-соединение изменились. Подключитесь к VPS.",
-                        "The profile or SSH connection changed. Reconnect to the VPS."
-                    ))
-                session.ready = True
-                threading.Thread(target=self._watch_ssh, args=(session, proc), daemon=True).start()
+            with self._lock:
+                session.mark_ready(self._configured(alias)["installation"], self._watch_ssh)
             return snapshot
         except BaseException:
             self._release(alias, session)
@@ -535,7 +541,7 @@ class DesktopBackend:
                    + " && exec /bin/cat >/dev/null")
         session.port = _available_port(0)
         proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
-        with installer.ssh_deadline(proc, 35, keep_alive=True):
+        with openssh.ssh_deadline(proc, 35, keep_alive=True):
             status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
         if (len(status) != 4 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
                 or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")):
@@ -557,7 +563,7 @@ class DesktopBackend:
             ))
             session.cancel_event.wait(SNAPSHOT_RETRY_DELAY)
             snapshot = session.request("snapshot")
-        return proc, snapshot
+        return snapshot
 
     def _update_tools(self, session, ssh, assets, progress):
         state = session.state
@@ -645,7 +651,7 @@ class DesktopBackend:
             command = _identity_check(state) + " && printf 'SETUPVPS-TUNNEL\\n' && exec /bin/cat >/dev/null"
             proc = session.forward("panel", ssh, port, f"127.0.0.1:{ports['panel']}", command)
             try:
-                with installer.ssh_deadline(proc, 35, keep_alive=True):
+                with openssh.ssh_deadline(proc, 35, keep_alive=True):
                     if not any(line.strip() == b"SETUPVPS-TUNNEL" for line in proc.stdout):
                         raise ValueError(tr(
                             "Не удалось открыть SSH-туннель. Проверьте доступ к VPS и локальный порт.",

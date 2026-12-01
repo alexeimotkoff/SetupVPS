@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import setup_vps
-from setupvps import applications, installer, profiles
+from setupvps import applications, installer, openssh, profiles
 from setupvps.log import RunLog
 
 
@@ -89,8 +89,8 @@ class ApplicationsTests(unittest.TestCase):
         args = SimpleNamespace(host="203.0.113.10", alias="demo", username="operator",
                                bootstrap_user="root", initial_port=22, apps=[])
         with RunLog(private, "demo") as log, \
-                patch.object(installer, "ssh_config", return_value={}), \
-                patch.object(installer, "public_key", side_effect=ValueError("stop before remote connection")), \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", side_effect=ValueError("stop before remote connection")), \
                 self.assertRaisesRegex(ValueError, "stop before remote connection"):
             installer.install(args, log)
         state = profiles.read_state(private / "demo.state")
@@ -165,7 +165,7 @@ class ApplicationsTests(unittest.TestCase):
                 raise ValueError("tunnel interrupted")
 
         with RunLog(profile.parent, "demo", lambda _: None) as log, \
-                patch.object(installer, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
+                patch.object(openssh, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
                 patch.object(installer, "verify_alias_login"), \
                 patch.object(installer, "verify_alias_config"), \
                 patch.object(installer, "provision", side_effect=deploy), \
@@ -240,7 +240,7 @@ class ApplicationsTests(unittest.TestCase):
         ports = b'SETUPVPS {"ports":{"ssh":24521,"panel":26200,"inbound":29956},"apps":["3x-ui"]}\n'
         replies = [session(b"", 255), session(ports + b'SETUPVPS {"applied":true}\n', 0)]
         with RunLog(profile.parent, "demo", lambda _: None) as log, \
-                patch.object(installer, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
+                patch.object(openssh, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
                 patch.object(installer, "verify_alias_login"), patch.object(installer, "verify_alias_config"), \
                 patch.object(installer, "verify_panel_access"), \
                 patch.object(installer.subprocess, "Popen", side_effect=replies):
@@ -259,7 +259,7 @@ class ApplicationsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ssh"), "requires OpenSSH ssh -G")
     def test_forward_added_during_probe_keeps_its_target_and_panel_gets_a_new_port(self):
         profile, config, _, _ = self.base_profile()
-        ssh_config = installer.ssh_config
+        ssh_config = openssh.ssh_config
         probed = []
 
         def deploy(_args, _host, _identity, _pub, state, path, *_tail, **_options):
@@ -274,9 +274,9 @@ class ApplicationsTests(unittest.TestCase):
                 ))
 
         with RunLog(profile.parent, "demo", lambda _: None) as log, \
-                patch.object(installer, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
+                patch.object(openssh, "usable_public_key", return_value=b"ssh-ed25519 AAAA"), \
                 patch.object(installer, "verify_alias_login"), patch.object(installer, "provision", side_effect=deploy), \
-                patch.object(installer, "ssh_config", side_effect=lambda alias, path=None: ssh_config(alias, path or config)), \
+                patch.object(openssh, "ssh_config", side_effect=lambda alias, path=None: ssh_config(alias, path or config)), \
                 patch.object(installer, "local_port", return_value=27111), \
                 patch.object(installer, "verify_panel_access", side_effect=probe):
             final = installer.add_applications("demo", ["3x-ui"], log)
@@ -297,7 +297,7 @@ class ApplicationsTests(unittest.TestCase):
             state["layout"] = layout
             expected = profiles.forward_directive(state, 26700, 26200)
             effective["localforward"] = [expected, "[192.0.2.10]:26700 [127.0.0.1]:8000"]
-            with patch.object(installer, "ssh_config", return_value=effective):
+            with patch.object(openssh, "ssh_config", return_value=effective):
                 effective["dynamicforward"] = ["[127.0.0.1]:26701"]
                 installer.verify_alias_config("demo", state, ("3x-ui",))
                 effective["dynamicforward"] = ["[127.0.0.1]:26700"]
@@ -313,7 +313,7 @@ class ApplicationsTests(unittest.TestCase):
         staged = dict(common, localforward=["26700 [127.0.0.1]:26200"])
         live = dict(common, localforward=["[loopback.test]:26700 [127.0.0.1]:8000"])
         lookup = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
-        with patch.object(installer, "ssh_config", side_effect=lambda alias, path=None: staged if path else live), \
+        with patch.object(openssh, "ssh_config", side_effect=lambda alias, path=None: staged if path else live), \
                 patch.object(socket, "getaddrinfo", return_value=lookup), \
                 self.assertRaisesRegex(ValueError, "26700"):
             installer.verify_alias_config("demo", state, ("3x-ui",), candidate=candidate)

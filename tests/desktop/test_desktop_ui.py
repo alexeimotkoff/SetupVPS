@@ -17,7 +17,8 @@ if QT_AVAILABLE:
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSystemTrayIcon,
+        QApplication, QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+        QSpinBox, QSystemTrayIcon,
     )
 
 
@@ -1137,10 +1138,11 @@ class DesktopUiTests(unittest.TestCase):
         self.assertIn("Приложения", wizard.caption.text())
         check = wizard.findChild(QCheckBox, "choose-3x-ui")
         self.assertFalse(check.isChecked())
-        self.assertFalse(wizard.applications.editors["3x-ui"]["panel_path"].isVisible())
+        path = wizard.findChild(QLineEdit, "setting-3x-ui-panel_path")
+        self.assertFalse(path.isVisible())
         check.click()
-        wizard.applications.editors["3x-ui"]["vpn_port"].setValue(26001)
-        wizard.applications.editors["3x-ui"]["panel_path"].setText("/manual/")
+        wizard.findChild(QSpinBox, "setting-3x-ui-vpn_port").setValue(26001)
+        path.setText("/manual/")
         self.backend.release.clear()
         self.button(wizard, "startInstall")
         self.until(lambda: "новому SSH-ключу" in self.window.page.history.toPlainText())
@@ -1186,7 +1188,7 @@ class DesktopUiTests(unittest.TestCase):
             self.assertEqual(card.height(), collapsed)
             card.checks["3x-ui"].click()
             self.app.processEvents()
-            self.assertTrue(card.editors["3x-ui"]["panel_path"].isVisible())
+            self.assertTrue(card.findChild(QLineEdit, "setting-3x-ui-panel_path").isVisible())
             self.assertGreater(card.height(), collapsed)
             self.assertEqual(wizard.start.y(), button_y)
 
@@ -1214,7 +1216,7 @@ class DesktopUiTests(unittest.TestCase):
             card.checks["extra"].click()
             self.until(bar.isVisible)
             bar.setValue(bar.maximum())
-            last = card.editors["extra"][options[-1].key]
+            last = card.findChild(QLineEdit, f"setting-extra-{options[-1].key}")
             self.assertTrue(scroll.viewport().rect().contains(last.mapTo(scroll.viewport(), last.rect().center())))
             self.assertEqual(self.window.scroll.verticalScrollBar().maximum(), 0)
             self.assertEqual(wizard.back.y(), button_y)
@@ -1261,7 +1263,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(choice.isChecked())
         choice.click()
         self.assertFalse(any("зеркал" in box.text().lower() for box in dialog.findChildren(QCheckBox)))
-        dialog.applications.editors["3x-ui"]["panel_path"].setText("/added/")
+        dialog.findChild(QLineEdit, "setting-3x-ui-panel_path").setText("/added/")
         self.backend.release.clear()
         self.button(dialog, "submit")
         self.until(lambda: "3x-ui" in self.window.page.history.toPlainText())
@@ -1295,7 +1297,7 @@ class DesktopUiTests(unittest.TestCase):
                     for picker in (form.applications, dialog.applications):
                         for app in selected:
                             picker.checks[app].click()
-                        picker.editors["example"]["domain"].setText("example.org")
+                        picker.findChild(QLineEdit, "setting-example-domain").setText("example.org")
                     submissions = []
                     form.submitted.connect(submissions.append)
                     form.submit()
@@ -1320,8 +1322,8 @@ class DesktopUiTests(unittest.TestCase):
         choice = dialog.applications.checks["3x-ui"]
         self.assertTrue(choice.isChecked())
         self.assertFalse(choice.isEnabled())
-        self.assertEqual(dialog.applications.editors["3x-ui"]["vpn_port"].value(), 24443)
-        self.assertFalse(dialog.applications.editors["3x-ui"]["panel_path"].isEnabled())
+        self.assertEqual(dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port").value(), 24443)
+        self.assertFalse(dialog.findChild(QLineEdit, "setting-3x-ui-panel_path").isEnabled())
 
     def test_retry_can_replace_a_rejected_vpn_port_before_allocation(self):
         state = self.backend.states["demo"]
@@ -1330,7 +1332,15 @@ class DesktopUiTests(unittest.TestCase):
         self.window.reload_profiles()
         self.button(self.window.page, "addApplications")
         dialog = self.app.activeModalWidget()
-        port = dialog.applications.editors["3x-ui"]["vpn_port"]
+        dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port").setValue(24443)
+        with patch.object(self.backend, "add_applications", side_effect=ValueError("Port is already in use")):
+            self.button(dialog, "submit")
+            self.until(lambda: self.window.job is None)
+        self.assertIn("Port is already in use", self.window.page.history.toPlainText())
+
+        self.button(self.window, "retryInstall")
+        dialog = self.app.activeModalWidget()
+        port = dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port")
         self.assertTrue(port.isEnabled())
         self.assertEqual(port.value(), 0)
         port.setValue(34443)
@@ -1532,7 +1542,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertTrue(wizard.speedtest.isChecked())
         wizard.speedtest.setChecked(False)
         self.button(wizard, "nextStep")
-        self.assertEqual(wizard.applications.editors["3x-ui"]["panel_path"].text(), "/former/")
+        self.assertEqual(wizard.findChild(QLineEdit, "setting-3x-ui-panel_path").text(), "/former/")
         self.assertFalse(wizard.findChild(QCheckBox, "choose-3x-ui").isEnabled())
         self.backend.failure = RuntimeError("Проверка SSH прервана")
         self.button(wizard, "startInstall")

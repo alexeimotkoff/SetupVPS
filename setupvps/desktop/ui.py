@@ -656,7 +656,8 @@ class ProfilePage(QWidget):
 class InstallProgress(QWidget):
     phase_changed = Signal(str, str)
 
-    def __init__(self, alias, host, journal, *, description=None, app_ids=applications.DEFAULT_APPS, adding=False):
+    def __init__(self, alias, host, journal, *, description=None, app_ids=applications.DEFAULT_APPS, adding=False,
+                 on_retry=None):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -692,9 +693,9 @@ class InstallProgress(QWidget):
         self.history.setMaximumBlockCount(500)
         layout.addWidget(self.history, 1)
         actions = QHBoxLayout()
-        self.retry = button("", "retryInstall", primary=True)
-        self.retry.hide()
-        actions.addWidget(self.retry)
+        self._retry = button("", "retryInstall", on_retry, primary=True)
+        self._retry.hide()
+        actions.addWidget(self._retry)
         self.log_button = button("", "openLog", journal)
         actions.addWidget(self.log_button)
         actions.addStretch()
@@ -711,7 +712,7 @@ class InstallProgress(QWidget):
         self.indicator.setToolTip(estimate)
         self.percentage.setToolTip(estimate)
         self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
-        self.retry.setText(tr("Вернуться к параметрам", "Back to settings"))
+        self._retry.setText(tr("Вернуться к параметрам", "Back to settings"))
         self.log_button.setText(tr("Журнал установки", "Installation log"))
 
     def append(self, text):
@@ -722,7 +723,7 @@ class InstallProgress(QWidget):
                  else tr(*self.phases[self.phase][1:]))
         if not self.steps_left:
             title = tr("Установка завершена", "Installation complete")
-        elif not self.retry.isHidden():
+        elif not self._retry.isHidden():
             title = tr("Установка прервана · {}", "Installation interrupted · {}").format(title)
         self.current.setText(title)
         self.percentage.setText(f"{self.indicator.value()}%")
@@ -730,7 +731,7 @@ class InstallProgress(QWidget):
 
     @Slot(str, str)
     def set_phase(self, phase, checkpoint):
-        if not self.steps_left or not self.retry.isHidden() or (phase not in self.phases and phase != "apt_wait"):
+        if not self.steps_left or not self._retry.isHidden() or (phase not in self.phases and phase != "apt_wait"):
             return
         self.phase = phase
         percent, remaining = install_progress(checkpoint, self.phases)
@@ -746,7 +747,7 @@ class InstallProgress(QWidget):
 
     def interrupt(self, error):
         self.history.appendPlainText(str(error))
-        self.retry.show()
+        self._retry.show()
         self._show_progress()
 
 
@@ -1219,11 +1220,12 @@ class MainWindow(QMainWindow):
                 "This alias is already in the list. Open the saved profile or choose another name."
             ), True)
             return
-        page = InstallProgress(alias, settings["host"], lambda: self.open_log(alias),
-                               description=settings.get("description"), app_ids=applications.planned_apps(settings))
-        self.replace(page)
         draft = {key: value for key, value in settings.items()
                  if key not in ("bootstrap_password", "bootstrap_key_passphrase", "key_passphrase")}
+        page = InstallProgress(alias, settings["host"], lambda: self.open_log(alias),
+                               description=settings.get("description"), app_ids=applications.planned_apps(settings),
+                               on_retry=lambda: self.retry_install(alias, draft))
+        self.replace(page)
         description = settings.get("description")
         name = alias
         if description and description != alias:
@@ -1263,7 +1265,6 @@ class MainWindow(QMainWindow):
                 self.sidebar_profiles(alias)
             except Exception as load_error:
                 self.notice(str(load_error), True)
-            page.retry.clicked.connect(lambda: self.retry_install(alias, draft))
 
         self.run_task(tr("Подготовка установки", "Preparing installation"),
                       lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
@@ -1276,8 +1277,14 @@ class MainWindow(QMainWindow):
 
     def add_applications(self, state, requested, options):
         alias = state["alias"]
+
+        def retry():
+            self.reload_profiles(preferred=alias)
+            if isinstance(self.page, ProfilePage) and self.page.state["alias"] == alias:
+                self.choose_applications(self.page.state)
+
         page = InstallProgress(alias, state["host"], lambda: self.open_log(alias), app_ids=requested,
-                               description=state.get("description"), adding=True)
+                               description=state.get("description"), adding=True, on_retry=retry)
         self.replace(page)
 
         def completed(_):
@@ -1285,16 +1292,10 @@ class MainWindow(QMainWindow):
             self.reload_profiles(preferred=alias)
             self.notice(tr("Приложения установлены.", "Applications installed."))
 
-        def retry():
-            self.reload_profiles(preferred=alias)
-            if isinstance(self.page, ProfilePage) and self.page.state["alias"] == alias:
-                self.choose_applications(self.page.state)
-
         def failed(error):
             page.interrupt(error)
             self.notice()
 
-        page.retry.clicked.connect(retry)
         self.run_task(tr("Установка приложений", "Installing applications"),
                       lambda progress: self.backend.add_applications(state, requested, options, progress,
                                                                      on_phase=page.phase_changed.emit),

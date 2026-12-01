@@ -7,7 +7,6 @@ import hashlib
 import io
 import ipaddress
 import json
-import os
 import re
 import secrets
 import shlex
@@ -16,13 +15,13 @@ import string
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import applications as catalog, profiles, server
+from . import applications as catalog
+from . import openssh, profiles, server
 from .applications import APPLICATIONS, DEFAULT_APPS, PANEL_APP, app_forwards, installed_apps, parse_app_ids, planned_apps
 from .server.panel_api import check_panel_token
 from .server.provision import (
@@ -51,7 +50,6 @@ from .server.provision import (
 from .log import INSTALL_CHECK
 from .server.setup_i18n import get_language, tr
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # OpenSSH uses -1 when the peer closes without an exit status: 8 bits on POSIX, 32 on Windows.
 SSH_DISCONNECT_CODES = (255, 0xFFFFFFFF)
 TUNNEL_CHECK_TIMEOUT = 60
@@ -69,203 +67,6 @@ def missing_panel_path():
 
 def speedtest_warning():
     return tr(SPEEDTEST_WARNING, "Could not install or verify Ookla Speedtest.")
-
-
-def verify_legacy_key(key, archived, state, log):
-    expected = state.get("key", "").split()[:2]
-    pub = Path(str(key) + ".pub")
-    private_copy = key if key.exists() else archived / key.name
-    public_copy = pub if pub.exists() else archived / pub.name
-    if not private_copy.exists() and not public_copy.exists():
-        return
-    if len(expected) != 2:
-        raise ValueError(
-            tr(
-                "В старом состоянии отсутствует публичный ключ для сверки. Выполните откат без --archive-legacy-key.",
-                "The old installation has no saved public key to verify. Run the rollback without --archive-legacy-key.",
-            )
-        )
-    if public_copy.exists() and public_copy.read_text().split()[:2] != expected:
-        raise ValueError(
-            tr(
-                "Публичный ключ {} отличается от сохранённого. Откат с переносом ключа остановлен.",
-                "The public key {} differs from the saved key. Rollback stopped before archiving the key.",
-            ).format(public_copy)
-        )
-    if private_copy.exists():
-        with log.ssh_stderr() as errors:
-            derived = usable_public_key(private_copy, errors).decode("ascii")
-        if derived.split()[:2] != expected:
-            raise ValueError(
-                tr(
-                    "Закрытый ключ {} не соответствует сохранённому публичному ключу.",
-                    "The private key {} does not match the saved public key.",
-                ).format(private_copy)
-            )
-
-
-def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, expected_installation=None):
-    if sshdir is None:
-        sshdir = Path.home() / ".ssh"
-    private = sshdir / "vps-setup"
-    log.step(tr(
-        "ПК · Откат локальной установки {}",
-        "PC · Rolling back the local installation for {}",
-    ).format(alias))
-    if not profiles.SAFE_ALIAS.fullmatch(alias):
-        raise ValueError(tr("Недопустимый алиас для отката", "Invalid alias for rollback"))
-    with profiles.alias_lock(private, alias):
-        active = profiles.active_statepath(private, alias)
-        alias = active.stem
-        profiles.plain_path(active)
-        if not active.exists():
-            if alias.casefold() in profiles.configured_aliases(sshdir / "config"):
-                log.note(
-                    tr(
-                        "Алиас {} задан в SSH-конфиге. Для него нет локальной установки SetupVPS для отката.",
-                        "The SSH configuration defines the alias {}, but there is no local SetupVPS installation to roll back.",
-                    ).format(alias)
-                )
-            else:
-                log.note(tr(
-                    "Для {} активная установка отсутствует. Можно начать новую.",
-                    "There is no active installation for {}. You can start a new one.",
-                ).format(alias))
-            return
-        state = profiles.read_state(active)
-        if expected_installation is not None and state["installation"] != expected_installation:
-            raise ValueError(tr(
-                "За этим алиасом уже другая установка. Проверьте выбранный профиль VPS.",
-                "This alias now belongs to another installation. Check the selected VPS profile.",
-            ))
-        if host and profiles.normalize_ip(host) != state["host"]:
-            raise ValueError(tr(
-                "Указанный IP отличается от сохранённого для этого алиаса",
-                "The IP address differs from the one saved for this alias",
-            ))
-        archive = profiles.backup_directory(private, alias, state)
-        shared = state.get("layout") == 3
-        relative = "" if shared else profiles.identity_relative(alias, state)
-        key = sshdir / relative if relative else None
-        pub = Path(str(key) + ".pub") if key else None
-        config = sshdir / "config"
-        include_legacy = archive / "include-legacy-key"
-        for path in (archive.parent, archive, archive / "ssh", include_legacy, config):
-            profiles.plain_path(path)
-        managed = state.get("layout") in (2, 3, 4)
-        trust = profiles.trust_option(relative, state)
-        known_hosts = profiles.local_known_hosts(sshdir, trust) if trust else None
-        archive_legacy_key = not shared and (archive_legacy_key or include_legacy.is_file())
-        if managed:
-            for path in (known_hosts.parent.parent, known_hosts.parent, known_hosts):
-                profiles.plain_path(path)
-            if not shared:
-                profiles.plain_path(key)
-                profiles.plain_path(pub)
-        elif archive_legacy_key:
-            for path in (
-                key,
-                pub,
-                archive / "ssh" / key.name,
-                archive / "ssh" / pub.name,
-            ):
-                profiles.plain_path(path)
-        with profiles.lock_file(private / "ssh-config.lock"):
-            old = config.read_bytes() if config.exists() else b""
-            rest, block = profiles.split_managed_block(old, alias, state)
-            if block and managed and "config_existed" not in state:
-                raise ValueError(
-                    tr(
-                        "Установка ещё не записывала Host {}. Проверьте найденный блок в {}.",
-                        "The installer has not written a Host section for {}. Check the section in {}.",
-                    ).format(alias, config)
-                )
-            if not block and alias.casefold() in profiles.configured_aliases(config, old.decode("utf8")):
-                raise ValueError(
-                    tr(
-                        "Имя {} занято пользовательским блоком в {}. Чтобы освободить имя, переименуйте этот блок и повторите откат.",
-                        "A user-defined section for {} exists in {}. Rename the section and run the rollback again.",
-                    ).format(alias, config)
-                )
-            if archive_legacy_key and not managed:
-                for kind, names in profiles.ssh_directives(config, rest.decode("utf8")):
-                    if (
-                        kind == "identityfile"
-                        and names
-                        and profiles.ssh_path(names[0]).resolve() == key.resolve()
-                    ):
-                        log.note(
-                            tr(
-                                "Общий ключ {} используется другими настройками SSH и остаётся на месте.",
-                                "Other SSH settings use the shared key {}. The file was kept.",
-                            ).format(key)
-                        )
-                        archive_legacy_key = False
-                        break
-                if archive_legacy_key:
-                    verify_legacy_key(key, archive / "ssh", state, log)
-            archive.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if archive_legacy_key and not managed and not include_legacy.exists():
-                profiles.atomic(include_legacy, state["installation"].encode())
-            if block:
-                saved = archive / "ssh-config-block"
-                if saved.exists() and saved.read_bytes() != block:
-                    raise ValueError(
-                        tr(
-                            "Содержимое блока изменилось после начала отката. Сверьте {}",
-                            "The section has changed since rollback started. Compare it with {}",
-                        ).format(saved)
-                    )
-                profiles.atomic(saved, block)
-                if not config.is_file() or config.read_bytes() != old:
-                    raise ValueError(tr(
-                        "Во время отката изменился {}. Повторите команду.",
-                        "{} changed during rollback. Run the command again.",
-                    ).format(config))
-                if rest or state.get("config_existed", True):
-                    profiles.atomic(config, rest)
-                else:
-                    config.unlink()
-        if managed or archive_legacy_key:
-            saved_keys = archive / "ssh"
-            saved_keys.mkdir(mode=0o700, exist_ok=True)
-            items = [] if shared else [key, pub]
-            if managed:
-                items.append(known_hosts)
-            for item in items:
-                dest = saved_keys / item.name
-                if item.exists():
-                    if dest.exists():
-                        raise ValueError(
-                            tr(
-                                "Обнаружены две копии {}. Сверьте {} и {}",
-                                "Found two copies of {}. Compare {} and {}",
-                            ).format(item.name, item, dest)
-                        )
-                    item.rename(dest)
-            if managed and known_hosts.parent.is_dir() and not any(known_hosts.parent.iterdir()):
-                known_hosts.parent.rmdir()
-        else:
-            log.note(
-                tr(
-                    "Ранняя версия не записывала происхождение {} и записей общего known_hosts. Эти файлы сохранены.",
-                    "An earlier version did not track the origin of {} or the shared known_hosts entries. Those files were kept.",
-                ).format(key)
-            )
-        dest = archive / active.name
-        if dest.exists():
-            raise ValueError(tr(
-                "Архив состояния уже занят: {}",
-                "The state archive already exists: {}",
-            ).format(dest))
-        if state.get("layout") == 4 and state.get("key"):
-            forget_agent_key(state["key"], log)
-        active.rename(dest)
-        log.note(tr(
-            "Локальный откат завершён. Архив {}",
-            "Local rollback complete. Archive: {}",
-        ).format(archive))
-        return archive
 
 
 def direct_ssh_command(host, key, state):
@@ -383,335 +184,6 @@ def remote_command(*args):
     return shlex.join(["/usr/bin/env", "SETUPVPS_LANGUAGE=" + get_language(), *args])
 
 
-def key_tool(*args):
-    return subprocess.run(
-        args, stdin=subprocess.DEVNULL, capture_output=True, timeout=12, check=False, creationflags=NO_WINDOW
-    )
-
-
-def forget_agent_key(public, log):
-    entry = public.encode("ascii")
-    try:
-        loaded = key_tool("ssh-add", "-L")
-        if loaded.returncode or not any(
-            b" ".join(line.split()[:2]) == entry for line in loaded.stdout.splitlines()
-        ):
-            return
-        removed = subprocess.run(
-            ["ssh-add", "-d", "-"],
-            input=entry + b"\n",
-            capture_output=True,
-            timeout=12,
-            check=False,
-        )
-        if removed.returncode not in (0, 2):
-            log.note(tr(
-                "ssh-agent отклонил выгрузку ключа этой установки.",
-                "ssh-agent declined to unload this installation’s key.",
-            ))
-    except FileNotFoundError:
-        pass  # OpenSSH may be installed without ssh-add.
-    except (OSError, subprocess.TimeoutExpired):
-        log.note(tr(
-            "Не удалось проверить выгрузку ключа из ssh-agent.",
-            "Could not verify that ssh-agent unloaded the key.",
-        ))
-
-
-def ensure_agent(notify=None):
-    # ssh-add returns 1 for an available, empty agent and 2 when it cannot connect.
-    try:
-        status = key_tool("ssh-add", "-l").returncode
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if status in (0, 1):
-        return True
-    if os.name != "nt":
-        return False
-    message = tr(
-        "Для хранения разблокированного ключа Windows может запросить разрешение включить службу ssh-agent.",
-        "Windows may ask for permission to enable the ssh-agent service to store your unlocked key.",
-    )
-    if notify is None:
-        print(message, file=sys.stderr, flush=True)
-    else:
-        notify(message)
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = """
-$ErrorActionPreference = 'Stop'
-$null = Get-Service -Name ssh-agent
-$action = { $ErrorActionPreference = 'Stop'; Set-Service -Name ssh-agent -StartupType Automatic; Start-Service -Name ssh-agent }
-$user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if ($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { & $action; exit 0 }
-$arguments = '-NoProfile -NonInteractive -Command "' + $action.ToString() + '"'
-$child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $arguments
-exit $child.ExitCode
-"""
-    try:
-        started = subprocess.run(
-            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
-            check=False,
-            creationflags=NO_WINDOW,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return started.returncode == 0 and key_tool("ssh-add", "-l").returncode in (0, 1)
-
-
-def key_fingerprint(blob):
-    return b"SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).rstrip(b"=")
-
-
-def private_fingerprint(path):
-    # ssh-keygen -lf prefers a sibling .pub, even if it belongs to a different key.
-    # The openssh-key-v1 header contains the public blob ahead of the encrypted data.
-    with path.open("rb") as keyfile:
-        if keyfile.readline().strip() == b"-----BEGIN OPENSSH PRIVATE KEY-----":
-            lines = keyfile.read().splitlines()
-            header = io.BytesIO(base64.b64decode(b"".join(lines[:-1]), validate=True))
-
-            def field():
-                size = int.from_bytes(header.read(4), "big")
-                value = header.read(size)
-                if len(value) != size:
-                    raise ValueError(tr(
-                        "Повреждён заголовок SSH-ключа {}",
-                        "Damaged SSH key header in {}",
-                    ).format(path))
-                return value
-
-            if header.read(15) != b"openssh-key-v1\0":
-                raise ValueError(tr(
-                    "Некорректный формат SSH-ключа {}",
-                    "Invalid SSH key format in {}",
-                ).format(path))
-            for _ in range(3):
-                field()  # cipher name, KDF name and KDF options
-            if int.from_bytes(header.read(4), "big") != 1:
-                raise ValueError(tr(
-                    "Ожидается один закрытый SSH-ключ в {}",
-                    "Expected one private SSH key in {}",
-                ).format(path))
-            return key_fingerprint(field())
-    # Legacy PEM keys can provide their public identity through OpenSSH.
-    info = key_tool("ssh-keygen", "-l", "-E", "sha256", "-f", str(path))
-    if info.returncode or len(info.stdout.split()) < 2:
-        raise ValueError(tr(
-            "OpenSSH не может прочитать ключ {}. Проверьте файл и права доступа.",
-            "OpenSSH could not read the key {}. Check the file and its permissions.",
-        ).format(path))
-    return info.stdout.split()[1]
-
-
-def agent_identity(fingerprint):
-    result = key_tool("ssh-add", "-L")
-    if result.returncode == 0:
-        for line in result.stdout.splitlines():
-            kind, encoded, *_ = line.split()
-            if fingerprint == key_fingerprint(base64.b64decode(encoded, validate=True)):
-                return b" ".join((kind, encoded))
-    return None
-
-
-def usable_public_key(path, stderr=None, *, desktop=None):
-    result = key_tool("ssh-keygen", "-y", "-P", "", "-f", str(path))
-    if result.returncode == 0:
-        return b" ".join(result.stdout.split()[:2])
-    fingerprint = private_fingerprint(path)
-    if desktop is not None:
-        return desktop.unlock(path, fingerprint)
-    if not ensure_agent():
-        raise ValueError(tr(
-            "Для защищённого ключа {} нужен доступный ssh-agent. Ключ сохранён.",
-            "The protected key {} requires a running ssh-agent. The key is still on disk.",
-        ).format(path))
-    identity = agent_identity(fingerprint)
-    if identity is None:
-        print(tr(
-            "Однократно разблокируйте {} для ssh-agent.",
-            "Unlock {} once for ssh-agent.",
-        ).format(path.name), file=sys.stderr, flush=True)
-        subprocess.run(["ssh-add", str(path)], stderr=stderr, check=True)
-        identity = agent_identity(fingerprint)
-        if identity is None:
-            raise ValueError(tr(
-                "ssh-agent не подтвердил загрузку {}",
-                "ssh-agent did not confirm that it loaded {}",
-            ).format(path))
-    return identity
-
-
-def publish_new_key_file(source, target):
-    # Windows rename and POSIX link both fail if another process already owns target.
-    if os.name == "nt":
-        source.rename(target)
-    else:
-        os.link(source, target)
-
-
-def public_key(path, stderr=None, *, desktop=None):
-    pub = Path(str(path) + ".pub")
-    if not path.is_file():
-        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
-            staged = Path(folder) / path.name
-            if desktop is None:
-                print(
-                    tr(
-                        "Создание SSH-ключа {}. Для ключа без кодовой фразы дважды нажмите Enter. Для защищённого ключа введите и подтвердите фразу.",
-                        "Creating SSH key {}. To leave it without a passphrase, press Enter twice. To protect it, enter and confirm a passphrase.",
-                    ).format(path),
-                    file=sys.stderr,
-                    flush=True,
-                )
-                subprocess.run(
-                    ["ssh-keygen", "-q", "-t", "ed25519", "-f", str(staged), "-C", path.name],
-                    check=True, stderr=stderr,
-                )
-            else:
-                desktop.generate(staged)
-            # Publish only a complete key. Never replace a private key created by another program.
-            if pub.exists():
-                saved = pub.with_name(pub.name + ".previous-" + uuid.uuid4().hex)
-                pub.rename(saved)
-                message = tr(
-                    "Прежняя публичная часть без закрытого ключа сохранена в {}",
-                    "Saved the previous public key with no matching private key in {}",
-                ).format(saved)
-                if desktop is None:
-                    print(message, file=sys.stderr, flush=True)
-                else:
-                    desktop.note(message)
-            publish_new_key_file(staged, path)
-            publish_new_key_file(Path(str(staged) + ".pub"), pub)
-    derived = usable_public_key(path, stderr, desktop=desktop)
-    if not pub.exists():
-        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
-            staged = Path(folder) / "public"
-            staged.write_bytes(derived + b"\n")
-            try:
-                publish_new_key_file(staged, pub)
-            except FileExistsError:
-                pass
-    if pub.read_bytes().split()[:2] != derived.split():
-        raise ValueError(tr(
-            "Публичный ключ {} не совпадает с {}",
-            "The public key {} does not match {}",
-        ).format(pub, path))
-    return derived.decode("ascii")
-
-
-def remember_host(ssh_dir, host, port, public):
-    fields = public.split()
-    if (
-        len(fields) < 2
-        or fields[0] != "ssh-ed25519"
-        or not re.fullmatch(r"[A-Za-z0-9+/=]+", fields[1])
-    ):
-        raise ValueError(tr(
-            "Сервер вернул недопустимый открытый ключ узла SSH",
-            "Server returned an invalid SSH host public key",
-        ))
-    label = f"[{host}]:{port}" if port != 22 else host
-    file = ssh_dir / "known_hosts"
-    old = file.read_bytes() if file.exists() else b""
-    found = (
-        subprocess.run(
-            ["ssh-keygen", "-F", label, "-f", str(file)],
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=NO_WINDOW,
-        )
-        if old
-        else None
-    )
-    if found and found.returncode not in (0, 1):
-        raise ValueError(tr("Не удалось прочитать known_hosts", "Cannot read known_hosts"))
-    matches = [
-        l.split()
-        for l in (found.stdout if found else "").splitlines()
-        if l and not l.startswith("#")
-    ]
-    ed = [m for m in matches if len(m) >= 3 and m[1] == "ssh-ed25519"]
-    if ed:
-        if any(m[2] != fields[1] for m in ed):
-            raise ValueError(tr(
-                "Сохранённый ключ SSH-сервера отличается для ",
-                "Stored SSH host key differs for ",
-            ) + label)
-        return
-    line = f"{label} {fields[0]} {fields[1]}\n".encode()
-    profiles.atomic(file, old + (b"\n" if old and not old.endswith(b"\n") else b"") + line)
-
-
-def check_key(host, port, identity, installation=None, trust=None, stderr=None, log=None, *,
-              state, secured=False, strict=False):
-    username = state["username"]
-    options = (
-        profiles.alias_ssh_options(state)
-        if profiles.uses_reference_options(state) and not secured and not strict
-        else ("StrictHostKeyChecking=yes", "ForwardAgent=no", "IdentitiesOnly=yes")
-    )
-    args = [
-        "ssh",
-        "-T",
-        *profiles.ssh_options(options),
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "PreferredAuthentications=publickey",
-        "-o",
-        "PasswordAuthentication=no",
-        "-o",
-        "KbdInteractiveAuthentication=no",
-        "-o",
-        "ConnectTimeout=10",
-        "-i",
-        str(identity),
-        "-p",
-        str(port),
-        f"{username}@{host}",
-    ]
-    if strict:
-        trust = profiles.ssh_file_value(profiles.installed_known_hosts(trust))
-        args[1:1] = ["-F", "none", "-o", "GlobalKnownHostsFile=none", "-o", "HostKeyAlgorithms=ssh-ed25519"]
-    if trust:
-        args[1:1] = ["-o", "UserKnownHostsFile=" + trust, "-o", "UpdateHostKeys=no"]
-    marker = "/etc/setup-vps-ssh-id" if secured else "/etc/setup-vps-install-id"
-    args.append("id -un && cat " + marker if installation else "id -un")
-    p = subprocess.run(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=stderr,
-        encoding="utf8",
-        errors="replace",
-        timeout=90,
-        check=False,
-        creationflags=NO_WINDOW,
-    )
-    expected = [username, installation] if installation else [username]
-    ok = p.returncode == 0 and p.stdout.strip().splitlines() == expected
-    if not ok and log is not None:
-        log.note(
-            tr(
-                "Проверочная команда SSH для {} на порту {} вернула код {}.",
-                "The SSH check for {} on port {} returned exit code {}.",
-            ).format(username, port, p.returncode)
-        )
-        if p.stdout.strip():
-            log.write("SSH", tr("Ответ проверочной команды: ", "SSH check output: ") + p.stdout.strip()[:600])
-    return ok
-
-
 def local_port(config_bytes, avoid, config_path=None):
     busy = set(avoid)
     for kind, words in profiles.ssh_directives(config_path, config_bytes.decode("utf8")):
@@ -761,8 +233,8 @@ def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False, *,
                                 "GlobalKnownHostsFile=none", "UpdateHostKeys=no",
                                 "UserKnownHostsFile=" + profiles.ssh_file_value(pinfile)])
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-                          creationflags=NO_WINDOW) as session, \
-            ssh_deadline(session, timeout):
+                          creationflags=openssh.NO_WINDOW) as session, \
+            openssh.ssh_deadline(session, timeout):
         if check_binding:
             answer = session.stdout.readline().strip()
             if answer.startswith(b"SETUPVPS_BIND_ERROR "):
@@ -839,40 +311,6 @@ def check_private_panel(host, port, local_port, base_path):
         if tunnel_host != public_host:
             probe_public_panel(host, port, public_host, base_path)
     return unclear
-
-
-def ssh_config(alias, path=None):
-    options = ["-F", str(path)] if path is not None else []
-    p = subprocess.run(["ssh", *options, "-G", "--", alias], capture_output=True, text=True, check=True,
-                       creationflags=NO_WINDOW)
-    values = {}
-    for line in p.stdout.splitlines():
-        k, _, v = line.partition(" ")
-        values.setdefault(k, []).append(v)
-    return values
-
-
-def wait_ssh_banner(host, port, just_rebooted=False):
-    start = time.monotonic()
-    unavailable = False
-    while time.monotonic() - start < 480:
-        try:
-            with socket.create_connection((host, port), timeout=4) as sock:
-                banner = sock.recv(255)
-            # A quick reboot may finish between probes. The authenticated session checks boot_id.
-            if b"SSH-" in banner and (
-                not just_rebooted or unavailable or time.monotonic() - start >= 25
-            ):
-                return
-        except OSError:
-            unavailable = True
-        time.sleep(3)
-    raise TimeoutError(
-        tr(
-            "VPS не вернулся по SSH на {}:{} за 8 минут. Повторите запуск с тем же алиасом.",
-            "SSH on {}:{} did not become available within 8 minutes. Run the wizard again with the same alias.",
-        ).format(host, port)
-    )
 
 
 def updated_boot(lines, installation):
@@ -980,7 +418,7 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
     batch = [ssh[0], "-T", *ssh[1:]]
     result = subprocess.run(
         [*batch, guard + "exec " + upload], input=source, stdout=subprocess.PIPE, stderr=errors,
-        timeout=60, check=False, creationflags=NO_WINDOW,
+        timeout=60, check=False, creationflags=openssh.NO_WINDOW,
     )
     path = result.stdout.strip()
     if result.returncode or not re.fullmatch(rb"/tmp/setup-vps-update-[A-Za-z0-9_-]{6,64}", path):
@@ -1008,7 +446,7 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 [*batch, guard + cleanup], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=errors, timeout=12, check=False, creationflags=NO_WINDOW,
+                stderr=errors, timeout=12, check=False, creationflags=openssh.NO_WINDOW,
             )
         raise
 
@@ -1061,7 +499,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                 capture_output=True,
                 timeout=14,
                 check=False,
-                creationflags=NO_WINDOW,
+                creationflags=openssh.NO_WINDOW,
             )
         except subprocess.TimeoutExpired:
             return None, None
@@ -1097,7 +535,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                     stdout=subprocess.PIPE,
                     stderr=errors,
                     stdin=subprocess.PIPE if unattended else None,
-                    creationflags=NO_WINDOW if unattended else 0,
+                    creationflags=openssh.NO_WINDOW if unattended else 0,
                 ) as process:
             if unattended:
                 marker = ("SETUPVPS-SU " + installation).encode("ascii")
@@ -1188,11 +626,11 @@ def verify_legacy_panel(host, identity, trust, state, base_path, errors, *, stri
         f'test "$(cat /etc/setup-vps-install-id)" = {installation} && '
         f"printf '\\n{authenticated}\\n' && exec su --login -c " + shlex.quote("exec " + probe)
     )
-    ssh = (pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
-           if strict else resume_connection(host, identity, trust, state))
+    ssh = (openssh.pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
+           if strict else openssh.resume_connection(host, identity, trust, state))
     with subprocess.Popen(
-        [*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, creationflags=NO_WINDOW,
-    ) as session, ssh_deadline(session, 45):
+        [*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, creationflags=openssh.NO_WINDOW,
+    ) as session, openssh.ssh_deadline(session, 45):
         if not any(line.strip() == authenticated.encode("ascii") for line in session.stdout):
             raise ValueError(tr(
                 "Не удалось подтвердить исходную установку VPS по SSH.",
@@ -1303,7 +741,7 @@ def install(args, log):
                     "Профиль {} уже существует. Откройте его в списке VPS.",
                     "The profile {} already exists. Open it in the VPS list.",
                 ).format(alias))
-        effective = ssh_config(alias).get("hostname", [alias])[0]
+        effective = openssh.ssh_config(alias).get("hostname", [alias])[0]
         if (effective.casefold() not in (alias.casefold(), host)
                 or (effective == host and not statepath.exists())):
             raise ValueError(tr(
@@ -1346,7 +784,7 @@ def install(args, log):
                     "SSH alias {} already exists in your configuration. Choose another name.",
                 ).format(alias))
             for name in aliases.values():
-                destination = ssh_config(name).get("hostname", [name])[0]
+                destination = openssh.ssh_config(name).get("hostname", [name])[0]
                 try:
                     address = ipaddress.ip_address(destination)
                 except ValueError:
@@ -1471,7 +909,7 @@ def install(args, log):
             ).format(identity))
         guard = profiles.lock_file(private / "shared-key.lock") if shared else contextlib.nullcontext()
         with guard, log.ssh_stderr() as errors:
-            pub = public_key(identity, errors, desktop=desktop)
+            pub = openssh.public_key(identity, errors, desktop=desktop)
         if state.get("key") not in (None, pub):
             raise ValueError(tr(
                 "Локальный ключ отличается от исходного ключа установки",
@@ -1492,7 +930,7 @@ def install(args, log):
                 "ПК · Ожидание доступности SSH после предыдущего запуска",
                 "PC · Waiting for SSH to become available after the previous run",
             ), phase="reboot")
-            wait_ssh_banner(host, port)
+            openssh.wait_ssh_banner(host, port)
         if recovering_path:
             log.step(tr(
                 "ПК · Сверка прежнего пути с работающей панелью исходного VPS",
@@ -1507,7 +945,7 @@ def install(args, log):
                 "PC · Checking the existing SSH login for {}",
             ).format(username), phase="ssh")
             with log.ssh_stderr() as errors:
-                finished = check_key(
+                finished = openssh.check_key(
                     host,
                     state["ports"]["ssh"],
                     identity,
@@ -1527,7 +965,7 @@ def install(args, log):
                 )
         if not finished:
             with log.ssh_stderr() as errors:
-                secured = state.get("cutover") and check_key(
+                secured = state.get("cutover") and openssh.check_key(
                     host,
                     state["ports"]["ssh"],
                     identity,
@@ -1578,7 +1016,7 @@ def install(args, log):
                         "ПК · Ожидание перезагрузки и повторного входа по ключу {}",
                         "PC · Waiting for the VPS to reboot and accept the SSH key for {}",
                     ).format(username), phase="reboot")
-                    wait_ssh_banner(host, state["ports"]["ssh"], just_rebooted=True)
+                    openssh.wait_ssh_banner(host, state["ports"]["ssh"], just_rebooted=True)
                     provision(
                         args,
                         host,
@@ -1719,64 +1157,6 @@ def bootstrap_command(loader, apt_security_mirror):
     return remote_command("sh", "-c", unpack, "setup-vps", script, loader, mode)
 
 
-def resume_connection(host, identity, trust, state, *, forwarding=False, terminal=False):
-    options = [
-        "StrictHostKeyChecking=yes",
-        "ControlPath=none",
-        "ForwardAgent=no",
-        "BatchMode=yes",
-        "IdentitiesOnly=yes",
-        "ClearAllForwardings=no" if forwarding else "ClearAllForwardings=yes",
-        "PreferredAuthentications=publickey",
-        "ServerAliveInterval=20",
-        "ServerAliveCountMax=6",
-        "ConnectTimeout=15",
-    ]
-    if trust:
-        options.extend(["UserKnownHostsFile=" + trust, "UpdateHostKeys=no"])
-    return [
-        "ssh",
-        "-t" if terminal else "-T",
-        *profiles.ssh_options(options),
-        "-i",
-        str(identity),
-        "-p",
-        str(state["ports"]["ssh"]),
-        state["username"] + "@" + host,
-    ]
-
-
-def pinned_connection(host, identity, pinfile, state, *, forwarding=False, terminal=False):
-    ssh = resume_connection(host, identity, profiles.ssh_file_value(pinfile), state, forwarding=forwarding, terminal=terminal)
-    ssh[1:1] = ["-F", "none", "-o", "GlobalKnownHostsFile=none", "-o", "HostKeyAlgorithms=ssh-ed25519"]
-    return ssh
-
-
-@contextlib.contextmanager
-def ssh_deadline(proc, timeout, *, keep_alive=False):
-    expired = threading.Event()
-
-    def expire():
-        if proc.poll() is None:
-            expired.set()
-            with contextlib.suppress(OSError):
-                proc.kill()
-
-    deadline = threading.Timer(timeout, expire)
-    deadline.start()
-    try:
-        yield
-    finally:
-        deadline.cancel()
-        deadline.join()
-        if not keep_alive or expired.is_set():
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
-        if expired.is_set():
-            raise TimeoutError(tr("Истекло время ожидания ответа SSH", "Timed out waiting for an SSH response"))
-
-
 def send_tool_update(ssh, state, assets, log, errors, *, timeout=120, spawn=None):
     installation = str(uuid.UUID(state["installation"]))
     username = profiles.validate_username(state["username"])
@@ -1802,8 +1182,8 @@ except Exception as exc:
     upload = wire_script((server.DIRECTORY / "provision.py").read_bytes()) + json.dumps(request).encode() + b"\n"
     start = spawn or subprocess.Popen
     with start([*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-               creationflags=NO_WINDOW) as proc, \
-            ssh_deadline(proc, timeout):
+               creationflags=openssh.NO_WINDOW) as proc, \
+            openssh.ssh_deadline(proc, timeout):
         if not any(line.strip() == authenticated.encode("ascii") for line in proc.stdout):
             raise ValueError(tr(
                 "VPS не подтвердил пользователя и идентификатор завершённой установки",
@@ -1912,20 +1292,20 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
         with log.ssh_stderr() as errors:
             if unlock is not None:
                 unlock(state, identity)
-            elif usable_public_key(identity, errors).decode("ascii") != state.get("key"):
+            elif openssh.usable_public_key(identity, errors).decode("ascii") != state.get("key"):
                 raise ValueError(tr(
                     "SSH-ключ отличается от ключа этой установки",
                     "The SSH key differs from the installation key",
                 ))
             if PANEL_APP not in installed_apps(state):
-                if not check_key(host, state["ports"]["ssh"], identity, state["installation"], trust, errors,
+                if not openssh.check_key(host, state["ports"]["ssh"], identity, state["installation"], trust, errors,
                                  state=state, strict=True):
                     raise ValueError(tr("Не удалось подтвердить идентификатор VPS.",
                                         "Could not confirm the VPS installation ID."))
                 log.note(tr("SSH проверен. Приложений с установленными серверными утилитами нет.",
                             "SSH verified. No applications with server tools are installed."))
                 return
-            ssh = pinned_connection(host, identity, pinfile, state)
+            ssh = openssh.pinned_connection(host, identity, pinfile, state)
             log.step(tr(
                 "VPS · Обновление серверных утилит для {}",
                 "VPS · Updating server tools for {}",
@@ -2004,7 +1384,7 @@ def provision(
         bootstrap = "printf 'SETUPVPS-READY\\n' && exec " + remote_command(
             "/usr/bin/python3", "-IuB", "-c", loader
         )
-        remote = pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
+        remote = openssh.pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
         remote.append(
             f'test "$(/usr/bin/id -un)" = {shlex.quote(username)} && '
             f'test "$(/bin/cat /etc/setup-vps-install-id)" = {installation} && '
@@ -2013,8 +1393,8 @@ def provision(
     elif resume:
         authenticated = "SETUPVPS-SU"
         bootstrap = bootstrap_command(loader, apt_security_mirror)
-        remote = (pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
-                  if desktop is not None else resume_connection(host, identity, trust, state))
+        remote = (openssh.pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
+                  if desktop is not None else openssh.resume_connection(host, identity, trust, state))
         remote.append(
             "printf 'SETUPVPS-SU\\n' && exec su --whitelist-environment=SSH_CONNECTION --login -c "
             + shlex.quote(bootstrap)
@@ -2059,7 +1439,7 @@ def provision(
     auth = desktop.bootstrap_environment() if desktop is not None and not resume else contextlib.nullcontext(None)
     with auth as env:
         process = subprocess.Popen(remote, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                                   env=env, creationflags=NO_WINDOW if desktop is not None or resume else 0)
+                                   env=env, creationflags=openssh.NO_WINDOW if desktop is not None or resume else 0)
     try:
         sent_password = False
         for line in process.stdout:
@@ -2185,12 +1565,12 @@ def provision(
                         if trust
                         else identity.parent
                     )
-                    remember_host(trust_dir, host, port, event["host_key"])
+                    openssh.remember_host(trust_dir, host, port, event["host_key"])
                 check = (tr("Итоговая проверка ключа", "Final key check") if event.get("final")
                          else tr("Предварительная проверка ключа", "Preliminary key check"))
                 log.step(tr("SSH · {} {} на порту {}", "SSH · {} for {} on port {}").format(check, state["username"], port))
                 try:
-                    ok = check_key(
+                    ok = openssh.check_key(
                         host, port, identity, trust=trust, stderr=errors, log=log, state=state,
                         secured=True, strict=desktop is not None,
                     )
@@ -2320,7 +1700,7 @@ def overlaps_loopback(bind, addresses):
 
 
 def verify_alias_config(alias, state, app_ids, *, candidate=None):
-    effective = ssh_config(alias) if candidate is None else ssh_config(alias, candidate)
+    effective = openssh.ssh_config(alias) if candidate is None else openssh.ssh_config(alias, candidate)
     ports = state["ports"]
     expected = {"hostname": state["host"], "user": state["username"], "port": str(ports["ssh"])}
     forwards = {item.replace("[", "").replace("]", "") for item in effective.get("localforward", [])}
@@ -2335,7 +1715,7 @@ def verify_alias_config(alias, state, app_ids, *, candidate=None):
     dynamic = set(effective.get("dynamicforward", ()))
     if candidate is not None and required:
         # ssh -F omits the system config. Existing listeners still apply after this additive edit.
-        current = ssh_config(alias)
+        current = openssh.ssh_config(alias)
         forwards.update(item.replace("[", "").replace("]", "") for item in current.get("localforward", ()))
         dynamic.update(current.get("dynamicforward", ()))
     listeners = [entry.split(maxsplit=1) for entry in forwards]
@@ -2359,7 +1739,7 @@ def verify_alias_login(alias, state, errors, *, require_updated_boot=False):
     result = subprocess.run(
         ["ssh", "-T", *profiles.ssh_options(options), alias, status],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
-        timeout=30, check=False, creationflags=NO_WINDOW,
+        timeout=30, check=False, creationflags=openssh.NO_WINDOW,
     )
     lines = result.stdout.decode("utf8", errors="replace").splitlines()
     if result.returncode or len(lines) < 3 or lines[:2] != [state["username"], state["installation"]]:
@@ -2492,7 +1872,7 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         with log.ssh_stderr() as errors:
             if unlock is not None:
                 unlock(state, identity)
-            elif usable_public_key(identity, errors).decode("ascii") != state.get("key"):
+            elif openssh.usable_public_key(identity, errors).decode("ascii") != state.get("key"):
                 raise ValueError(tr("SSH-ключ отличается от ключа этой установки",
                                     "The SSH key differs from the installation key"))
             verify_alias_config(alias, state, present)
@@ -2549,7 +1929,7 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
                     profiles.save_state(statepath, state)
                     break
             # The network probe can take minutes. Check the latest config again before publishing.
-            connection = pinned_connection(host, identity, pinfile, state, forwarding=True)
+            connection = openssh.pinned_connection(host, identity, pinfile, state, forwarding=True)
             verify_panel_access(alias, host, state["ports"], saved_panel_path(state), log, connection=connection)
             probed_local = state["ports"]["local"]
         log.note(tr("Приложения установлены и проверены.", "Applications installed and verified."))

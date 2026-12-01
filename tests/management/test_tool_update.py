@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import setup_vps
-from setupvps import installer, profiles, server
+from setupvps import installer, openssh, profiles, server
 from setupvps.server import provision
 
 
@@ -324,7 +324,7 @@ class ToolUpdateTests(unittest.TestCase):
         log.ssh_stderr.return_value = nullcontext(subprocess.DEVNULL)
         with patch.object(Path, "home", return_value=home), \
                 patch.object(profiles, "read_state", return_value=state), \
-                patch.object(installer, "usable_public_key", return_value=b"test-key"), \
+                patch.object(openssh, "usable_public_key", return_value=b"test-key"), \
                 patch.object(installer, "send_tool_update", side_effect=inspect):
             installer.update_tools("DEMO", None, log)
 
