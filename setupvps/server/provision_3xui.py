@@ -575,13 +575,43 @@ class Stack:
                 last = line.strip()[-1600:]
         return last
 
-    def pull_database_image(self):
+    def postgres_mirror_image(self, image):
+        tagged = re.fullmatch(r"(?:docker\.io/)?(?:library/)?postgres:(\w[\w.-]{0,127})", image, re.ASCII)
+        if not tagged:
+            return None
+        # The unindented Digest identifies the original manifest or multi-platform index.
+        origin = "registry-1.docker.io/library/postgres:" + tagged[1]
+        inspect = ("docker", "buildx", "imagetools", "inspect")
+        try:
+            manifest = self.command(*inspect, origin, capture=True, quiet=True, timeout=30, kill_after=5)
+        except RuntimeError:
+            manifest = ""
+        digest = re.search(r"^Digest:[ \t]+(sha256:[0-9a-f]{64})[ \t\r]*$", manifest, re.MULTILINE)
+        if digest:
+            mirror = "dockerhub.timeweb.cloud/library/postgres@" + digest[1]
+            if self.command(*inspect, mirror, quiet=True, check=False, timeout=30, kill_after=5) == 0:
+                return mirror
+        self.event(info=self.tr(
+            "Не удалось подтвердить доступность манифеста Docker Hub на зеркале PostgreSQL. Повтор через исходный реестр.",
+            "Could not confirm the Docker Hub manifest is available on the PostgreSQL mirror. Retrying the configured registry.",
+        ))
+        return None
+
+    def pull_database_image(self, image=None, platform=None):
         args = self.compose_args("pull", "postgres")
+        mirror = None
         for attempt, minutes in enumerate((10, 60), 1):
             self.event(phase="database", progress=self.tr(
                 "Загрузка образа PostgreSQL, попытка {attempt}/2 (до {minutes} мин)",
                 "Pulling the PostgreSQL image, attempt {attempt}/2 (up to {minutes} min)",
             ).format(attempt=attempt, minutes=minutes))
+            if attempt == 2 and image:
+                mirror = self.postgres_mirror_image(image)
+                if mirror:
+                    self.event(info=self.tr("Загрузка с зеркала по SHA-256 из Docker Hub: {}",
+                                            "Pulling from the mirror by the Docker Hub digest: {}").format(mirror))
+                    platform_args = ("--platform", platform) if platform else ()
+                    args = ("docker", "pull", *platform_args, mirror)
             with subprocess.Popen(self.timeout_command(args, minutes * 60, kill_after=15), stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace") as process:
@@ -592,6 +622,8 @@ class Stack:
                     process.terminate()
                     raise
             if code == 0:
+                if mirror:
+                    self.command("docker", "image", "tag", mirror, image)
                 return
             timed_out = code in (124, 137, -9)
             if attempt == 2 or not (timed_out or (code == 1 and self.transient_transfer(detail))):
@@ -603,9 +635,10 @@ class Stack:
 
     def start_database(self, *, recreate):
         model = json.loads(self.compose("config", "--format", "json", capture=True))
-        image = model["services"]["postgres"]["image"]
+        service = model["services"]["postgres"]
+        image = service["image"]
         if not self.command("docker", "image", "ls", "-q", image, capture=True):
-            self.pull_database_image()
+            self.pull_database_image(image, service.get("platform"))
         self.event(phase="database", progress=self.tr("Запуск PostgreSQL", "Starting PostgreSQL"))
         self.compose("up", "-d", *(["--force-recreate"] if recreate else []), "postgres", timeout=600, kill_after=15)
         self.wait_database()

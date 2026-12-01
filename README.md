@@ -27,7 +27,7 @@ All profiles support SSH and offline login details. 3x-ui adds panel access, cli
 
 | What you want to do | Where to go |
 | --- | --- |
-| Install 3x-ui later | Select the configured VPS and click **Add applications**. Choose 3x-ui, review its settings and start installation. After an interruption, repeat the addition for the same profile. |
+| Install 3x-ui later | Select the configured VPS and click **Add applications**. Choose 3x-ui, review its settings and start installation. If the PostgreSQL download times out, the wizard can retry through a mirror using the Docker Hub digest. After an interruption, repeat the addition for the same profile. |
 | Add another device | **Clients → Add client**. Pick the inbound and name the device, for example `phone`. Select an existing client for **Attach to inbounds** or **Links and QR codes**. |
 | Remove an inbound or client | Select its row under **Inbounds** or **Clients**, click the trash icon and confirm. Deleting a local inbound closes its published port when the last inbound using that port and transport (TCP or UDP) is removed. Client accounts stay available. Deleting a client revokes its access through all assigned inbounds. |
 | Publish or close a port | In **Ports**, choose the port number and TCP or UDP. Changing a Docker port mapping briefly interrupts active connections. |

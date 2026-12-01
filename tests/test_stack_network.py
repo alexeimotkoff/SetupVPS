@@ -127,6 +127,12 @@ class StackNetworkTests(unittest.TestCase):
 
     def test_database_start_retries_a_timed_out_pull_but_reports_other_errors(self):
         tcp = "failed to copy: read tcp 192.0.2.1:40000->198.51.100.2:443: read: connection timed out"
+        image = "postgres:16-alpine"
+        digest = "sha256:" + "a" * 64
+        mirror = "dockerhub.timeweb.cloud/library/postgres@" + digest
+        origin = ("docker", "buildx", "imagetools", "inspect", "registry-1.docker.io/library/" + image)
+        mirror_probe = (*origin[:-1], mirror)
+        metadata = f"Name: {image}\nMediaType: application/vnd.oci.image.index.v1+json\nDigest:   {digest}\nManifests:"
         registry = 'Error response from daemon: Head "https://registry.example/v2/library/postgres/manifests/16-alpine": '
         pull = "postgres Pulling\n"
         timeout_error = "загрузить образ PostgreSQL"
@@ -142,6 +148,7 @@ class StackNetworkTests(unittest.TestCase):
             ([(1, registry + "read: connection reset by peer"), (0, "")], True, None),
             ([(1, pull + "dial tcp 198.51.100.2:443: i/o timeout"), (0, "")], False, None),
             ([(1, pull + tcp), (1, "pull access denied for postgres")], False, compose_error),
+            ([(1, pull + tcp), (1, "unexpected manifest digest")], False, compose_error),
             ([(1, pull + "pull access denied for postgres")], False, compose_error),
             ([(1, pull + "failed to copy: no space left on device")], False, compose_error),
             ([(1, pull + "failed to pull and unpack image: failed to unpack layer: context deadline exceeded")],
@@ -164,10 +171,15 @@ class StackNetworkTests(unittest.TestCase):
                 timeout = argv[:3] if sys.platform.startswith("linux") else []
                 return popen([*timeout, sys.executable, "-c", child, message, str(code)], **kwargs)
 
+            def command(*args, **_):
+                if args == origin:
+                    return metadata
+                return 0 if args == mirror_probe else ""
+
             with self.subTest(attempts=attempts), tempfile.TemporaryFile("w+", encoding="utf8") as log, \
                     patch.object(provision.sys, "stderr", log), patch.object(provision, "event"), \
                     patch.object(provision.time, "sleep") as sleep, \
-                    patch.object(provision, "command", return_value=""), \
+                    patch.object(provision, "command", side_effect=command) as docker, \
                     patch.object(provision, "compose", return_value='{"services":{"postgres":{"image":"postgres:16-alpine"}}}') as compose, \
                     patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \
                     patch.object(provision.subprocess, "Popen", side_effect=compose_process), \
@@ -181,6 +193,11 @@ class StackNetworkTests(unittest.TestCase):
                     health.assert_not_called()
                 self.assertEqual(len(calls), len(attempts))
                 self.assertEqual([c.args for c in sleep.call_args_list], [(60,)] if len(calls) == 2 else [])
+                self.assertEqual([c.args for c in docker.call_args_list if c.args[:2] == origin[:2]],
+                                 [origin, mirror_probe] if len(calls) == 2 else [])
+                tags = [c.args for c in docker.call_args_list if c.args[:3] == ("docker", "image", "tag")]
+                self.assertEqual(tags, [("docker", "image", "tag", mirror, image)]
+                                 if len(calls) == 2 and expected_error is None else [])
                 starts = [c.args for c in compose.call_args_list if c.args[0] == "up"]
                 self.assertEqual(len(starts), int(expected_error is None))
                 if starts:
@@ -188,11 +205,65 @@ class StackNetworkTests(unittest.TestCase):
                 log.seek(0)
                 output = log.read()
                 for attempt, argv in enumerate(calls):
-                    expected = ("pull", "postgres")
-                    self.assertEqual(argv[:5], ("/usr/bin/timeout", "--kill-after=15", ("600", "3600")[attempt],
-                                                "docker", "compose"))
-                    self.assertEqual(argv[-len(expected):], expected)
+                    self.assertEqual(argv[:3], ("/usr/bin/timeout", "--kill-after=15", ("600", "3600")[attempt]))
+                    if attempt == 0:
+                        self.assertEqual(argv[3:5], ("docker", "compose"))
+                        self.assertEqual(argv[-2:], ("pull", "postgres"))
+                    else:
+                        self.assertEqual(argv[3:], ("docker", "pull", mirror))
                     self.assertIn(attempts[attempt][1], output)
+
+    def test_database_retry_keeps_compose_source_if_mirror_cannot_be_verified(self):
+        image = "postgres:16-alpine"
+        digest = "sha256:" + "b" * 64
+        official = "registry-1.docker.io/library/" + image
+        mirror = "dockerhub.timeweb.cloud/library/postgres@" + digest
+        for configured, report, mirror_status, lookups in (
+            (image, RuntimeError("registry timeout"), 0, [official]),
+            (image, "Manifests:\n  Digest: " + digest, 0, [official]),
+            (image, "Digest: sha256:invalid", 0, [official]),
+            ("docker.io/library/" + image, "Digest: " + digest, 1, [official, mirror]),
+            ("registry.example/team/" + image, "", 0, []),
+            ("team/" + image, "", 0, []),
+            ("postgres@" + digest, "", 0, []),
+        ):
+            seen = []
+
+            def command(*args, **_):
+                seen.append(args[-1])
+                if args[-1] == official:
+                    if isinstance(report, RuntimeError):
+                        raise report
+                    return report
+                return mirror_status
+
+            with self.subTest(configured=configured, report=report), patch.object(provision, "command", command), \
+                    patch.object(provision, "event"):
+                self.assertIsNone(provision.postgres_mirror_image(configured))
+                self.assertEqual(seen, lookups)
+
+    def test_mirror_respects_the_compose_platform_and_tag_failure_prevents_startup(self):
+        image = "docker.io/library/postgres:16-alpine"
+        mirror = "dockerhub.timeweb.cloud/library/postgres@sha256:" + "c" * 64
+        service = {"image": image, "platform": "linux/arm64"}
+        processes = []
+        for code in (124, 0):
+            process = MagicMock(stdout=io.StringIO(""))
+            process.__enter__.return_value = process
+            process.wait.return_value = code
+            processes.append(process)
+        with patch.object(provision, "compose", return_value=json.dumps({"services": {"postgres": service}})) as compose, \
+                patch.object(provision, "command", side_effect=["", RuntimeError("tag failed")]) as docker, \
+                patch.object(provision, "postgres_mirror_image", return_value=mirror) as lookup, \
+                patch.object(provision, "COMPOSE_CLI", ("docker", "compose")), \
+                patch.object(provision, "event"), patch.object(provision.time, "sleep"), \
+                patch.object(provision.subprocess, "Popen", side_effect=processes) as start:
+            with self.assertRaisesRegex(RuntimeError, "tag failed"):
+                provision.start_database(recreate=False)
+        lookup.assert_called_once_with(image)
+        self.assertEqual(tuple(start.call_args.args[0][3:]), ("docker", "pull", "--platform", "linux/arm64", mirror))
+        self.assertEqual(docker.call_args.args, ("docker", "image", "tag", mirror, image))
+        self.assertEqual([c.args[0] for c in compose.call_args_list], ["config"])
 
     def test_cached_database_image_starts_once_even_if_container_start_times_out(self):
         def compose(*args, **_):
