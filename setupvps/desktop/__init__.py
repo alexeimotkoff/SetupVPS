@@ -79,6 +79,8 @@ def main():
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     check_build = sys.argv[1:] == ["--self-test"]
     if check_build:
+        from .. import applications
+
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     if sys.platform == "win32":
         import ctypes
@@ -95,7 +97,12 @@ def main():
             import windows_toasts  # Verify the frozen WinRT bindings without sending a notification.
 
         helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
-        if (not helper.is_file() or any(not (server.DIRECTORY / name).is_file() for name in server.FILES)
+        app_files = [
+            item for app in applications.APPLICATIONS.values() if app.server_module
+            for item in (app.server_module + ".py", *app.server_assets)
+        ]
+        if (not helper.is_file() or not Path(applications.__file__).is_file()
+                or any(not (server.DIRECTORY / name).is_file() for name in (*server.FILES, *app_files))
                 or window.windowIcon().pixmap(16, 16).isNull()):
             return 1
         QTimer.singleShot(0, window.close)

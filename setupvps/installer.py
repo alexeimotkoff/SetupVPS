@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import gzip
 import hashlib
 import io
 import ipaddress
@@ -19,8 +20,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
-from . import profiles, server
+from . import applications as catalog, profiles, server
+from .applications import APPLICATIONS, DEFAULT_APPS, PANEL_APP, app_forwards, installed_apps, parse_app_ids, planned_apps
 from .server.panel_api import check_panel_token
 from .server.provision import (
     APT_DAILY_READY,
@@ -28,14 +31,17 @@ from .server.provision import (
     APT_DAILY_WAIT,
     APT_DAILY_WAIT_EN,
     APT_FETCH_SH,
+    BASE_ASSETS,
     BULLSEYE_ARCHIVE_SH,
     BULLSEYE_MIRROR_404,
     DEBCONF_WAIT,
     FIRSTBOOT_WAIT_SH,
     RESOLVED_SH,
     SERVER_ASSETS,
+    SUBSCRIPTION_PORT,
     TOOL_COMMANDS,
     TOOL_FILES,
+    UBUNTU_APT_MIRROR_SH,
     desktop_access_key,
     normalize_panel_path,
     saved_panel_path,
@@ -276,13 +282,15 @@ def direct_ssh_command(host, key, state):
     elif trust:
         options = (f"UserKnownHostsFile={trust}", "StrictHostKeyChecking=yes")
     command = ["ssh", "-p", str(ports["ssh"]), "-i", f"~/.ssh/{key}", *profiles.ssh_options(options)]
-    tunnel = f"127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']}"
-    return " ".join([*command, "-L", tunnel, f"{state['username']}@{host}"])
+    for local, remote in app_forwards(ports, profiles.connection_apps(state)):
+        command.extend(("-L", f"127.0.0.1:{local}:127.0.0.1:{remote}"))
+    return " ".join([*command, f"{state['username']}@{host}"])
 
 
 def receipt(alias, host, key, state):
     ports = state.get("ports")
     verified = state.get("verified", False)
+    has_panel = PANEL_APP in profiles.connection_apps(state)
     if verified:
         status = tr("Установка завершена", "Installation complete")
     else:
@@ -299,7 +307,7 @@ def receipt(alias, host, key, state):
             "To resume, run the wizard with the same IP address and alias.\n"
             "The wizard may still need to apply the saved settings to the VPS.",
         ))
-    if ports and "panel_path" in state:
+    if has_panel and ports and "panel_path" in state:
         if verified:
             heading = tr("2. Оставьте окно SSH открытым и откройте панель в браузере",
                          "2. Keep the SSH window open and open the panel in your browser")
@@ -307,10 +315,10 @@ def receipt(alias, host, key, state):
             heading = tr("Сохранённый адрес панели (доступ ещё не подтверждён)",
                          "Saved panel address (access has yet to be verified)")
         sections.append(f"{heading}\n   http://127.0.0.1:{ports['local']}{saved_panel_path(state)}")
-    elif ports:
+    elif has_panel and ports:
         sections.append(missing_panel_path())
 
-    sections.append(tr(
+    details = tr(
         "Данные для входа\n"
         "   Логин SSH и 3x-ui            {username}\n"
         "   Пароль пользователя и 3x-ui  {user_password}\n"
@@ -319,19 +327,32 @@ def receipt(alias, host, key, state):
         "   SSH and 3x-ui username       {username}\n"
         "   User and 3x-ui password      {user_password}\n"
         "   Root password for su -       {root}",
-    ).format(**state))
+    ) if has_panel else tr(
+        "Данные для входа\n"
+        "   Логин SSH                    {username}\n"
+        "   Пароль пользователя          {user_password}\n"
+        "   Пароль root для su -         {root}",
+        "Login details\n"
+        "   SSH username                {username}\n"
+        "   User password               {user_password}\n"
+        "   Root password for su -       {root}",
+    )
+    sections.append(details.format(**state))
     if ports:
-        sections.append(tr(
+        roles = tr(
             "Порты сервера\n"
             "   SSH                          {ssh}/tcp\n"
             "   Первое VPN-подключение       {inbound}/tcp",
             "Server ports\n"
             "   SSH                          {ssh}/tcp\n"
             "   First VPN connection         {inbound}/tcp",
-        ).format(**ports))
+        ) if has_panel else tr("Порты сервера\n   SSH                          {ssh}/tcp",
+                              "Server ports\n   SSH                          {ssh}/tcp")
+        sections.append(roles.format(**ports))
         direct = direct_ssh_command(host, key, state)
-        sections.append(tr("Подключение по IP с туннелем к панели\n   {}",
-                           "Connect by IP with a tunnel to the panel\n   {}").format(direct))
+        heading = (tr("Подключение по IP с туннелем к панели", "Connect by IP with a tunnel to the panel")
+                   if has_panel else tr("Подключение по IP", "Connect by IP"))
+        sections.append(f"{heading}\n   {direct}")
     else:
         sections.append(tr("Порты ещё не сохранены.", "No ports have been saved yet."))
     command = f".\\setup.cmd --credentials-by-alias {alias}"
@@ -694,7 +715,7 @@ def check_key(host, port, identity, installation=None, trust=None, stderr=None, 
 def local_port(config_bytes, avoid, config_path=None):
     busy = set(avoid)
     for kind, words in profiles.ssh_directives(config_path, config_bytes.decode("utf8")):
-        if kind == "localforward" and words:
+        if kind in ("localforward", "dynamicforward") and words:
             port = words[0].rsplit(":", 1)[-1]
             if port.isdecimal():
                 busy.add(int(port))
@@ -715,7 +736,7 @@ def local_port(config_bytes, avoid, config_path=None):
 
 
 def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False, *,
-                  timeout=TUNNEL_CHECK_TIMEOUT, pinfile=None):
+                  timeout=TUNNEL_CHECK_TIMEOUT, pinfile=None, connection=None):
     remote = "echo SETUPVPS_TUNNEL_READY && cat >/dev/null"
     if check_binding:
         source = (server.DIRECTORY / "panel_api.py").read_text(encoding="utf8")
@@ -732,7 +753,10 @@ def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False, *,
         alias,
         remote,
     ]
-    if pinfile is not None:
+    if connection is not None:
+        forward = f"127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']}"
+        cmd = [*connection[:-1], "-o", "ExitOnForwardFailure=yes", "-L", forward, connection[-1], remote]
+    elif pinfile is not None:
         cmd[1:1] = profiles.ssh_options(["StrictHostKeyChecking=yes", "ForwardAgent=no", "HostKeyAlgorithms=ssh-ed25519",
                                 "GlobalKnownHostsFile=none", "UpdateHostKeys=no",
                                 "UserKnownHostsFile=" + profiles.ssh_file_value(pinfile)])
@@ -817,8 +841,9 @@ def check_private_panel(host, port, local_port, base_path):
     return unclear
 
 
-def ssh_config(alias):
-    p = subprocess.run(["ssh", "-G", "--", alias], capture_output=True, text=True, check=True,
+def ssh_config(alias, path=None):
+    options = ["-F", str(path)] if path is not None else []
+    p = subprocess.run(["ssh", *options, "-G", "--", alias], capture_output=True, text=True, check=True,
                        creationflags=NO_WINDOW)
     values = {}
     for line in p.stdout.splitlines():
@@ -944,7 +969,8 @@ exec(compile(source, "provision.py", "exec"), {"__name__": "__main__", "__file__
 
 
 @contextlib.contextmanager
-def staged_system_update(ssh, username, installation, errors, *, unattended=False, speedtest=True):
+def staged_system_update(ssh, username, installation, errors, *, unattended=False, speedtest=True,
+                         apt_security_mirror=None):
     source = (server.DIRECTORY / "provision.py").read_bytes()
     upload = remote_command("/usr/bin/python3", "-IB", "-c", STAGE_UPDATE_SOURCE, str(len(source)))
     guard = (
@@ -969,6 +995,8 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
     ]
     if not speedtest:
         loader_args.append("--no-speedtest")
+    if apt_security_mirror is not None:
+        loader_args.append("--apt-security-mirror" if apt_security_mirror else "--no-apt-security-mirror")
     loader = remote_command(*loader_args)
     cleanup = f"/bin/rm -f -- {path}"
     try:
@@ -1062,7 +1090,8 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
             ))
         with log.ssh_stderr() as errors, \
                 staged_system_update(ssh, username, installation, errors,
-                                     unattended=unattended, speedtest=speedtest) as command, \
+                                     unattended=unattended, speedtest=speedtest,
+                                     apt_security_mirror=saved_apt_mirror(state)) as command, \
                 subprocess.Popen(
                     [ssh[0], "-T" if unattended else "-tt", *ssh[1:], command],
                     stdout=subprocess.PIPE,
@@ -1199,14 +1228,24 @@ def ask_description(current):
 
 
 def ask_speedtest(default):
-    default_answer = tr("да", "yes") if default else tr("нет", "no")
-    prompt = tr(
+    return ask_yes_no(tr(
         "Установить Ookla Speedtest для проверки скорости VPS?\n"
         "Введите «да», чтобы установить, или «нет», чтобы пропустить.\n"
         "Enter без ввода — «{}».\n> ",
         "Install Ookla Speedtest to check the VPS network speed?\n"
         "Enter yes to install or no to skip.\nPress Enter to use the default ({}).\n> ",
-    ).format(default_answer)
+    ), default)
+
+
+def saved_apt_mirror(state, *, adding=False):
+    # Older profiles saved the wizard checkbox even when the operator left it at its default.
+    # Only an explicit CLI override persists now.
+    key = "add_apps_apt_security_mirror" if adding else "apt_security_mirror"
+    return {"regional": True, "configured": False}.get(state.get(key))
+
+
+def ask_yes_no(prompt, default):
+    prompt = prompt.format(tr("да", "yes") if default else tr("нет", "no"))
     while True:
         answer = input(prompt).strip().casefold()
         if not answer:
@@ -1242,9 +1281,9 @@ def install(args, log):
     description = getattr(args, "description", None)
     if description is not None:
         description = profiles.normalize_description(description)
-    requested_path = getattr(args, "panel_path", None)
-    if requested_path:
-        requested_path = normalize_panel_path(requested_path)
+    requested_apps = getattr(args, "apps", None)
+    if requested_apps is not None:
+        requested_apps = parse_app_ids(requested_apps)
     sshdir = Path.home() / ".ssh"
     sshdir.mkdir(mode=0o700, parents=True, exist_ok=True)
     private = sshdir / "vps-setup"
@@ -1273,6 +1312,13 @@ def install(args, log):
             ).format(alias))
         if statepath.exists():
             state = profiles.read_state(statepath)
+            if requested_apps is not None and requested_apps != planned_apps(state):
+                raise ValueError(tr(
+                    "Эта установка использует сохранённый список приложений. Для расширения готового VPS "
+                    "используйте --add-apps.",
+                    "This installation uses its saved application plan. Use --add-apps to extend a configured VPS.",
+                ))
+            settings = requested_app_settings(args, planned_apps(state), initial_port=args.initial_port)
             if state["host"] != host:
                 raise ValueError(tr(
                     "Этот алиас уже использовался для другого VPS",
@@ -1291,6 +1337,8 @@ def install(args, log):
                     )
                 )
         else:
+            app_ids = DEFAULT_APPS if requested_apps is None else requested_apps
+            settings = requested_app_settings(args, app_ids, initial_port=args.initial_port)
             aliases = profiles.configured_aliases(config)
             if alias.casefold() in aliases:
                 raise ValueError(tr(
@@ -1311,8 +1359,8 @@ def install(args, log):
             username = args.username
             if username is None:
                 username = input(tr(
-                    "Как назвать нового пользователя ОС и 3x-ui? ",
-                    "What username should the new OS account and 3x-ui administrator use? ",
+                    "Как назвать нового пользователя ОС? ",
+                    "What username should the new OS account use? ",
                 )).strip()
             profiles.validate_username(username)
             if username == args.bootstrap_user:
@@ -1320,24 +1368,25 @@ def install(args, log):
                     "Укажите имя нового пользователя, отличное от логина провайдера.",
                     "Choose a new username different from the provider’s login.",
                 ))
-            base_path = requested_path
-            if not base_path:
-                panel_segment = "".join(secrets.choice(string.ascii_letters) for _ in range(20))
-                base_path = f"/{panel_segment}/"
             state = {
                 "host": host,
                 "description": "",
                 "root": profiles.password(),
                 "username": username,
                 "user_password": profiles.password(),
-                "panel_path": base_path,
-                "db": secrets.token_hex(26),
                 "installation": str(uuid.uuid4()),
                 "layout": 4,
+                "apps": list(app_ids),
+                "app_status": dict.fromkeys(app_ids, "pending"),
+                "base_verified": False,
             }
-            if desktop is not None:
-                state["strict_ssh"] = True
-        recovering_path = "panel_path" not in state
+            for app_id in app_ids:
+                prepare_app_credentials(state, app_id, settings.get(app_id, {}))
+            state["strict_ssh"] = True
+        panel_settings = settings.get(PANEL_APP, {})
+        requested_path = panel_settings.get("panel_path")
+        has_panel = PANEL_APP in profiles.connection_apps(state)
+        recovering_path = has_panel and "panel_path" not in state
         if recovering_path:
             if not requested_path:
                 raise ValueError(missing_panel_path())
@@ -1347,14 +1396,16 @@ def install(args, log):
                     "No ports were saved for the original VPS. The previous panel path cannot be verified.",
                 ))
             base_path = requested_path
-        else:
+        elif has_panel:
             base_path = saved_panel_path(state)
-        if requested_path and requested_path != base_path:
+        else:
+            base_path = None
+        if requested_path and has_panel and requested_path != base_path:
             raise ValueError(tr(
                 "Для этой установки уже сохранён другой путь панели 3x-ui.",
                 "A different 3x-ui panel path was saved for this installation.",
             ))
-        vpn_port = getattr(args, "vpn_port", None)
+        vpn_port = panel_settings.get("vpn_port")
         if vpn_port is not None:
             assigned = state.get("ports", {}).get("inbound")
             if assigned is not None and assigned != vpn_port:
@@ -1365,9 +1416,12 @@ def install(args, log):
             state["vpn_port"] = vpn_port
         saved_speedtest = state.get("speedtest", False)
         speedtest = getattr(args, "speedtest", None)
+        apt_security_mirror = getattr(args, "apt_security_mirror", None)
         if getattr(args, "interactive", False):
             description = ask_description(state.get("description", ""))
             speedtest = ask_speedtest(saved_speedtest)
+        if apt_security_mirror is not None:
+            state["apt_security_mirror"] = "regional" if apt_security_mirror else "configured"
         if description is not None:
             state["description"] = description
         if speedtest and not saved_speedtest:
@@ -1380,12 +1434,12 @@ def install(args, log):
             state["desktop"]["alias"] = alias
         if not recovering_path and (
             desktop is not None or description is not None or vpn_port is not None or speedtest is not None
-            or not statepath.exists()
+            or apt_security_mirror is not None or not statepath.exists()
         ):
             profiles.save_state(statepath, state)
         username = state["username"]
         log.hide(
-            state["root"], state["user_password"], state["db"], base_path if base_path != "/" else None
+            state["root"], state["user_password"], state.get("db"), base_path if base_path != "/" else None
         )
         if (
             not recovering_path and state.get("layout") == 3
@@ -1555,71 +1609,23 @@ def install(args, log):
                 state["config_existed"] = config.exists()
                 profiles.save_state(statepath, state)
             profiles.add_alias(config, alias, host, key, ports, state)
-        effective = ssh_config(alias)
-        local_bind = (
-            str(ports["local"]) if profiles.uses_reference_options(state) else f"127.0.0.1:{ports['local']}"
-        )
-        if (
-            effective["hostname"][0] != host
-            or effective["user"][0] != username
-            or effective["port"][0] != str(ports["ssh"])
-            or not any(
-                x.replace("[", "").replace("]", "") == f"{local_bind} 127.0.0.1:{ports['panel']}"
-                for x in effective.get("localforward", [])
+        verify_alias_config(alias, state, profiles.connection_apps(state))
+        if has_panel:
+            verify_panel_access(
+                alias, host, ports, base_path, log, retry=updated_existing,
+                retry_timeouts=not state.get("verified"),
+                pinfile=profiles.installed_known_hosts(trust) if desktop is not None else None,
             )
-        ):
-            raise ValueError(tr(
-                "Неожиданные параметры SSH на ПК. Проверьте ssh -G ",
-                "Unexpected effective local SSH config. Check ssh -G ",
-            ) + alias)
-        log.step(tr(
-            "ПК · Проверка ответа порта панели по публичному адресу VPS",
-            "PC · Checking the panel port on the public VPS address",
-        ))
-        unclear = check_private_panel(host, ports["panel"], ports["local"], base_path)
-        if unclear:
-            log.note(
-                unclear
-                + tr(
-                    " Проверяю слушающие сокеты и доступность порта на сетевых интерфейсах самого VPS.",
-                    " Checking listening sockets and port access on the VPS network interfaces.",
-                )
-            )
-        log.step(tr("ПК · Проверка панели через SSH-туннель", "PC · Checking the panel through the SSH tunnel"),
-                 phase="tunnel")
-        with log.ssh_stderr() as errors:
-            deadline = time.monotonic() + 150
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(tr(
-                        "Истекло время проверки панели через SSH-туннель",
-                        "The panel check through the SSH tunnel timed out",
-                    ))
-                try:
-                    verify_tunnel(
-                        alias, ports, base_path, stderr=errors, check_binding=bool(unclear),
-                        timeout=min(TUNNEL_CHECK_TIMEOUT, remaining),
-                        pinfile=profiles.installed_known_hosts(trust) if desktop is not None else None,
-                    )
-                    break
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    first_install_timeout = not state.get("verified") and isinstance(
-                        exc, (TimeoutError, socket.timeout, subprocess.TimeoutExpired)
-                    )
-                    if not (updated_existing or first_install_timeout) or time.monotonic() + 4 >= deadline:
-                        raise
-                    time.sleep(4)
-        if unclear:
-            log.note(
-                tr(
-                    "VPS подтвердил изоляцию порта панели. Через SSH-туннель получен ответ HTTP 200.",
-                    "The VPS confirmed that the panel port is isolated. The panel returned HTTP 200 through the SSH tunnel.",
-                )
-            )
+        else:
+            with log.ssh_stderr() as errors:
+                verify_alias_login(alias, state, errors, require_updated_boot=not state.get("verified"))
         if recovering_path:
             state["panel_path"] = base_path
+        state["base_verified"] = True
+        if "apps" in state and not state.get("verified"):
+            state["app_status"] = dict.fromkeys(planned_apps(state), "verified")
         state["verified"] = True
+        state.pop("apt_security_mirror", None)
         profiles.save_state(statepath, state)
         log.note(tr("Установка и проверка доступа завершены", "Installation and access checks complete"))
         if desktop is None:
@@ -1669,18 +1675,19 @@ if ! python_ready 2>/dev/null; then
             message 'SETUP_APT_READY_RU' 'SETUP_APT_READY_EN'
         fi
         (
-            if apt_fetch -q update -o APT::Update::Error-Mode=any; then
+            UBUNTU_MIRROR_OPTIONS
+            if apt_fetch "$@" -q update -o APT::Update::Error-Mode=any; then
                 printf '%s\\n' "$result"
             else
                 printf '%s\\n' "$result"
                 recover_bullseye || exit 1
             fi
-            set -- -o DPkg::Lock::Timeout=-1 -yq --no-remove
+            set -- "$@" -o DPkg::Lock::Timeout=-1 -yq --no-remove
             if ! apt_fetch "$@" --download-only install python3; then
                 printf '%s\\n' "$result"
                 recover_bullseye "$@" --download-only install python3 || exit 1
             fi
-            apt-get "$@" -o "DPkg::Pre-Invoke::=$debconf_wait" --no-download install python3
+            bootstrap_apt_get "$@" -o "DPkg::Pre-Invoke::=$debconf_wait" --no-download install python3
         ) 9>&-
     ) 9>>"${StateDir}/daily_lock" </dev/null >&2 || fail 'APT не удалось установить python3. Подробности в журнале SSH.' 'APT could not install python3. See the SSH log.'
 fi
@@ -1698,7 +1705,18 @@ exec /usr/bin/python3 -u -B -c "$1"
     .replace("RESOLVED_CHECK", shlex.quote(RESOLVED_SH))
     .replace("BULLSEYE_404_PATTERN", BULLSEYE_MIRROR_404)
     .replace("BULLSEYE_ARCHIVE_SCRIPT", BULLSEYE_ARCHIVE_SH)
+    .replace("UBUNTU_MIRROR_OPTIONS", UBUNTU_APT_MIRROR_SH)
 )
+
+
+def bootstrap_command(loader, apt_security_mirror):
+    # Keep ssh.exe and the nested su command under the Windows command-line limit.
+    # Decode separately from stdin, which carries authentication and the installer upload.
+    script = base64.b64encode(gzip.compress(BOOTSTRAP_SH.encode("utf8"), mtime=0)).decode("ascii")
+    unpack = ('export SETUPVPS_APT_SECURITY_MIRROR="$3"; '
+              'script=$(printf %s "$1" | base64 -d | gzip -dc) && exec sh -c "$script" setup-vps "$2"')
+    mode = {None: "auto", True: "1", False: "0"}[apt_security_mirror]
+    return remote_command("sh", "-c", unpack, "setup-vps", script, loader, mode)
 
 
 def resume_connection(host, identity, trust, state, *, forwarding=False, terminal=False):
@@ -1891,7 +1909,6 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
                 "Восстановите исходный SSH-ключ и файл known_hosts этой установки",
                 "Restore the original SSH key and known_hosts file for this installation",
             ))
-        assets = server.read_assets(TOOL_FILES)
         with log.ssh_stderr() as errors:
             if unlock is not None:
                 unlock(state, identity)
@@ -1900,12 +1917,20 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
                     "SSH-ключ отличается от ключа этой установки",
                     "The SSH key differs from the installation key",
                 ))
+            if PANEL_APP not in installed_apps(state):
+                if not check_key(host, state["ports"]["ssh"], identity, state["installation"], trust, errors,
+                                 state=state, strict=True):
+                    raise ValueError(tr("Не удалось подтвердить идентификатор VPS.",
+                                        "Could not confirm the VPS installation ID."))
+                log.note(tr("SSH проверен. Приложений с установленными серверными утилитами нет.",
+                            "SSH verified. No applications with server tools are installed."))
+                return
             ssh = pinned_connection(host, identity, pinfile, state)
             log.step(tr(
                 "VPS · Обновление серверных утилит для {}",
                 "VPS · Updating server tools for {}",
             ).format(alias))
-            send_tool_update(ssh, state, assets, log, errors)
+            send_tool_update(ssh, state, server.read_assets(TOOL_FILES), log, errors)
 
 
 def provision(
@@ -1922,12 +1947,22 @@ def provision(
     errors,
     expect_new_boot=None,
     resume=False,
+    add_apps=None,
 ):
     desktop = getattr(args, "desktop", None)
     source = (server.DIRECTORY / "provision.py").read_bytes()
-    template = (server.DIRECTORY / "compose.yaml").read_text(encoding="utf8")
+    app_ids = planned_apps(state)
+    deployment = app_ids if add_apps is None else parse_app_ids((*installed_apps(state), *add_apps))
+    payload_ids = app_ids if add_apps is None else add_apps
+    asset_names = dict.fromkeys((*BASE_ASSETS, *(
+        name for app_id in payload_ids for name in APPLICATIONS[app_id].server_assets if name in SERVER_ASSETS
+    )))
+    app_assets = {
+        app_id: server.read_assets(name for name in APPLICATIONS[app_id].server_assets if name not in asset_names)
+        for app_id in payload_ids
+    }
     loader = "import sys; r=sys.stdin.buffer; n=int(r.readline()); BOOTSTRAP_SOURCE=r.read(n); exec(compile(BOOTSTRAP_SOURCE,'provision.py','exec'))"
-    # Authenticate the provider's freshly installed host before sending the bootstrap password.
+    # Authenticate the provider's freshly installed host before sending the bootstrap profiles.password.
     options = (
         "ForwardAgent=no",
         "ControlPath=none",
@@ -1961,8 +1996,23 @@ def provision(
     elevate = (
         "" if args.bootstrap_user == "root" else 'sudo -n -- env SSH_CONNECTION="$SSH_CONNECTION" '
     )
-    bootstrap = remote_command("sh", "-c", BOOTSTRAP_SH, "setup-vps", loader)
-    if resume:
+    apt_security_mirror = saved_apt_mirror(state, adding=add_apps is not None)
+    if add_apps is not None:
+        installation = str(uuid.UUID(state["installation"]))
+        username = profiles.validate_username(state["username"])
+        authenticated = f"SETUPVPS-SU {installation}"
+        bootstrap = "printf 'SETUPVPS-READY\\n' && exec " + remote_command(
+            "/usr/bin/python3", "-IuB", "-c", loader
+        )
+        remote = pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
+        remote.append(
+            f'test "$(/usr/bin/id -un)" = {shlex.quote(username)} && '
+            f'test "$(/bin/cat /etc/setup-vps-install-id)" = {installation} && '
+            f"printf '{authenticated}\\n' && exec /bin/su --login -c " + shlex.quote(bootstrap)
+        )
+    elif resume:
+        authenticated = "SETUPVPS-SU"
+        bootstrap = bootstrap_command(loader, apt_security_mirror)
         remote = (pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
                   if desktop is not None else resume_connection(host, identity, trust, state))
         remote.append(
@@ -1970,23 +2020,42 @@ def provision(
             + shlex.quote(bootstrap)
         )
     else:
+        authenticated = None
+        bootstrap = bootstrap_command(loader, apt_security_mirror)
         remote.extend([args.bootstrap_user + "@" + host, elevate + bootstrap])
+    requested_port = state.get("vpn_port")
+    if add_apps is not None:
+        requested_port = getattr(args, "vpn_port", None) or requested_port
     request = {
         "state": {
             k: state[k]
-            for k in ("installation", "root", "username", "user_password", "db", "panel_path")
+            for k in ("installation", "root", "username", "user_password", "db", "panel_path",
+                      "apps", "app_status", "app_settings", "base_verified", "ports")
+            if k in state
         },
         "pub": pub,
-        "compose_yaml": template,
         "public_ip": host,
-        "server_assets": server.read_assets(SERVER_ASSETS),
+        "server_assets": server.read_assets(asset_names),
         "initial_port": args.initial_port,
-        "vpn_port": state.get("ports", {}).get("inbound", state.get("vpn_port")),
+        "vpn_port": (
+            state.get("ports", {}).get("inbound", requested_port) if PANEL_APP in payload_ids else None
+        ),
         "speedtest": state.get("speedtest", True) and not getattr(args, "skip_speedtest", False),
+        "apt_security_mirror": apt_security_mirror,
         "bootstrap_user": args.bootstrap_user,
         "expect_new_boot": expect_new_boot,
         "resume": resume,
+        "application_source": Path(catalog.__file__).read_text(encoding="utf8"),
+        "application_assets": app_assets,
+        "app_modules": {
+            app_id: (server.DIRECTORY / (APPLICATIONS[app_id].server_module + ".py")).read_text(encoding="utf8")
+            for app_id in payload_ids if APPLICATIONS[app_id].server_module
+        },
     }
+    if PANEL_APP in payload_ids:
+        request["compose_yaml"] = app_assets[PANEL_APP]["compose.yaml"]
+    if add_apps is not None:
+        request.update(operation="add_apps", app_ids=list(add_apps))
     auth = desktop.bootstrap_environment() if desktop is not None and not resume else contextlib.nullcontext(None)
     with auth as env:
         process = subprocess.Popen(remote, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
@@ -1994,11 +2063,16 @@ def provision(
     try:
         sent_password = False
         for line in process.stdout:
-            if line.rstrip() == b"SETUPVPS-SU" and resume and not sent_password:
+            if authenticated and line.rstrip() == authenticated.encode("ascii") and not sent_password:
                 process.stdin.write(state["root"].encode("ascii") + b"\n")
                 process.stdin.flush()
                 sent_password = True
             if line.rstrip() == b"SETUPVPS-READY":
+                if add_apps is not None and not sent_password:
+                    raise ValueError(tr(
+                        "VPS не подтвердил пользователя и идентификатор установки.",
+                        "The VPS did not confirm the configured username and installation ID.",
+                    ))
                 break
             if line.startswith(b"SETUPVPS-ERROR "):
                 raise ValueError(line[len(b"SETUPVPS-ERROR ") :].decode(errors="replace").strip())
@@ -2029,7 +2103,7 @@ def provision(
                 args.skip_speedtest = "error" in event["speedtest"]
             elif "reboot" in event:
                 reboot = str(uuid.UUID(event["reboot"]))
-                if expect_new_boot:
+                if expect_new_boot or add_apps is not None:
                     raise ValueError(
                         tr(
                             "VPS повторно запросил перезагрузку вместо подтверждения нового boot_id",
@@ -2043,12 +2117,25 @@ def provision(
             elif "system_ready" in event:
                 record_updated_boot(statepath, state, event["system_ready"])
                 log.note(tr(
-                    "Обновление ОС и перезагрузка подтверждены до установки Docker.",
-                    "Verified the OS update and reboot before installing Docker.",
+                    "Обновление ОС и перезагрузка подтверждены.",
+                    "Verified the OS update and reboot.",
                 ))
+            elif "port_rejected" in event:
+                rejected = event["port_rejected"]
+                if (rejected == {"app": PANEL_APP, "role": "inbound", "port": request["vpn_port"]}
+                        and request["vpn_port"] is not None and "inbound" not in state.get("ports", {})):
+                    state.pop("vpn_port", None)
+                    state.get("app_settings", {}).get(PANEL_APP, {}).pop("vpn_port", None)
+                    profiles.save_state(statepath, state)
             elif "ports" in event:
                 ports = event["ports"]
-                if not valid_server_ports(ports, args.initial_port):
+                if add_apps is not None and "apps" in event:
+                    reported = parse_app_ids(event["apps"])
+                    if not set(deployment) <= set(reported) <= set(app_ids):
+                        raise ValueError(tr("VPS вернул неожиданный список приложений.",
+                                            "The VPS returned an unexpected application plan."))
+                    deployment = reported
+                if not valid_server_ports(ports, args.initial_port if add_apps is None else None, apps=deployment):
                     raise ValueError(tr(
                         "Сеанс установки вернул недопустимые порты",
                         "Invalid ports from bootstrap session",
@@ -2060,22 +2147,32 @@ def provision(
                             "The VPS returned VPN port {} instead of {}.",
                         ).format(ports['inbound'], request['vpn_port'])
                     )
-                if "ports" in state:
-                    if any(state["ports"][k] != v for k, v in ports.items()):
-                        raise ValueError(tr(
-                            "Порты сервера отличаются от сохранённых при установке",
-                            "Remote ports differ from the saved setup",
-                        ))
-                else:
-                    original = config.read_bytes() if config.exists() else b""
-                    ports["local"] = local_port(original, set(ports.values()), config)
-                    state["ports"] = ports
-                    profiles.save_state(statepath, state)
-                log.note(
-                    f"VPS {host}, SSH {ports['ssh']}, 3x-ui {ports['panel']}, Xray TCP {ports['inbound']}"
-                )
                 original = config.read_bytes() if config.exists() else b""
-                profiles.merged_config(original, args.alias, host, key, state["ports"], state, config)
+                saved = state.get("ports", {})
+                if any(saved[k] != v for k, v in ports.items() if k in saved):
+                    raise ValueError(tr(
+                        "Порты сервера отличаются от сохранённых при установке",
+                        "Remote ports differ from the saved setup",
+                    ))
+                allocated = {**saved, **ports}
+                for app_id in deployment:
+                    for local, remote_role in APPLICATIONS[app_id].forwards:
+                        if remote_role in ports and local not in allocated:
+                            allocated[local] = local_port(original, set(allocated.values()), config)
+                if saved != allocated:
+                    state["ports"] = allocated
+                    if add_apps is not None and request["vpn_port"] is not None:
+                        state["vpn_port"] = ports["inbound"]
+                        state.setdefault("app_settings", {}).setdefault(PANEL_APP, {})["vpn_port"] = ports["inbound"]
+                    profiles.save_state(statepath, state)
+                description = f"VPS {host}, SSH {ports['ssh']}"
+                if PANEL_APP in deployment:
+                    description += f", 3x-ui {ports['panel']}, Xray TCP {ports['inbound']}"
+                log.note(description)
+                if add_apps is None:
+                    profiles.merged_config(original, args.alias, host, key, state["ports"], state, config)
+                else:
+                    profiles.merge_application_forwards(original, args.alias, state, deployment)
                 process.stdin.write(b"PORTS OK\n")
                 process.stdin.flush()
             elif "check_port" in event:
@@ -2119,7 +2216,7 @@ def provision(
                 profiles.save_state(statepath, state)
                 if not resume:
                     completed = True
-            elif resume and event.get("applied") is True:
+            elif (resume or add_apps is not None) and event.get("applied") is True:
                 completed = True
             elif "error" in event:
                 if event.get("location"):
@@ -2152,3 +2249,308 @@ def provision(
             process.kill()
             process.wait()
         process.stdout.close()
+
+
+def application_settings(app_ids, settings, *, initial_port=None):
+    """Validate supplied settings without generating or changing a saved plan."""
+    result = {}
+    for app_id, values in (settings or {}).items():
+        if app_id not in app_ids:
+            raise ValueError(tr("Параметры требуют выбора {}.", "These settings require selecting {}.").format(app_id))
+        fields = {setting.key: setting for setting in APPLICATIONS[app_id].settings}
+        selected = result.setdefault(app_id, {})
+        for key, value in values.items():
+            field = fields.get(key)
+            if field is None:
+                raise ValueError(tr("Неизвестный параметр {}.", "Unknown setting {}.").format(key))
+            if value is None or value == "":
+                continue
+            if field.kind == "port":
+                if isinstance(value, str) and value.isascii() and value.isdecimal():
+                    value = int(value)
+                if (type(value) is not int or not 1 <= value <= 65535 or value == initial_port
+                        or (app_id == PANEL_APP and value == SUBSCRIPTION_PORT)):
+                    raise ValueError(tr(
+                        "Выберите свободный TCP-порт от 1 до 65535.",
+                        "Choose an available TCP port from 1 to 65535.",
+                    ))
+            if app_id == PANEL_APP and key == "panel_path":
+                value = normalize_panel_path(value)
+            selected[key] = value
+    return result
+
+
+def requested_app_settings(args, app_ids, *, initial_port=None):
+    settings = {app_id: dict(values) for app_id, values in (getattr(args, "app_settings", None) or {}).items()}
+    for key in ("panel_path", "vpn_port"):
+        value = getattr(args, key, None)
+        if value not in (None, ""):
+            settings.setdefault(PANEL_APP, {})[key] = value
+    return application_settings(app_ids, settings, initial_port=initial_port)
+
+
+def prepare_app_credentials(state, app_id, settings):
+    settings = dict(settings)
+    if app_id == PANEL_APP:
+        if "panel_path" not in settings:
+            segment = "".join(secrets.choice(string.ascii_letters) for _ in range(20))
+            settings["panel_path"] = f"/{segment}/"
+        state["panel_path"] = settings["panel_path"]
+        state["db"] = secrets.token_hex(26)
+        if "vpn_port" in settings:
+            state["vpn_port"] = settings["vpn_port"]
+    state.setdefault("app_settings", {})[app_id] = settings
+
+
+class LocalForwardConflict(ValueError):
+    def __init__(self, port):
+        self.port = port
+        super().__init__(tr("Локальный порт {} уже используется другим перенаправлением SSH.",
+                            "Another SSH forward uses local port {}.").format(port))
+
+
+def overlaps_loopback(bind, addresses):
+    if bind.lower() in addresses:
+        return True
+    try:
+        resolved = socket.getaddrinfo(bind, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    return any(sockaddr[0] in addresses for _, _, _, _, sockaddr in resolved)
+
+
+def verify_alias_config(alias, state, app_ids, *, candidate=None):
+    effective = ssh_config(alias) if candidate is None else ssh_config(alias, candidate)
+    ports = state["ports"]
+    expected = {"hostname": state["host"], "user": state["username"], "port": str(ports["ssh"])}
+    forwards = {item.replace("[", "").replace("]", "") for item in effective.get("localforward", [])}
+    required = app_forwards(ports, app_ids)
+    if (any(effective.get(key, [None])[0] != value for key, value in expected.items())
+            or any(profiles.forward_directive(state, local, remote) not in forwards
+                   for local, remote in required)):
+        raise ValueError(tr(
+            "Неожиданные параметры SSH на ПК. Проверьте ssh -G ",
+            "Unexpected effective local SSH config. Check ssh -G ",
+        ) + alias)
+    dynamic = set(effective.get("dynamicforward", ()))
+    if candidate is not None and required:
+        # ssh -F omits the system config. Existing listeners still apply after this additive edit.
+        current = ssh_config(alias)
+        forwards.update(item.replace("[", "").replace("]", "") for item in current.get("localforward", ()))
+        dynamic.update(current.get("dynamicforward", ()))
+    listeners = [entry.split(maxsplit=1) for entry in forwards]
+    listeners.extend((entry.replace("[", "").replace("]", ""), None) for entry in dynamic)
+    bind_addresses = {"", "*", "localhost", "0.0.0.0", "127.0.0.1"}
+    if profiles.uses_reference_options(state):
+        bind_addresses.update(("::", "::1"))
+    for local, remote in required:
+        for source, target in listeners:
+            address, _, port = source.rpartition(":")
+            if port == str(local) and target != f"127.0.0.1:{remote}" and overlaps_loopback(address, bind_addresses):
+                raise LocalForwardConflict(local)
+
+
+def verify_alias_login(alias, state, errors, *, require_updated_boot=False):
+    options = ("BatchMode=yes", "StrictHostKeyChecking=yes", "ControlPath=none",
+               "ForwardAgent=no", "ClearAllForwardings=yes", "ConnectTimeout=12")
+    status = "id -un && cat /etc/setup-vps-install-id /proc/sys/kernel/random/boot_id"
+    if require_updated_boot:
+        status += " /etc/setup-vps-os-update-v1"
+    result = subprocess.run(
+        ["ssh", "-T", *profiles.ssh_options(options), alias, status],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
+        timeout=30, check=False, creationflags=NO_WINDOW,
+    )
+    lines = result.stdout.decode("utf8", errors="replace").splitlines()
+    if result.returncode or len(lines) < 3 or lines[:2] != [state["username"], state["installation"]]:
+        raise ValueError(tr(
+            "SSH-алиас не подтвердил пользователя, установку и загрузку VPS.",
+            "The SSH alias did not confirm the VPS user, installation and boot.",
+        ))
+    if require_updated_boot and not updated_boot(lines[1:], state["installation"]):
+        raise ValueError(tr(
+            "VPS не подтвердил перезагрузку после обновления ОС.",
+            "The VPS did not confirm it rebooted after the OS update.",
+        ))
+
+
+def verify_panel_access(alias, host, ports, base_path, log, *, retry=False, retry_timeouts=False, pinfile=None,
+                        connection=None):
+    log.step(tr(
+        "ПК · Проверка ответа порта панели по публичному адресу VPS",
+        "PC · Checking the panel port on the public VPS address",
+    ))
+    unclear = check_private_panel(host, ports["panel"], ports["local"], base_path)
+    if unclear:
+        log.note(
+            unclear
+            + tr(
+                " Проверяю слушающие сокеты и доступность порта на сетевых интерфейсах самого VPS.",
+                " Checking listening sockets and port access on the VPS network interfaces.",
+            )
+        )
+    log.step(tr("ПК · Проверка панели через SSH-туннель", "PC · Checking the panel through the SSH tunnel"),
+             phase="tunnel")
+    with log.ssh_stderr() as errors:
+        deadline = time.monotonic() + 150
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(tr(
+                    "Истекло время проверки панели через SSH-туннель",
+                    "The panel check through the SSH tunnel timed out",
+                ))
+            try:
+                verify_tunnel(
+                    alias, ports, base_path, stderr=errors, check_binding=bool(unclear),
+                    timeout=min(TUNNEL_CHECK_TIMEOUT, remaining),
+                    pinfile=pinfile,
+                    **({"connection": connection} if connection is not None else {}),
+                )
+                break
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                first_install_timeout = retry_timeouts and isinstance(
+                    exc, (TimeoutError, socket.timeout, subprocess.TimeoutExpired)
+                )
+                if not (retry or first_install_timeout) or time.monotonic() + 4 >= deadline:
+                    raise
+                time.sleep(4)
+    if unclear:
+        log.note(
+            tr(
+                "VPS подтвердил изоляцию порта панели. Через SSH-туннель получен ответ HTTP 200.",
+                "The VPS confirmed that the panel port is isolated. The panel returned HTTP 200 through the SSH tunnel.",
+            )
+        )
+
+
+def saved_app_settings(state, app_id):
+    saved = state.get("app_settings", {}).get(app_id, {}).copy()
+    if app_id == PANEL_APP:
+        saved["panel_path"] = state.get("panel_path")
+        saved["vpn_port"] = state.get("ports", {}).get("inbound", state.get("vpn_port"))
+    return saved
+
+
+def check_saved_app_settings(state, app_id, settings):
+    saved = saved_app_settings(state, app_id)
+    if any(saved.get(key) != value for key, value in settings.items()
+           if not (app_id == PANEL_APP and key == "vpn_port" and saved.get(key) is None
+                   and state.get("app_status", {}).get(app_id) == "pending")):
+        raise ValueError(tr(
+            "Для {} уже сохранены другие параметры. Повторите команду с прежними параметрами.",
+            "Different settings were saved for {}. Rerun with the saved settings.",
+        ).format(APPLICATIONS[app_id].name))
+
+
+def add_applications(alias, requested, log, *, app_settings=None, unlock=None, expected_installation=None,
+                     apt_security_mirror=None):
+    """Extend a verified profile and finish any pending checks for the requested apps."""
+    if not profiles.SAFE_ALIAS.fullmatch(alias):
+        raise ValueError(tr("Недопустимый SSH-алиас", "Invalid SSH alias"))
+    requested = parse_app_ids(requested)
+    sshdir = Path.home() / ".ssh"
+    private = sshdir / "vps-setup"
+    config = sshdir / "config"
+    with profiles.alias_lock(private, alias):
+        statepath = profiles.active_statepath(private, alias)
+        if not statepath.is_file():
+            raise ValueError(tr("Не найден профиль {}.", "No profile found for {}.").format(alias))
+        alias = statepath.stem
+        state = profiles.read_state(statepath)
+        if expected_installation is not None and expected_installation != state.get("installation"):
+            raise ValueError(tr("Сохранённый SSH-профиль изменился.", "The saved SSH profile has changed."))
+        if not state.get("verified"):
+            raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
+        if profiles.backup_directory(private, alias, state).exists():
+            raise ValueError(tr("Для этого алиаса прерван локальный откат.",
+                                "Local rollback was interrupted for this alias."))
+        settings = application_settings(requested, app_settings, initial_port=state["ports"]["ssh"])
+        saved = planned_apps(state)
+        present = installed_apps(state)
+        for app_id in requested:
+            if app_id in saved:
+                check_saved_app_settings(state, app_id, settings.get(app_id, {}))
+        additions = tuple(app_id for app_id in requested if app_id not in present)
+        if not additions:
+            return state
+
+        host = profiles.normalize_ip(state["host"])
+        key = profiles.identity_relative(alias, state)
+        identity = sshdir / key
+        trust = profiles.trust_option(key, state)
+        pinfile = profiles.local_known_hosts(sshdir, trust or "~/.ssh/known_hosts")
+        for path in (identity, pinfile):
+            profiles.plain_path(path)
+        if not identity.is_file() or not pinfile.is_file():
+            raise ValueError(tr(
+                "Восстановите исходный SSH-ключ и файл known_hosts этой установки",
+                "Restore the original SSH key and known_hosts file for this installation",
+            ))
+        log.step(tr("ПК · Проверка сохранённого SSH-профиля", "PC · Checking the saved SSH profile"),
+                 phase="profile")
+        with log.ssh_stderr() as errors:
+            if unlock is not None:
+                unlock(state, identity)
+            elif usable_public_key(identity, errors).decode("ascii") != state.get("key"):
+                raise ValueError(tr("SSH-ключ отличается от ключа этой установки",
+                                    "The SSH key differs from the installation key"))
+            verify_alias_config(alias, state, present)
+            verify_alias_login(alias, state, errors)
+            state["apps"] = list(parse_app_ids((*saved, *additions)))
+            if apt_security_mirror is not None:
+                state["add_apps_apt_security_mirror"] = "regional" if apt_security_mirror else "configured"
+            state["base_verified"] = True
+            status = state.setdefault("app_status", dict.fromkeys(present, "verified"))
+            for app_id in additions:
+                if app_id not in saved:
+                    prepare_app_credentials(state, app_id, settings.get(app_id, {}))
+                status.setdefault(app_id, "pending")
+            path = state.get("panel_path")
+            log.hide(state["root"], state.get("user_password"), state.get("db"), path if path != "/" else None)
+            profiles.save_state(statepath, state)
+            args = SimpleNamespace(alias=alias, initial_port=22, bootstrap_key=None, bootstrap_user="root",
+                                   vpn_port=settings.get(PANEL_APP, {}).get("vpn_port"))
+            provision(args, host, identity, state["key"], state, statepath, config, key, trust, log, errors,
+                      resume=True, add_apps=additions)
+
+        status.update(dict.fromkeys(additions, "installed"))
+        profiles.save_state(statepath, state)
+        active = parse_app_ids((*present, *additions))
+        log.step(tr("ПК · Проверка перенаправлений SSH", "PC · Checking SSH forwarding"), phase="alias")
+        probed_local = None
+        reassigned = False
+        while True:
+            with profiles.lock_file(private / "ssh-config.lock"):
+                original = config.read_bytes()
+                updated = profiles.merge_application_forwards(original, alias, state, active)
+                try:
+                    if updated == original:
+                        verify_alias_config(alias, state, active)
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="setupvps-config-", dir=config.parent) as staging:
+                            candidate = Path(staging) / "config"
+                            profiles.atomic(candidate, updated)
+                            verify_alias_config(alias, state, active, candidate=candidate)
+                except LocalForwardConflict as conflict:
+                    ports = state["ports"]
+                    if PANEL_APP not in additions or conflict.port != ports["local"] or reassigned:
+                        raise
+                    ports["local"] = local_port(original, set(ports.values()), config)
+                    profiles.save_state(statepath, state)
+                    reassigned = True
+                    continue
+                if PANEL_APP not in additions or probed_local == state["ports"]["local"]:
+                    if updated != original:
+                        profiles.atomic(config, updated)
+                    status.update(dict.fromkeys(additions, "verified"))
+                    if all(status.get(app_id) == "verified" for app_id in planned_apps(state)):
+                        state.pop("add_apps_apt_security_mirror", None)
+                    profiles.save_state(statepath, state)
+                    break
+            # The network probe can take minutes. Check the latest config again before publishing.
+            connection = pinned_connection(host, identity, pinfile, state, forwarding=True)
+            verify_panel_access(alias, host, state["ports"], saved_panel_path(state), log, connection=connection)
+            probed_local = state["ports"]["local"]
+        log.note(tr("Приложения установлены и проверены.", "Applications installed and verified."))
+        return state

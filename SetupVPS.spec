@@ -7,6 +7,7 @@ from pathlib import Path
 root = Path(SPECPATH).resolve()
 sys.path.insert(0, str(root))
 from setupvps import desktop, server
+from setupvps import applications
 from setupvps.desktop.install import compile_askpass
 from setupvps.server.setup_i18n import set_language, system_language
 
@@ -16,8 +17,13 @@ helper.parent.mkdir(parents=True, exist_ok=True)
 compile_askpass(helper, show_output=True)
 
 # Mirror the source tree so each package finds its files relative to __file__.
-assets = [server.DIRECTORY / name for name in server.FILES] + [desktop.APP_ICON]
-data = [(str(path), str(path.parent.relative_to(root))) for path in assets]
+assets = [
+    *(server.DIRECTORY / name for name in server.FILES),
+    *(server.DIRECTORY / (app.server_module + ".py") for app in applications.APPLICATIONS.values() if app.server_module),
+    *(server.DIRECTORY / name for app in applications.APPLICATIONS.values() for name in app.server_assets),
+    Path(applications.__file__), desktop.APP_ICON,
+]
+data = [(str(path), str(path.parent.relative_to(root))) for path in dict.fromkeys(assets)]
 data.append((str(helper), str(desktop.DIRECTORY.relative_to(root))))
 analysis = Analysis([str(root / "setup_desktop.py")], pathex=[str(root)], binaries=[], datas=data,
                     # PyWinRT 3.x resolves these types inside its native extension.

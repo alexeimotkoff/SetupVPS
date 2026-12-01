@@ -15,11 +15,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .. import applications
 from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY
-from .install import INSTALL_PHASES, KeyUnlockRequired, install_progress
+from .install import KeyUnlockRequired, install_phases, install_progress
 from . import send_windows_notification
 from .forms import (
-    ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
+    AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
     inbound_title, label, line,
 )
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
@@ -264,6 +265,10 @@ class ProfilePage(QWidget):
         self.owner = owner
         self.state = state
         self.ready = bool(state.get("verified"))
+        self.management_actions = {action for app in applications.installed_apps(state)
+                                   for action in applications.APPLICATIONS[app].management_actions}
+        self.has_panel = "panel" in self.management_actions
+        self.remote_panels = []
         self.connected = False
         self.connecting = False
         self.snapshot = None
@@ -317,7 +322,10 @@ class ProfilePage(QWidget):
             console = button(tr("SSH-консоль", "SSH console"), "openConsole", owner.open_console)
             self.online_buttons.append(console)
             address_row.addWidget(console)
-            if state.get("panel_path"):
+            if not self.has_panel:
+                self.connect_button = button(tr("Подключиться", "Connect"), "connectVps", owner.connect_profile, True)
+                address_row.addWidget(self.connect_button)
+            if self.has_panel and state.get("panel_path"):
                 panel = button(tr("Открыть 3x-ui", "Open 3x-ui"), "openPanel", owner.open_panel, True)
                 self.online_buttons.append(panel)
                 address_row.addWidget(panel)
@@ -330,9 +338,9 @@ class ProfilePage(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(True)
         layout.addWidget(self.tabs, 1)
-        if self.ready:
+        if self.ready and self.has_panel:
             self.create_management_tabs()
-        else:
+        elif not self.ready:
             recovery = QWidget()
             block = QVBoxLayout(recovery)
             block.setSpacing(14)
@@ -367,13 +375,17 @@ class ProfilePage(QWidget):
         log = button(tr("Журнал установки", "Installation log"), "openLog", lambda: owner.open_log(alias))
         actions.addWidget(log)
         if self.ready:
-            if not state.get("panel_path"):
+            add = button(tr("Добавить приложения", "Add applications"), "addApplications",
+                         lambda: owner.choose_applications(state))
+            self.header_buttons.append(add)
+            actions.addWidget(add)
+            if self.has_panel and not state.get("panel_path"):
                 restore = button(tr(
                     "Восстановить путь панели",
                     "Recover panel path"
                 ), "resumeInstall", lambda: owner.wizard(state))
                 self.header_buttons.append(restore)
-                actions.addWidget(restore)
+                layout.addWidget(restore, 0, Qt.AlignmentFlag.AlignLeft)
         actions.addStretch()
         layout.addLayout(actions)
         self.set_busy(False)
@@ -392,7 +404,6 @@ class ProfilePage(QWidget):
         gate_layout = QVBoxLayout(self.gate)
         self.connect_button = button(tr("Подключиться", "Connect"), "connectVps", self.owner.connect_profile, True)
         gate_layout.addWidget(self.connect_button, 0, Qt.AlignmentFlag.AlignCenter)
-        self.remote_panels = []
 
         self.trojan = button(tr("Создать Trojan", "Create Trojan"), "createTrojan", self.owner.create_trojan, True)
         self.remove_inbound = IconButton("deleteInbound", "trash", tr("Удалить вход…", "Delete inbound…"),
@@ -522,10 +533,12 @@ class ProfilePage(QWidget):
             page.setSizePolicy(policy, policy)
         online = current != self.credentials_page
         if self.ready:
-            self.loaded.setVisible(self.connected)
-            self.refresh.setVisible(self.connected)
+            self.loaded.setVisible(self.has_panel and self.connected)
+            self.refresh.setVisible(self.has_panel and self.connected)
             self.disconnect.setVisible(self.connected or self.connecting)
-            if online and not self.connected:
+            if not self.has_panel:
+                self.connect_button.setVisible(not self.connected)
+            elif online and not self.connected:
                 if self.gate.parentWidget() != current:
                     current.layout().addWidget(self.gate, 0, 0)
                 self.gate.show()
@@ -610,7 +623,7 @@ class ProfilePage(QWidget):
     def set_connection(self, connected, *, connecting=False):
         self.connected = connected
         self.connecting = connecting
-        if not connected:
+        if not connected and self.has_panel:
             self.snapshot = self.displayed_snapshot = None
             for table in (self.inbounds, self.clients, self.ports):
                 table.setRowCount(0)
@@ -636,20 +649,22 @@ class ProfilePage(QWidget):
             self.connect_button.setEnabled(not busy and not self.connecting)
             reading = self.owner.snapshot_cancel is not None and self.owner.disconnect_job is None
             self.disconnect.setEnabled(not busy or (reading and not self.owner.closing_after_job))
-            self.update_actions()
+            if self.has_panel:
+                self.update_actions()
 
 
 class InstallProgress(QWidget):
     phase_changed = Signal(str, str)
 
-    def __init__(self, alias, host, journal, *, description=None):
+    def __init__(self, alias, host, journal, *, description=None, app_ids=applications.DEFAULT_APPS, adding=False):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
         self.name = description or alias
-        self.phase = "profile"
-        self.steps_left = len(INSTALL_PHASES)
+        self.phases = install_phases(app_ids, adding=adding)
+        self.phase = next(iter(self.phases))
+        self.steps_left = len(self.phases)
         heading = profile_heading(alias, description)
         self.title = heading.itemAt(0).widget()
         layout.addLayout(heading)
@@ -704,7 +719,7 @@ class InstallProgress(QWidget):
 
     def _show_progress(self):
         title = (tr("Ожидание освобождения блокировки APT", "Waiting for the APT lock") if self.phase == "apt_wait"
-                 else tr(*INSTALL_PHASES[self.phase][1:]))
+                 else tr(*self.phases[self.phase][1:]))
         if not self.steps_left:
             title = tr("Установка завершена", "Installation complete")
         elif not self.retry.isHidden():
@@ -715,10 +730,10 @@ class InstallProgress(QWidget):
 
     @Slot(str, str)
     def set_phase(self, phase, checkpoint):
-        if not self.steps_left or not self.retry.isHidden() or (phase not in INSTALL_PHASES and phase != "apt_wait"):
+        if not self.steps_left or not self.retry.isHidden() or (phase not in self.phases and phase != "apt_wait"):
             return
         self.phase = phase
-        percent, remaining = install_progress(checkpoint)
+        percent, remaining = install_progress(checkpoint, self.phases)
         if percent > self.indicator.value():
             self.indicator.setValue(percent)
             self.steps_left = remaining
@@ -1022,7 +1037,8 @@ class MainWindow(QMainWindow):
             state = self.backend.profile(summary["alias"])
             page = ProfilePage(self, state)
             self.replace(page)
-            if page.ready and self.backend.is_connected(state["alias"], state.get("installation")):
+            if page.ready and self.backend.is_connected(state["alias"], state.get("installation"),
+                                                        app_ids=applications.installed_apps(state)):
                 page.set_connection(True)
                 self.refresh()
         except Exception as error:
@@ -1184,6 +1200,9 @@ class MainWindow(QMainWindow):
                 elif failure is not None:
                     failure(ValueError(tr("Обновление данных отменено.", "Refresh cancelled.")))
                     return
+            if isinstance(self.page, InstallProgress) and failure is not None:
+                failure(ValueError(tr("Разблокировка ключа отменена.", "Key unlock cancelled.")))
+                return
             self.notice()
 
         form.rejected.connect(cancelled)
@@ -1201,7 +1220,7 @@ class MainWindow(QMainWindow):
             ), True)
             return
         page = InstallProgress(alias, settings["host"], lambda: self.open_log(alias),
-                               description=settings.get("description"))
+                               description=settings.get("description"), app_ids=applications.planned_apps(settings))
         self.replace(page)
         draft = {key: value for key, value in settings.items()
                  if key not in ("bootstrap_password", "bootstrap_key_passphrase", "key_passphrase")}
@@ -1250,6 +1269,36 @@ class MainWindow(QMainWindow):
                       lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
                       completed, failed,
                       report_result=report_result)
+
+    def choose_applications(self, state):
+        dialog = AddApplicationsDialog(self, state)
+        self.dialog(dialog, lambda: self.add_applications(state, dialog.requested, dialog.options))
+
+    def add_applications(self, state, requested, options):
+        alias = state["alias"]
+        page = InstallProgress(alias, state["host"], lambda: self.open_log(alias), app_ids=requested,
+                               description=state.get("description"), adding=True)
+        self.replace(page)
+
+        def completed(_):
+            page.complete()
+            self.reload_profiles(preferred=alias)
+            self.notice(tr("Приложения установлены.", "Applications installed."))
+
+        def retry():
+            self.reload_profiles(preferred=alias)
+            if isinstance(self.page, ProfilePage) and self.page.state["alias"] == alias:
+                self.choose_applications(self.page.state)
+
+        def failed(error):
+            page.interrupt(error)
+            self.notice()
+
+        page.retry.clicked.connect(retry)
+        self.run_task(tr("Установка приложений", "Installing applications"),
+                      lambda progress: self.backend.add_applications(state, requested, options, progress,
+                                                                     on_phase=page.phase_changed.emit),
+                      completed, failed, unlock_alias=alias)
 
     def retry_install(self, alias, draft):
         for i in range(self.profiles.count()):
@@ -1394,7 +1443,7 @@ class MainWindow(QMainWindow):
         self.dialog(dialog)
 
     def refresh(self):
-        if not self.busy and self.page.connected:
+        if not self.busy and self.page.connected and self.page.has_panel:
             self.load_snapshot()
 
     def load_snapshot(self, *, connect=False, message="", operation_failed=False):
@@ -1419,18 +1468,20 @@ class MainWindow(QMainWindow):
         def work(progress):
             try:
                 if connect:
-                    return prepare(self.backend.connect(alias, progress, cancel_event=cancel,
-                                                        expected_installation=installation))
+                    data = self.backend.connect(alias, progress, cancel_event=cancel,
+                                                expected_installation=installation)
+                    return prepare(data) if page.has_panel else None
                 return prepare(self.backend.manage(alias, "snapshot"))
             except Exception:
                 # Only repeat the read on the same live SSH session. Disconnect interrupts the wait.
-                if not self.backend.is_connected(alias, installation) or cancel.wait(SNAPSHOT_RETRY_DELAY):
+                if not page.has_panel or not self.backend.is_connected(alias, installation) or cancel.wait(SNAPSHOT_RETRY_DELAY):
                     raise
             return prepare(self.backend.manage(alias, "snapshot"))
 
         def loaded(result):
             self.snapshot_cancel = None
-            page.show_snapshot(*result)
+            if page.has_panel:
+                page.show_snapshot(*result)
             if connect:
                 page.set_connection(True)
             notice = message
@@ -1444,7 +1495,8 @@ class MainWindow(QMainWindow):
             if self.backend.is_connected(alias, installation):
                 if connect:
                     page.set_connection(True)
-                page.require_refresh()
+                if page.has_panel:
+                    page.require_refresh()
             elif connect:
                 page.set_connection(False)
             else:

@@ -84,6 +84,81 @@ touch "$FIXTURE/installed"''')
             script = script.replace(src, str(self.root / dest))
         return ["sh", str(self.write("bootstrap", script)), "loader"]
 
+    def test_bootstrap_uses_one_temporary_mirror_for_indexes_python_download_and_install(self):
+        self.write("release", "ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\n")
+        original = ("deb https://de.archive.ubuntu.com/ubuntu noble main\n"
+                    "deb [signed-by=/keys/ubuntu.gpg] http://security.ubuntu.com/ubuntu noble-security main\n")
+        sources = self.write("sources.list", original)
+        (self.root / "parts").mkdir()
+        self.env["SETUPVPS_APT_SECURITY_MIRROR"] = "1"
+        self.script("apt-config", r'''
+case "$2" in
+    Main) printf "Main='%s/sources.list'\nParts='%s/parts'\n" "$FIXTURE" "$FIXTURE" ;;
+    *) printf "%s='%s'\n" "$2" "$FIXTURE" ;;
+esac''')
+        self.script("apt-get", r'''
+for option do
+    case "$option" in Dir::Etc::sourcelist=*) main=${option#*=} ;; esac
+done
+test -f "$main" || exit 41
+grep -Fqx 'deb [signed-by=/keys/ubuntu.gpg] https://de.archive.ubuntu.com/ubuntu noble-security main' "$main" || exit 42
+printf '%s\n' "$main" >> "$FIXTURE/sources-used"
+case " $* " in *' --no-download '*) touch "$FIXTURE/installed" ;; esac''')
+        result = subprocess.run(self.installer(True), env=self.env, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        used = (self.root / "sources-used").read_text().splitlines()
+        self.assertEqual(len(used), 3)
+        self.assertEqual(len(set(used)), 1)
+        self.assertFalse(Path(used[0]).exists())
+        self.assertEqual(sources.read_text(), original)
+
+    def test_pre_python_auto_retry_switches_only_ubuntu_and_refreshes_indexes_before_downloading(self):
+        original = ("deb https://de.archive.ubuntu.com/ubuntu noble main\n"
+                    "deb [signed-by=/keys/ubuntu.gpg] http://security.ubuntu.com/ubuntu noble-security main\n")
+        main = self.write("sources.list", original)
+        (self.root / "parts").mkdir()
+        self.script("apt-config", r'''
+case "$2" in
+    Main) printf "Main='%s/sources.list'\nParts='%s/parts'\n" "$FIXTURE" "$FIXTURE" ;;
+    *) printf "%s='%s'\n" "$2" "$FIXTURE" ;;
+esac''')
+        self.script("apt-get", r'''
+source=original
+for arg do
+    case "$arg" in Dir::Etc::sourcelist=*)
+        grep -Fqx 'deb [signed-by=/keys/ubuntu.gpg] https://de.archive.ubuntu.com/ubuntu noble-security main' "${arg#*=}" || exit 42
+        source=mirror ;;
+    esac
+done
+case " $* " in *' --download-only '*) op=download ;; *' --no-download '*) op=apply ;; *) op=update ;; esac
+echo "$source-$op" >> "$FIXTURE/trace"
+if [ "$source-$op" = "original-$FAIL" ] && [ ! -f "$FIXTURE/failed" ]; then
+    touch "$FIXTURE/failed"
+    echo 'E: Failed to fetch http://security.ubuntu.com/ubuntu/ Connection failed'
+    exit 100
+fi
+if [ "$op" = apply ]; then touch "$FIXTURE/installed"; fi''')
+        plain = ["original-update", "original-download", "original-apply"]
+        for distro, fail, has_mirror, expected in (
+            ("ubuntu", "", True, plain),
+            ("ubuntu", "update", True, ["original-update", "mirror-update", "mirror-download", "mirror-apply"]),
+            ("ubuntu", "download", True, [*plain[:2], "mirror-update", "mirror-download", "mirror-apply"]),
+            ("ubuntu", "update", False, ["original-update", *plain]),
+            ("debian", "update", True, ["original-update", *plain]),
+        ):
+            with self.subTest(distro=distro, fail=fail, has_mirror=has_mirror):
+                self.write("release", "ID=ubuntu\nVERSION_CODENAME=noble\n" if distro == "ubuntu"
+                           else "ID=debian\nVERSION_CODENAME=bookworm\n")
+                contents = original if has_mirror else original.split("\n", 1)[1]
+                main.write_text(contents)
+                for name in ("installed", "failed", "trace"):
+                    (self.root / name).unlink(missing_ok=True)
+                run = subprocess.run(self.installer(True), env=dict(self.env, FAIL=fail),
+                                     capture_output=True, timeout=15)
+                self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                self.assertEqual((self.root / "trace").read_text().splitlines(), expected)
+                self.assertEqual(main.read_text(), contents)
+
     def test_queued_and_running_first_boot_jobs_finish_before_the_installer_takes_daily_lock(self):
         for bootstrap in (False, True):
             for unit in ("guestfs-firstboot.service", "cloud-final.service"):
@@ -195,6 +270,7 @@ class PackageFirewallTests(unittest.TestCase):
                 order = root / "etc/systemd/system/nftables.service.d/90-setup-vps-order.conf"
                 record = root / "updated"
                 (root / "installation").write_text(installation)
+                (root / "os-release").write_text("ID=debian\nVERSION_ID=12\nVERSION_CODENAME=bookworm\n")
                 rules = {"provider", "SSH 22100", "Docker"}
                 expected = rules.copy()
                 active_guard = ""

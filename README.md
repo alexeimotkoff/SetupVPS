@@ -2,13 +2,13 @@
 
 English · [Русский](README.ru.md)
 
-SetupVPS prepares a fresh Ubuntu or Debian VPS from your Windows PC. It creates a key for SSH access, configures the firewall and installs the 3x-ui panel with PostgreSQL. You get a browser address for the panel and an SSH shortcut such as `ssh my-vps`. From there you can create VPN connections and give each device its own client link or QR code.
+SetupVPS prepares a fresh Ubuntu or Debian VPS from Windows. Base setup updates the OS, creates a key for SSH access, configures the firewall and protects SSH with Fail2ban. Use the local shortcut, for example `ssh my-vps`, to sign in. If you want to create VPN connections, install 3x-ui during setup or add it later.
 
 ## Choose how to set up your VPS
 
 Have the VPS IP address, SSH port, username and password or private key from your hosting provider ready. The initial account must be `root` or have passwordless `sudo`. All three paths use Windows OpenSSH Client. If Windows cannot find `ssh`, add **OpenSSH Client** in **Optional features**.
 
-If the provider filters incoming connections, keep its firewall settings open. During installation, allow the two TCP ports labelled `SSH` and `Xray TCP` in the wizard's output.
+If your provider filters incoming connections, allow the TCP port labelled `SSH` in the wizard’s output. When installing 3x-ui, also allow the first VPN port labelled `Xray TCP`.
 
 <details>
 <summary><strong>1. Desktop app for Windows</strong> — download one executable and follow the wizard</summary>
@@ -17,23 +17,26 @@ If the provider filters incoming connections, keep its firewall settings open. D
 
 1. Open the latest GitHub release. Under **Assets**, download **SetupVPS.exe** and double-click it. The executable includes Python, the interface and the installer. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Download SetupVPS.exe](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/SetupVPS.exe)
 2. Click **Set up VPS**. Enter the provider's IP, give the VPS an unused local name such as `my-vps`, and enter the provider's password or select its private key file. Keep `root` and port `22` if they match your provider's details. **Description** is an optional label of up to 20 characters.
-3. Click **Next**. Choose a new **OS and 3x-ui username**, for example `vpsuser`. It must differ from the provider's username. For a first setup, leave the VPN port and panel path blank for automatic selection. The new SSH key passphrase is optional. Leave Speedtest unchecked unless you want the speed test tool installed.
-4. Click **Start installation** and leave the window open through the server reboot. The progress bar shows the current stage, estimated percentage and number of stages left. The app saves the server's SSH host key on first contact and stops if it changes. When setup finishes, select the VPS, click **Connect**, then **Open 3x-ui**. Sign in with the username and user password on the **Login details** tab.
-5. To give a device its first connection, open **Inbounds → Create Trojan** and leave the port on automatic. Under **Panel routing**, **None** keeps your current rules. Choose **ru-route** to apply its blocking rules to all inbounds. The Russian interface preselects **ru-route**, the English interface **None**. Import the resulting link or scan its QR code in a compatible client. If your provider filters connections, allow the TCP port shown for the new inbound.
+3. Choose a new OS username, for example `vpsuser`, different from the provider account. On **Applications**, leave all boxes clear for SSH only, or select **3x-ui** for VPN management. With 3x-ui selected, leave the VPN port and panel path blank to choose them automatically. The SSH key passphrase and Speedtest are optional with either choice.
+4. Click **Start installation** and leave the window open through the reboot. The app saves the SSH host key on first contact and checks it on subsequent connections. When setup finishes, select the VPS and click **Connect**. Use **SSH console** to open a shell. If you installed 3x-ui, click **Open 3x-ui** and sign in with the user credentials on **Login details**.
+5. To connect your first device through 3x-ui, open **Inbounds → Create Trojan** and leave the port on automatic. Under **Panel routing**, **None** keeps your current rules. Choose **ru-route** to apply its blocking rules to all inbounds. The Russian interface preselects **ru-route**, the English interface **None**. Import the resulting link or scan its QR code in a compatible client. If your provider filters connections, allow the TCP port shown for the new inbound.
 
 ### Manage a configured VPS
 
+All profiles support SSH and offline login details. 3x-ui adds panel access, clients, inbounds and VPN port management.
+
 | What you want to do | Where to go |
 | --- | --- |
+| Install 3x-ui later | Select the configured VPS and click **Add applications**. Choose 3x-ui, review its settings and start installation. After an interruption, repeat the addition for the same profile. |
 | Add another device | **Clients → Add client**. Pick the inbound and name the device, for example `phone`. Select an existing client for **Attach to inbounds** or **Links and QR codes**. |
 | Remove an inbound or client | Select its row under **Inbounds** or **Clients**, click the trash icon and confirm. Deleting a local inbound closes its published port when the last inbound using that port and transport (TCP or UDP) is removed. Client accounts stay available. Deleting a client revokes its access through all assigned inbounds. |
 | Publish or close a port | In **Ports**, choose the port number and TCP or UDP. Changing a Docker port mapping briefly interrupts active connections. |
 | View credentials or connect by SSH | **Login details** works offline. The eye reveals a field, the copy icon copies it, and **Copy setup output** copies all login details. **SSH console** opens a separate terminal. |
 | Refresh or disconnect | Connecting checks the server tools and updates them if needed. Lists refresh after changes. Use the refresh icon beside the VPS name if highlighted. The disconnect icon closes the app's SSH connection and panel tunnel. |
-| Resume an interrupted installation | Select the same VPS and click **Resume installation**. **Installation log** shows where it stopped. |
+| Resume an interrupted installation | Select the same VPS and click **Resume installation**. If `security.ubuntu.com` has a network failure, the wizard checks for a configured Ubuntu country mirror automatically. Debian uses its own repositories. |
 | Remove a local profile | Right-click the VPS and choose **Delete VPS…**. This archives its local keys and settings. The server keeps running until you delete it separately in the provider's control panel. |
 
-**Remember passwords and passphrases on this PC** saves the provider password or its key's passphrase and the new SSH key's passphrase for this profile. Windows encrypts them for the current Windows account. This lets the wizard fill them in when resuming. The generated passwords for the OS user and panel, root, and PostgreSQL are always saved. If you change a password on the server yourself, the profile still shows the saved value.
+**Remember passwords and passphrases on this PC** saves the provider password or its key's passphrase and the new SSH key's passphrase for this profile. Windows encrypts them for the current Windows account. This lets the wizard fill them in when resuming. The profile always saves the generated OS user and root passwords. Installing 3x-ui adds panel and database login details. If you change a password on the server yourself, the profile still shows the saved value.
 
 The globe beside the theme button switches between English, Russian and the Windows display language. With that default, Russian Windows uses Russian and all other languages use English. The theme button offers system, light and dark modes. While setup runs, scroll up to read earlier output or return to the bottom to follow it. On supported systems you can receive a notification when setup finishes.
 
@@ -60,9 +63,9 @@ Run `dist\SetupVPS.exe` or copy that file to another Windows PC with OpenSSH Cli
 
 1. Install Python 3.9 or later on your PC. Under **Assets** in the latest release, download **Source code (zip)** and choose **Extract All**. Open the folder containing both `setup.cmd` and `setup_vps.py`. Keep its files together. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Python for Windows](https://www.python.org/downloads/windows/)
 2. If the provider gave you a password, double-click **setup.cmd**. Press **Enter** for the default language (Russian on Russian Windows, English otherwise), or type `en` or `ru`. For a provider-issued key, type `powershell` in the folder's address bar, press **Enter** and run the example below with your own values.
-3. Answer any remaining prompts. Use the provider's IP, SSH port and username. Pick an unused local alias such as `my-vps` and a new OS and panel username such as `vpsuser`. In the interactive wizard, press **Enter** for an automatic VPN port and panel path, and to skip the description. For Speedtest, type `yes` to install or `no` to skip. **Enter** skips it on a new VPS.
+3. Enter the provider details, an unused local alias such as `my-vps`, and a new OS username such as `vpsuser`. In the numbered application list, press **Enter** for SSH only or type `1` for 3x-ui. When more apps are available, enter their numbers separated by commas. Only 3x-ui asks for a VPN port and panel path. Press **Enter** to choose each automatically. Speedtest is a separate choice and defaults to off.
 4. At `Enter passphrase`, type a passphrase twice to protect the new SSH key, or press **Enter** twice to leave it empty. If SSH asks about the host fingerprint, compare it with the provider's and type `yes` if it matches. Type the provider password in the terminal when prompted. Leave the window open through the reboot.
-5. At **LOGIN DETAILS**, find the SSH alias, panel URL and user password. In PowerShell run `ssh my-vps`, substituting your alias. Keep that window open and paste the full `http://127.0.0.1:…` URL into a browser on the same PC. Sign in with the new user.
+5. At **LOGIN DETAILS**, find the SSH command and run it in PowerShell, for example `ssh my-vps`. With 3x-ui installed, keep SSH open, paste the full panel URL from the same block into a browser on this PC, and sign in with the user password.
 
 **If the provider supplied a key**, replace the example IP, alias, account and key path. Add `--initial-port` if the provider uses a port other than `22`.
 
@@ -70,7 +73,11 @@ Run `dist\SetupVPS.exe` or copy that file to another Windows PC with OpenSSH Cli
 .\setup.cmd 203.0.113.10 --alias my-vps --bootstrap-user ubuntu --bootstrap-key "C:\Keys\provider.key"
 ```
 
-**To create your first device connection**, in the SSH window run `su -` and enter the new root password from **LOGIN DETAILS**. Run `vps-trojan create`. At the routing prompt, enter `0` to keep the panel rules or `1` for `ru-route`. **Enter** selects `1` for Russian output and `0` for English. Enter the panel password when asked, then scan the QR code or import the link in a compatible client. For a second device run `vps-client add` on the VPS.
+For a new installation started with arguments, append `--apps none` for SSH only or `--apps 3x-ui` for the panel. Omitting `--apps` in this mode keeps the original 3x-ui default. The option also accepts comma-separated application IDs.
+
+**To add applications later**, run `.\setup.cmd --alias my-vps --add-apps` on the same PC. Select entries from the catalog, or press **Enter** to exit. Use `.\setup.cmd --alias my-vps --add-apps 3x-ui` to choose the panel directly. The wizard reuses the saved SSH connection.
+
+**To create your first device connection with 3x-ui**, in the SSH window run `su -` and enter the new root password from **LOGIN DETAILS**. Run `vps-trojan create`. At the routing prompt, enter `0` to keep the panel rules or `1` for `ru-route`. **Enter** selects `1` for Russian output and `0` for English. Enter the panel password when asked, then scan the QR code or import the link in a compatible client. For a second device run `vps-client add` on the VPS.
 
 To remove an inbound or revoke a client, run `vps-delete inbound` or `vps-delete client` in the SSH root shell. Select the record and confirm. For a local inbound, SetupVPS also closes its unused port in the VPS firewall and Docker. Check the published ports with `vps-port list`.
 
@@ -84,9 +91,9 @@ To remove an inbound or revoke a client, run `vps-delete inbound` or `vps-delete
 ### Quick start
 
 1. On your Windows PC, extract **Source code (zip)** from the release or clone the repository. Install Python 3.9 or later for the console wizard. Open the project folder in Codex so the project skill is available. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest)
-2. In a chat opened in the project, try **“Use `$setup-vps` to help me set up a fresh VPS. Call it `my-vps` and use automatic ports. I'll enter the password in my terminal.”**
+2. In a chat opened in the project, try **“Use `$setup-vps` to help me set up a fresh VPS. Call it `my-vps` with SSH only. I'll enter the password in my terminal.”**
 3. Give the assistant your VPS IP, the provider's SSH port and username, and your chosen new username. It will prepare the wizard command for your VPS. Review the target and run it in your own PowerShell window. Enter passwords and passphrases there. If you use a provider key, supply its file path and keep its contents private.
-4. When **LOGIN DETAILS** appears, follow the SSH command there and open the panel URL on the same PC. If the wizard stops, ask the assistant to help resume the same profile and give it the failed stage from the installation log. Keep the login details, client links and QR codes private.
+4. When **LOGIN DETAILS** appears, follow the SSH command there and, if you installed 3x-ui, open the panel URL on the same PC. If the wizard stops, ask the assistant to help resume the same profile and give it the failed stage from the installation log. Keep the login details, client links and QR codes private.
 
 With another assistant, open the skill file directly and ask it to follow the steps for this project. [SetupVPS skill instructions](.agents/skills/setup-vps/SKILL.md) · [Project skills in Codex](https://developers.openai.com/codex/skills/)
 
@@ -96,10 +103,10 @@ With another assistant, open the skill file directly and ask it to follow the st
 
 | Component | How it works |
 | --- | --- |
-| VPS requirements | A fresh Ubuntu 20.04 LTS or later or Debian 11 or later on `amd64` or `arm64`, with systemd and Docker Engine 28+ available for the release. The wizard checks disk space and, on machines with less than 4 GiB of available memory, can provision temporary swap. [Full requirements](docs/reference.md#requirements) |
-| SSH and firewall | Each VPS gets its own Ed25519 key and SSH port. The wizard tests the new login before disabling SSH password authentication and direct root login. UFW and nftables allow SSH and published VPN ports. A separate provider firewall must also allow the new SSH and VPN ports. |
-| Panel and VPN | Docker runs 3x-ui, Xray and PostgreSQL. The panel listens on a loopback port on the VPS. SSH forwards a local port on your PC to it. The first VPN port is published for an inbound you create later. The built-in Trojan profile uses TCP without TLS. Closing the SSH tunnel closes panel access. Configured VPN connections continue to work. [Ports and routing](docs/reference.md#machine-setup) |
-| Installation and recovery | Setup updates the installed OS release and reboots the VPS. It waits for package locks and retries transient download failures once after 60 seconds. An optional Speedtest failure is logged as a warning and setup continues. [Recovery and rollback](docs/reference.md#recovery) |
+| VPS requirements | A fresh Ubuntu 20.04 LTS or later or Debian 11 or later on `amd64` or `arm64`, with systemd. Installing 3x-ui also requires Docker Engine 28+ for the release and space for its images and build. [Full requirements](docs/reference.md#requirements) |
+| SSH and firewall | Each VPS gets its own Ed25519 key and SSH port. The wizard tests the new login before disabling SSH password authentication and direct root login. UFW and nftables allow SSH and published VPN ports. A separate provider firewall must also allow the new SSH port and any published VPN ports. |
+| Panel and VPN | With 3x-ui selected, Docker runs 3x-ui, Xray and PostgreSQL. The panel listens on a loopback port on the VPS. SSH forwards a local port on your PC to it. The first VPN port is published for an inbound you create later. The built-in Trojan profile uses TCP without TLS. Closing the SSH tunnel closes panel access. Configured VPN connections continue to work. [Ports and routing](docs/reference.md#machine-setup) |
+| Installation and recovery | Setup updates the installed OS release and reboots the VPS. During APT downloads it shows the source and transfer progress. After three minutes without progress or a transient network error, it waits 60 seconds and retries once. Package lock waits are reported separately. An optional Speedtest failure is logged as a warning. [Recovery and rollback](docs/reference.md#recovery) |
 | Files on Windows | SSH aliases live in `%USERPROFILE%\.ssh\config`. Under `%USERPROFILE%\.ssh\vps-setup\`, `<alias>.state` holds the encrypted profile, `instances\` holds the keys, `logs\` holds the logs, and `rollback\` holds archived profiles. Desktop preferences are stored in `HKEY_CURRENT_USER\Software\SetupVPS\Desktop`. |
 
 For implementation work, start with the repository instructions and the map of the Windows wizard, server provisioner and management tools. [AGENTS.md](AGENTS.md) · [Architecture](docs/architecture.md)

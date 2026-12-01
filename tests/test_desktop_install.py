@@ -53,6 +53,7 @@ class DesktopProgressTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 255, b"")
         for identity in (install_id, "another-installation"):
             phases = []
+            state["apt_security_mirror"] = "regional" if identity == install_id else "configured"
             with self.subTest(identity=identity), tempfile.TemporaryDirectory() as temp, \
                     RunLog(Path(temp), "demo", lambda _: None, on_phase=lambda *phase: phases.append(phase)) as log, \
                     patch.object(subprocess, "run", side_effect=replies), \
@@ -74,6 +75,8 @@ class DesktopProgressTests(unittest.TestCase):
                 self.assertNotIn("-tt", command)
                 self.assertIn("StrictHostKeyChecking=yes", command)
                 self.assertNotIn(state["root"], " ".join(command))
+                self.assertIn("--apt-security-mirror" if identity == install_id else "--no-apt-security-mirror",
+                              command[-1])
 
 
 @unittest.skipUnless(os.name == "nt", "Нужны Windows DPAPI и OpenSSH")
@@ -116,6 +119,24 @@ class DesktopInstallTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "")
         self.assertEqual(len(wire), 1)
         return (*wire[0], "\n".join(progress))
+
+    def test_bootstrap_and_resume_use_auto_for_legacy_checkboxes_and_keep_cli_overrides(self):
+        for attempt, (saved, expected) in enumerate(((None, None), (False, None), (True, None),
+                                                    ("configured", False), ("regional", True))):
+            settings = dict(self.settings, resume=attempt > 0)
+            if attempt:
+                state = profiles.read_state(self.state_path)
+                state["apt_security_mirror"] = saved
+                profiles.save_state(self.state_path, state)
+            with self.subTest(attempt=attempt), patch.object(
+                    installer, "bootstrap_command", wraps=installer.bootstrap_command) as bootstrap:
+                _, _, peer, _ = self.bootstrap_attempt(settings)
+                self.assertIs(bootstrap.call_args.args[1], expected)
+                upload = io.BytesIO(peer.stdin.write.call_args.args[0])
+                upload.read(int(upload.readline()))
+                self.assertIs(json.loads(upload.readline())["apt_security_mirror"], expected)
+                state = profiles.read_state(self.state_path)
+                self.assertNotIn("apt_security_mirror", state["desktop"])
 
     def test_password_bootstrap_resume_keeps_identity_and_clears_unremembered_secrets(self):
         description = "Московский офис"

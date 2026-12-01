@@ -1,6 +1,7 @@
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,19 @@ def unix_tool(name):
 
 
 class SourcePreflightTests(unittest.TestCase):
+    @unittest.skipUnless(unix_tool("sh"), "A POSIX shell is required")
+    def test_bootstrap_receives_mirror_choice_and_preserves_upload_stdin(self):
+        shell = unix_tool("sh")
+        env = dict(os.environ, PATH=os.pathsep.join([str(Path(shell).parent), os.environ["PATH"]]))
+        probe = 'printf "%s %s\\n" "$SETUPVPS_APT_SECURITY_MIRROR" "$1"; cat'
+        with patch.object(installer, "BOOTSTRAP_SH", probe):
+            for enabled, mode in ((None, "auto"), (False, "0"), (True, "1")):
+                command = shlex.split(installer.bootstrap_command("fixture loader", enabled))
+                args = command[command.index("sh") + 1:]
+                result = subprocess.run([shell, *args], input=b"payload", env=env, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"{mode} fixture loader\npayload".encode())
+
     def test_npm_returns_its_first_network_error_to_the_build_retry(self):
         shell = unix_tool("sh") if os.name == "nt" else unix_tool("bash")
         if not shell:
@@ -362,6 +376,56 @@ class DownloadRetryTests(unittest.TestCase):
         events = patch.object(provision, "event")
         self.events = events.start()
         self.addCleanup(events.stop)
+
+    def test_ubuntu_security_download_retries_with_fresh_mirror_indexes_and_applies_once(self):
+        calls = []
+
+        def apt(*args, **kwargs):
+            op = "update" if "update" in args else "download" if "--download-only" in args else "apply"
+            calls.append((op, provision.APT_SECURITY_SUITE.get()))
+            if len(calls) == 2:
+                raise RuntimeError("E: Failed to fetch https://security.ubuntu.com/ Connection failed")
+
+        with provision.select_apt_mirror(None, ("ubuntu", "24.04", "noble")), patch.object(provision, "command", apt):
+            provision.update_apt_indexes()
+            provision.change_packages("install", "ufw")
+        self.assertEqual(calls, [("update", None), ("download", None), ("update", "noble"),
+                                 ("download", "noble"), ("apply", "noble")])
+        self.sleep.assert_called_once_with(60)
+        self.assertIsNone(provision.APT_SECURITY_SUITE.get())
+
+    def test_invalid_security_signature_does_not_trigger_mirror_recovery(self):
+        failure = RuntimeError("https://security.ubuntu.com/ubuntu noble-security: NO_PUBKEY; Connection failed")
+        with provision.select_apt_mirror(None, ("ubuntu", "24.04", "noble")), \
+                patch.object(provision, "command", side_effect=failure) as apt:
+            with self.assertRaises(RuntimeError) as caught:
+                provision.preflight_apt("ubuntu", "noble")
+        self.assertEqual(apt.call_count, 1)
+        self.sleep.assert_not_called()
+        self.assertNotIn("--apt-security-mirror", str(caught.exception))
+
+    def test_mirror_retry_uses_the_detected_release_and_respects_cli_overrides(self):
+        ubuntu = ("ubuntu", "24.04", "noble")
+        debian = ("debian", "12", "bookworm")
+        for release, choice, hosts, expected in (
+            (ubuntu, None, "security.ubuntu.com, mirror.example", [None, "noble"]),
+            (ubuntu, None, "security.ubuntu.com.example", [None, None]),
+            (ubuntu, False, "security.ubuntu.com", [None, None]),
+            (ubuntu, True, "security.ubuntu.com", ["noble", "noble"]),
+            (debian, None, "security.ubuntu.com", [None, None]),
+            (debian, True, "security.debian.org", [None, None]),
+        ):
+            seen = []
+
+            def apt(*args, **kwargs):
+                seen.append(provision.APT_SECURITY_SUITE.get())
+                if len(seen) == 1:
+                    raise TimeoutError("APT · " + hosts + " · 180 s")
+
+            with self.subTest(release=release, hosts=hosts, choice=choice), \
+                    provision.select_apt_mirror(choice, release), patch.object(provision, "command", apt):
+                provision.update_apt_indexes()
+                self.assertEqual(seen, expected)
 
     def test_preflight_retries_reset_once_then_returns_the_second_error(self):
         for action in ((), ("install", "pigz")):

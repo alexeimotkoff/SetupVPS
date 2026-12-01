@@ -85,6 +85,28 @@ class DesktopProgressCredentialsTests(unittest.TestCase):
         page.set_phase("alias", "alias")
         self.assertIn("2", page.remaining.text())
 
+    def test_progress_only_advances_through_selected_application_phases(self):
+        from setupvps import applications
+        module = applications.Application("sample", ("Пример", "Sample"), phases=("sample_build",))
+        with patch.dict(applications.APPLICATIONS, sample=module):
+            base = InstallProgress("demo", "192.0.2.24", lambda: None, app_ids=[])
+            add = InstallProgress("demo", "192.0.2.24", lambda: None, app_ids=["sample"], adding=True)
+            self.addCleanup(base.close)
+            self.addCleanup(add.close)
+            base.set_phase("firewall", "firewall")
+            before = base.indicator.value()
+            base.set_phase("build", "build")
+            self.assertEqual(base.indicator.value(), before)
+            base.set_phase("packages", "packages")
+            self.assertGreater(base.indicator.value(), before)
+            self.assertNotIn("Docker", base.current.text())
+            add.set_phase("sample_build", "sample_build")
+            before = add.indicator.value()
+            self.assertGreater(before, 0)
+            add.set_phase("alias", "alias")
+            self.assertGreater(add.indicator.value(), before)
+            self.assertEqual(add.steps_left, 1)
+
     def test_scrolling_up_keeps_the_visible_text_as_old_blocks_expire(self):
         _, page = self.progress()
         log = page.history

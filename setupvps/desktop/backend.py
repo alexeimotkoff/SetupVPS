@@ -14,8 +14,8 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-from .. import installer, profiles, server
-from .install import run_install, unlock_profile
+from .. import applications, installer, profiles, server
+from .install import KeyUnlockRequired, run_install, unlock_profile
 from ..server.panel_api import check_panel_token
 from ..server.provision import (
     DESKTOP_SOCKET, TOOL_COMMANDS, TOOL_FILES, TOOL_LOADER, desktop_access_key, tool_hashes, tool_wrapper,
@@ -314,14 +314,20 @@ class DesktopBackend:
 
     def credentials(self, state):
         alias = state["alias"]
+        has_panel = applications.PANEL_APP in profiles.connection_apps(state)
+        username = tr("Логин ОС и 3x-ui", "OS and 3x-ui username") if has_panel else tr("Логин ОС", "OS username")
+        password = tr("Пароль ОС и 3x-ui", "OS and 3x-ui password") if has_panel else tr("Пароль ОС", "OS password")
         rows = [
             (tr("IP сервера", "Server IP"), state["host"], False),
-            (tr("Логин ОС и 3x-ui", "OS and 3x-ui username"), state["username"], False),
-            (tr("Пароль ОС и 3x-ui", "OS and 3x-ui password"), state.get("user_password"), True),
+            (username, state["username"], False),
+            (password, state.get("user_password"), True),
             (tr("Пароль root для su -", "Root password for su -"), state.get("root"), True),
-            (tr("Пользователь и база PostgreSQL", "PostgreSQL user and database"), "xui", False),
-            (tr("Пароль PostgreSQL", "PostgreSQL password"), state.get("db"), True),
         ]
+        if has_panel:
+            rows.extend([
+                (tr("Пользователь и база PostgreSQL", "PostgreSQL user and database"), "xui", False),
+                (tr("Пароль PostgreSQL", "PostgreSQL password"), state.get("db"), True),
+            ])
         ports = state.get("ports") or {}
         for key, label in (
             ("ssh", tr("Порт SSH", "SSH port")),
@@ -329,9 +335,9 @@ class DesktopBackend:
             ("panel", tr("Порт панели на VPS", "Panel port on the VPS")),
             ("local", tr("Порт туннеля на ПК", "Tunnel port on this PC")),
         ):
-            if key in ports:
+            if key in ports and (has_panel or key == "ssh"):
                 rows.append((label, str(ports[key]), False))
-        if ports.get("local") and state.get("panel_path"):
+        if has_panel and ports.get("local") and state.get("panel_path"):
             url = f"http://127.0.0.1:{ports['local']}{installer.saved_panel_path(state)}"
             rows.append((tr("Адрес панели через SSH", "Panel URL over SSH"), url, True))
         if state.get("verified"):
@@ -373,6 +379,23 @@ class DesktopBackend:
     def install(self, settings, progress, *, on_phase=None):
         run_install(settings, progress, on_phase=on_phase)
 
+    def add_applications(self, state, selected, settings, progress, *, on_phase):
+        alias = state["alias"]
+
+        with RunLog(self.store, alias, progress, installation=True, on_phase=on_phase) as log:
+            try:
+                result = installer.add_applications(
+                    alias, selected, log, app_settings=settings, expected_installation=state["installation"],
+                    unlock=lambda current, identity: unlock_profile(current, identity, progress),
+                )
+                self.disconnect(alias, state["installation"])
+                return result
+            except Exception as error:
+                log.failed(error)
+                if isinstance(error, KeyUnlockRequired):
+                    raise
+                raise ValueError(log.clean(str(error))) from None
+
     def _configured(self, alias):
         state = self.profile(alias)
         if state.get("verified") is not True:
@@ -406,17 +429,20 @@ class DesktopBackend:
         unlock_profile(state, identity)
         return installer.pinned_connection(host, identity, pinfile, state, **mode)
 
-    def is_connected(self, alias, installation=None):
+    def is_connected(self, alias, installation=None, *, app_ids=None):
         with self._lock:
             session = self._sessions.get(alias.casefold())
             if session is None or not session.connected():
                 return False
             if installation is None:
                 try:
-                    installation = self._configured(alias)["installation"]
+                    state = self._configured(alias)
+                    installation = state["installation"]
+                    app_ids = applications.installed_apps(state)
                 except (OSError, ValueError, TypeError, KeyError):
                     return False
-            return session.state["installation"] == installation
+            return (session.state["installation"] == installation
+                    and (app_ids is None or applications.installed_apps(session.state) == app_ids))
 
     def _active_session(self, alias):
         with self._lock:
@@ -458,49 +484,32 @@ class DesktopBackend:
             previous = self._sessions.get(alias.casefold())
             session = _Session(state, cancel_event)
             session.check()
-            if previous and previous.state["installation"] == state["installation"] and previous.connected():
+            if previous and self.is_connected(alias, state["installation"], app_ids=applications.installed_apps(state)):
                 session = previous
             else:
                 if previous:
                     self._retiring.add(previous)
                 self._sessions[alias.casefold()] = session
+        has_panel = applications.PANEL_APP in applications.installed_apps(state)
         if session is previous:
-            return self._request(session, "snapshot", {})
+            return self._request(session, "snapshot", {}) if has_panel else None
         if previous:
             self._release(alias, previous)
         try:
-            progress(tr(
-                "Подключение по SSH и проверка серверных утилит…",
-                "Connecting over SSH and checking server tools…"
-            ))
-            ssh = self._connection(state, forwarding=True)
-            assets = server.read_assets(TOOL_FILES)
-            command = (_identity_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
-                       + " && exec /bin/cat >/dev/null")
-            session.port = _available_port(0)
-            proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
-            with installer.ssh_deadline(proc, 35, keep_alive=True):
-                status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
-            if (len(status) != 4 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
-                    or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")):
-                raise ValueError(tr(
-                    "VPS не подтвердил пользователя, установку и состояние серверных утилит.",
-                    "The VPS could not verify the user, installation and server tool status."
-                ))
-            if status[2:] != [b"current", b"socket"]:
-                if status[3] == b"socket":
-                    session.request()  # An existing service must prove its identity before any update.
-                self._update_tools(session, ssh, assets, progress)
-            progress(tr("Получение подключений, клиентов и портов…", "Retrieving inbounds, clients and ports…"))
-            try:
-                snapshot = session.request("snapshot")
-            except _ServiceReplyError:
-                progress(tr(
-                    "Повторное чтение входов, клиентов и портов…",
-                    "Reading inbounds, clients and ports again…"
-                ))
-                cancel_event.wait(SNAPSHOT_RETRY_DELAY)
-                snapshot = session.request("snapshot")
+            ssh = self._connection(state, forwarding=has_panel)
+            if has_panel:
+                proc, snapshot = self._connect_panel(session, ssh, installation, progress)
+            else:
+                progress(tr("Проверка SSH-доступа к VPS…", "Checking SSH access to the VPS…"))
+                marker = "SETUPVPS-SSH " + installation
+                command = _identity_check(state) + " && echo " + shlex.quote(marker) + " && exec /bin/cat >/dev/null"
+                proc = session.spawn("management", [*ssh, command], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=installer.NO_WINDOW)
+                with installer.ssh_deadline(proc, 35, keep_alive=True):
+                    if not any(line.strip() == marker.encode("ascii") for line in proc.stdout):
+                        raise ValueError(tr("VPS не подтвердил пользователя и установку.",
+                                            "The VPS could not verify the user and installation."))
+                snapshot = None
             with self._lock, session.lock:
                 session.check()
                 if self._configured(alias)["installation"] != state["installation"] or proc.poll() is not None:
@@ -514,6 +523,41 @@ class DesktopBackend:
         except BaseException:
             self._release(alias, session)
             raise
+
+    def _connect_panel(self, session, ssh, installation, progress):
+        state = session.state
+        progress(tr(
+            "Подключение по SSH и проверка серверных утилит…",
+            "Connecting over SSH and checking server tools…"
+        ))
+        assets = server.read_assets(TOOL_FILES)
+        command = (_identity_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
+                   + " && exec /bin/cat >/dev/null")
+        session.port = _available_port(0)
+        proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
+        with installer.ssh_deadline(proc, 35, keep_alive=True):
+            status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
+        if (len(status) != 4 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
+                or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")):
+            raise ValueError(tr(
+                "VPS не подтвердил пользователя, установку и состояние серверных утилит.",
+                "The VPS could not verify the user, installation and server tool status."
+            ))
+        if status[2:] != [b"current", b"socket"]:
+            if status[3] == b"socket":
+                session.request()  # An existing service must prove its identity before any update.
+            self._update_tools(session, ssh, assets, progress)
+        progress(tr("Получение подключений, клиентов и портов…", "Retrieving inbounds, clients and ports…"))
+        try:
+            snapshot = session.request("snapshot")
+        except _ServiceReplyError:
+            progress(tr(
+                "Повторное чтение входов, клиентов и портов…",
+                "Reading inbounds, clients and ports again…"
+            ))
+            session.cancel_event.wait(SNAPSHOT_RETRY_DELAY)
+            snapshot = session.request("snapshot")
+        return proc, snapshot
 
     def _update_tools(self, session, ssh, assets, progress):
         state = session.state
@@ -543,7 +587,10 @@ class DesktopBackend:
                     session.processes.pop("update", None)
 
     def manage(self, alias, action, **params):
-        return self._request(self._active_session(alias), action, params)
+        session = self._active_session(alias)
+        if applications.PANEL_APP not in applications.installed_apps(session.state):
+            raise ValueError(tr("3x-ui не установлена.", "3x-ui is not installed."))
+        return self._request(session, action, params)
 
     def _request(self, session, action, params):
         try:
@@ -573,6 +620,8 @@ class DesktopBackend:
     def open_panel(self, alias):
         session = self._active_session(alias)
         state = session.state
+        if applications.PANEL_APP not in applications.installed_apps(state):
+            raise ValueError(tr("3x-ui не установлена.", "3x-ui is not installed."))
         path = installer.saved_panel_path(state)
         with session.panel_lock:
             with session.lock:

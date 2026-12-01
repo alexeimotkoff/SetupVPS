@@ -16,7 +16,9 @@ if QT_AVAILABLE:
     from PySide6.QtCore import QBuffer, QCoreApplication, QEvent, QIODevice, QSettings, Qt
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton, QSystemTrayIcon
+    from PySide6.QtWidgets import (
+        QApplication, QCheckBox, QDialog, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSystemTrayIcon,
+    )
 
 
 class OfflineBackend:
@@ -90,7 +92,7 @@ class OfflineBackend:
         self.connections.append(alias)
         if expected_installation is not None and self.states[alias].get("installation") != expected_installation:
             raise ValueError("Профиль VPS изменился.")
-        snapshot = self.manage(alias, "snapshot")
+        snapshot = None if self.states[alias].get("apps") == [] else self.manage(alias, "snapshot")
         if cancel_event is not None and cancel_event.is_set():
             raise ValueError("Подключение отменено.")
         self.sessions.add(alias)
@@ -101,7 +103,7 @@ class OfflineBackend:
         self.sessions.discard(alias)
         self.release.set()
 
-    def is_connected(self, alias, installation=None):
+    def is_connected(self, alias, installation=None, *, app_ids=None):
         return alias in self.sessions
 
     def install(self, settings, progress, *, on_phase=None):
@@ -113,6 +115,14 @@ class OfflineBackend:
         if self.failure is not None:
             raise self.failure
         self.states[settings["alias"]] = {**settings, "verified": True, "panel_path": "/test/"}
+
+    def add_applications(self, state, selected, settings, progress, *, on_phase):
+        self.sessions.discard(state["alias"])
+        on_phase("panel", "panel")
+        progress("Установка 3x-ui")
+        self.release.wait(4)
+        self.states[state["alias"]].update(apps=selected, app_status={"3x-ui": "verified"},
+                                          panel_path=settings["3x-ui"]["panel_path"])
 
     def open_log(self, alias):
         self.log_alias = alias
@@ -1118,12 +1128,19 @@ class DesktopUiTests(unittest.TestCase):
         self.button(wizard, "nextStep")
         wizard.username.setText("labuser")
         wizard.key_phrase.setText("different phrase")
-        wizard.vpn_port.setValue(26001)
-        wizard.panel_path.setText("/manual/")
         self.assertFalse(wizard.speedtest.isChecked())
+        self.assertFalse(any("зеркал" in box.text().lower() for box in wizard.findChildren(QCheckBox)))
         wizard.speedtest.setChecked(True)
-        for word in ("провайдера", "ключа", "профил", "root", "PostgreSQL"):
+        for word in ("провайдера", "ключа", "профил", "root", "приложений"):
             self.assertIn(word, wizard.remember.toolTip())
+        self.button(wizard, "nextStep")
+        self.assertIn("Приложения", wizard.caption.text())
+        check = wizard.findChild(QCheckBox, "choose-3x-ui")
+        self.assertFalse(check.isChecked())
+        self.assertFalse(wizard.applications.editors["3x-ui"]["panel_path"].isVisible())
+        check.click()
+        wizard.applications.editors["3x-ui"]["vpn_port"].setValue(26001)
+        wizard.applications.editors["3x-ui"]["panel_path"].setText("/manual/")
         self.backend.release.clear()
         self.button(wizard, "startInstall")
         self.until(lambda: "новому SSH-ключу" in self.window.page.history.toPlainText())
@@ -1147,6 +1164,178 @@ class DesktopUiTests(unittest.TestCase):
         self.until(lambda: self.window.job is None)
         self.assertEqual(percentages[-1], 100)
         self.assertEqual(self.window.page.state["alias"], "lab")
+
+    def test_application_step_fits_visible_choices_and_settings(self):
+        from setupvps import applications
+
+        extra = applications.Application("extra", ("Пример", "Example"))
+        with patch.dict(applications.APPLICATIONS, extra=extra):
+            self.button(self.window, "newVps")
+            wizard = self.window.page
+            button_y = wizard.next.y()
+            wizard.set_step(2)
+            self.app.processEvents()
+            card = wizard.applications
+            collapsed = card.height()
+            self.assertEqual(collapsed, card.sizeHint().height())
+            self.assertEqual(wizard.back.y(), button_y)
+            self.assertEqual(wizard.start.y(), button_y)
+
+            card.checks["extra"].click()
+            self.app.processEvents()
+            self.assertEqual(card.height(), collapsed)
+            card.checks["3x-ui"].click()
+            self.app.processEvents()
+            self.assertTrue(card.editors["3x-ui"]["panel_path"].isVisible())
+            self.assertGreater(card.height(), collapsed)
+            self.assertEqual(wizard.start.y(), button_y)
+
+            card.checks["3x-ui"].click()
+            self.until(lambda: card.height() == collapsed)
+            self.assertEqual(wizard.start.y(), button_y)
+
+    def test_long_application_settings_scroll_without_moving_navigation(self):
+        from setupvps import applications
+
+        options = tuple(applications.Setting(f"field{i}", "text", (f"Поле {i}", f"Field {i}")) for i in range(25))
+        extra = applications.Application("extra", ("Пример", "Example"), settings=options)
+        with patch.dict(applications.APPLICATIONS, extra=extra):
+            self.button(self.window, "newVps")
+            wizard = self.window.page
+            button_y = wizard.next.y()
+            wizard.set_step(2)
+            self.app.processEvents()
+            scroll = wizard.findChild(QScrollArea)
+            self.assertIsNotNone(scroll)
+            bar = scroll.verticalScrollBar()
+            self.assertFalse(bar.isVisible())
+
+            card = wizard.applications
+            card.checks["extra"].click()
+            self.until(bar.isVisible)
+            bar.setValue(bar.maximum())
+            last = card.editors["extra"][options[-1].key]
+            self.assertTrue(scroll.viewport().rect().contains(last.mapTo(scroll.viewport(), last.rect().center())))
+            self.assertEqual(self.window.scroll.verticalScrollBar().maximum(), 0)
+            self.assertEqual(wizard.back.y(), button_y)
+            self.assertEqual(wizard.start.y(), button_y)
+
+            card.checks["extra"].click()
+            self.until(lambda: not bar.isVisible())
+            self.assertEqual(bar.value(), 0)
+            self.assertEqual(wizard.start.y(), button_y)
+
+    def test_base_setup_submits_an_explicit_empty_plan_and_skips_panel_settings(self):
+        self.button(self.window, "newVps")
+        wizard = self.window.page
+        wizard.host.setText("192.0.2.24")
+        wizard.alias.setText("base")
+        wizard.password.setText("provider")
+        self.button(wizard, "nextStep")
+        wizard.username.setText("operator")
+        self.button(wizard, "nextStep")
+        self.assertIn("Приложения", wizard.caption.text())
+        self.button(wizard, "startInstall")
+        self.until(lambda: self.window.job is None)
+        self.assertEqual(self.backend.installed["apps"], [])
+        self.assertNotIn("panel_path", self.backend.installed)
+        self.assertNotIn("vpn_port", self.backend.installed)
+
+    def test_base_profile_connects_and_adds_apps_without_provider_settings(self):
+        state = self.backend.states["demo"]
+        state.update(apps=[], base_verified=True)
+        state.pop("panel_path")
+        self.window.reload_profiles()
+        page = self.window.page
+        for name in ("openPanel", "createTrojan", "resumeInstall"):
+            self.assertIsNone(page.findChild(QPushButton, name))
+        self.button(page, "connectVps")
+        self.until(lambda: self.window.job is None)
+        self.assertTrue(page.connected)
+        self.assertTrue(page.findChild(QPushButton, "openConsole").isEnabled())
+        self.assertEqual(self.backend.network, [])
+        self.button(page, "addApplications")
+        dialog = self.window.findChild(QDialog)
+        self.assertFalse(dialog.submit.isEnabled())
+        choice = dialog.findChild(QCheckBox, "choose-3x-ui")
+        self.assertFalse(choice.isChecked())
+        choice.click()
+        self.assertFalse(any("зеркал" in box.text().lower() for box in dialog.findChildren(QCheckBox)))
+        dialog.applications.editors["3x-ui"]["panel_path"].setText("/added/")
+        self.backend.release.clear()
+        self.button(dialog, "submit")
+        self.until(lambda: "3x-ui" in self.window.page.history.toPlainText())
+        self.backend.release.set()
+        self.until(lambda: self.window.job is None)
+        self.assertEqual(state["panel_path"], "/added/")
+        self.assertIsNotNone(self.window.page.findChild(QPushButton, "openPanel"))
+        self.button(self.window.page, "addApplications")
+        dialog = next(d for d in self.window.findChildren(QDialog) if d.isVisible())
+        self.assertFalse(dialog.submit.isEnabled())
+        self.assertFalse(dialog.findChild(QCheckBox, "choose-3x-ui").isEnabled())
+
+    def test_both_application_pickers_support_independent_and_combined_selections(self):
+        from setupvps import applications
+        from setupvps.desktop.forms import AddApplicationsDialog, InstallForm
+
+        service = applications.Application("example", ("Пример", "Example"),
+                                           settings=(applications.Setting("domain", "text", ("Домен", "Domain")),))
+        with patch.dict(applications.APPLICATIONS, example=service):
+            for selected in (["example"], ["3x-ui", "example"]):
+                with self.subTest(selected=selected):
+                    form = InstallForm()
+                    self.addCleanup(form.close)
+                    form.host.setText("192.0.2.4")
+                    form.alias.setText("sample")
+                    form.password.setText("fixture")
+                    form.advance()
+                    form.username.setText("operator")
+                    form.advance()
+                    dialog = AddApplicationsDialog(self.window, {"apps": [], "ports": {"ssh": 22222}})
+                    for picker in (form.applications, dialog.applications):
+                        for app in selected:
+                            picker.checks[app].click()
+                        picker.editors["example"]["domain"].setText("example.org")
+                    submissions = []
+                    form.submitted.connect(submissions.append)
+                    form.submit()
+                    dialog.validate()
+                    self.assertEqual(submissions[0]["apps"], selected)
+                    self.assertEqual(dialog.requested, selected)
+                    self.assertEqual(submissions[0]["app_settings"]["example"], {"domain": "example.org"})
+                    self.assertEqual(dialog.options, submissions[0]["app_settings"])
+                    if "3x-ui" not in selected:
+                        self.assertNotIn("3x-ui", dialog.options)
+
+    def test_interrupted_addition_reopens_saved_plan_and_preserves_settings(self):
+        state = self.backend.states["demo"]
+        state.update(apps=["3x-ui"], app_status={"3x-ui": "installed"}, base_verified=True,
+                     app_settings={"3x-ui": {"vpn_port": 24443}}, panel_path="/pending/",
+                     add_apps_apt_security_mirror=True)
+        self.window.reload_profiles()
+        self.assertIsNone(self.window.page.findChild(QPushButton, "openPanel"))
+        self.button(self.window.page, "addApplications")
+        dialog = self.app.activeModalWidget()
+        self.assertTrue(dialog.submit.isEnabled())
+        choice = dialog.applications.checks["3x-ui"]
+        self.assertTrue(choice.isChecked())
+        self.assertFalse(choice.isEnabled())
+        self.assertEqual(dialog.applications.editors["3x-ui"]["vpn_port"].value(), 24443)
+        self.assertFalse(dialog.applications.editors["3x-ui"]["panel_path"].isEnabled())
+
+    def test_retry_can_replace_a_rejected_vpn_port_before_allocation(self):
+        state = self.backend.states["demo"]
+        state.update(apps=["3x-ui"], app_status={"3x-ui": "pending"}, base_verified=True,
+                     app_settings={"3x-ui": {"panel_path": "/saved/"}}, panel_path="/saved/")
+        self.window.reload_profiles()
+        self.button(self.window.page, "addApplications")
+        dialog = self.app.activeModalWidget()
+        port = dialog.applications.editors["3x-ui"]["vpn_port"]
+        self.assertTrue(port.isEnabled())
+        self.assertEqual(port.value(), 0)
+        port.setValue(34443)
+        dialog.validate()
+        self.assertEqual(dialog.options["3x-ui"], {"panel_path": "/saved/", "vpn_port": 34443})
 
     @contextmanager
     def notification_area(self, platform="win32"):
@@ -1214,6 +1403,31 @@ class DesktopUiTests(unittest.TestCase):
             self.assertIn("Installation interrupted", page.current.text())
             self.assertIn("SSH", page.current.text())
             self.assertIn("Steps remaining", page.remaining.text())
+
+    def test_apt_cache_lock_info_updates_the_heading_without_advancing_progress(self):
+        from setupvps.desktop.ui import InstallProgress
+        from setupvps.log import RunLog
+        from setupvps.server import provision
+
+        for lang, waiting in (("ru", "Ожидание освобождения блокировки APT"), ("en", "Waiting for the APT lock")):
+            with self.subTest(lang=lang), patch.dict(os.environ, SETUPVPS_LANGUAGE=lang), tempfile.TemporaryDirectory() as root:
+                page = InstallProgress("fixture", "192.0.2.1", lambda: None)
+                self.addCleanup(page.close)
+                with RunLog(Path(root), "fixture", page.append, on_phase=page.phase_changed.emit) as log, \
+                        patch.object(provision, "event", side_effect=lambda **event: log.note(event["info"])):
+                    log.step("APT", phase="update")
+                    self.app.processEvents()
+                    active, percent = page.current.text(), page.indicator.value()
+                    monitor = provision.AptAcquireProgress()
+                    monitor.line("Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend.", 0)
+                    self.app.processEvents()
+                    self.assertEqual(page.current.text(), waiting)
+                    self.assertEqual(page.indicator.value(), percent)
+                    monitor.line("dlstatus:1:5.0000:Retrieving file 1 of 5", 10)
+                    monitor.tick(10)
+                    self.app.processEvents()
+                    self.assertEqual(page.current.text(), active)
+                    self.assertEqual(page.indicator.value(), percent)
 
     def test_close_waiting_for_setup_reports_only_install_result(self):
         with self.notification_area() as send:
@@ -1315,14 +1529,17 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(wizard.initial_port.value(), 2222)
         self.button(wizard, "nextStep")
         self.assertEqual(wizard.username.text(), "lab_user")
-        self.assertEqual(wizard.panel_path.text(), "/former/")
         self.assertTrue(wizard.speedtest.isChecked())
         wizard.speedtest.setChecked(False)
+        self.button(wizard, "nextStep")
+        self.assertEqual(wizard.applications.editors["3x-ui"]["panel_path"].text(), "/former/")
+        self.assertFalse(wizard.findChild(QCheckBox, "choose-3x-ui").isEnabled())
         self.backend.failure = RuntimeError("Проверка SSH прервана")
         self.button(wizard, "startInstall")
         self.until(lambda: self.window.job is None)
         self.assertTrue(self.backend.installed["resume"])
         self.assertIs(self.backend.installed["speedtest"], False)
+        self.assertNotIn("apt_security_mirror", self.backend.installed)
         self.assertEqual(self.backend.installed["vpn_port"], 21000)
         self.assertIn("Проверка SSH прервана", self.window.page.history.toPlainText())
         self.button(self.window.page, "openLog")
@@ -1349,6 +1566,7 @@ class DesktopUiTests(unittest.TestCase):
         self.window.profiles.setCurrentRow(1)
         self.button(self.window, "resumeInstall")
         wizard = self.window.page
+        self.button(wizard, "nextStep")
         self.button(wizard, "nextStep")
         self.button(wizard, "startInstall")
         self.until(lambda: self.window.job is None)
