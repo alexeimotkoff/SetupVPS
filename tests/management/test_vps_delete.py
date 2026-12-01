@@ -202,12 +202,22 @@ class DesktopDeletions(unittest.TestCase):
         self.assertFalse(list(self.data.glob("setup-vps-delete-*.json")))
         self.assertEqual(self.panel.posts, [("panel/api/inbounds/del/5", {})])
 
-    def test_cli_reopen_after_interruption_survives_later_refresh(self):
+    def interrupt_inbound_deletion(self):
         self.assertTrue(self.submit("port.add", port=24443, protocol="tcp")["ok"])
         self.stack.interrupt = True
         with self.assertRaises(SystemExit):
             self.submit("inbound.delete", **TARGET)
         self.assertTrue((self.data / vps_ports.JOURNAL).exists())
+
+    def test_explicit_reopen_after_interruption_survives_later_refresh(self):
+        self.interrupt_inbound_deletion()
+        self.assertTrue(self.submit("port.add", port=24443, protocol="tcp")["ok"])
+        self.assertTrue(self.submit("snapshot")["ok"])
+        self.assertIn("24443/tcp", self.stack.allowed)
+        self.assertEqual(len(self.panel.posts), 1)
+
+    def test_cli_reopen_after_interruption_survives_later_refresh(self):
+        self.interrupt_inbound_deletion()
         with patch.object(vps_ports, "DATA", self.data), patch.object(vps_ports, "PROJECT", self.data), \
                 patch.object(vps_ports, "Stack", return_value=self.stack), redirect_stdout(io.StringIO()) as output:
             vps_ports.main(["add", "24443/tcp"])
