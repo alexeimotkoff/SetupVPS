@@ -12,7 +12,7 @@ from string import Formatter
 from unittest.mock import patch
 
 from setupvps.server import provision, setup_i18n, vps_client, vps_desktop
-from tests.test_downloads import unix_tool
+from tests.provisioning.test_downloads import unix_tool
 
 
 class LanguageTests(unittest.TestCase):

@@ -9,8 +9,8 @@ from urllib.parse import unquote
 from setupvps.server import vps_delete
 from setupvps.server import vps_ports
 from setupvps.server.panel_api import PanelRejected
-from tests import test_desktop_remote
-from tests.test_vps_client import PanelFixture
+from . import test_desktop_remote
+from .test_vps_client import PanelFixture
 
 
 TARGET = dict(inbound_id=5, port=24443, tag="setupvps-trojan-24443-fixture",
