@@ -140,6 +140,29 @@ class DesktopBackendTests(unittest.TestCase):
                 listener.shutdown()
                 thread.join(2)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
+    def test_connect_protects_legacy_before_any_ssh_and_keeps_offline_reads_available(self):
+        path = self.store / "demo.state"
+        original = json.dumps(self.state).encode()
+        path.write_bytes(original)
+        self.assertEqual(self.backend.profile("demo")["installation"], self.state["installation"])
+        self.assertEqual(path.read_bytes(), original)
+        def locked(*_):
+            with self.assertRaises(BlockingIOError), profiles.alias_lock(self.store, "demo"):
+                self.fail("Legacy migration must hold the alias lock")
+            raise ValueError("Secret Service locked")
+
+        with patch.object(profiles, "_secret_tool", side_effect=locked), \
+                patch.object(self.backend, "_connection") as ssh, self.assertRaisesRegex(ValueError, "Secret Service"):
+            self.backend.connect("demo", lambda _: None, expected_installation=self.state["installation"])
+        self.assertEqual(path.read_bytes(), original)
+        ssh.assert_not_called()
+        with patch.object(self.backend, "_connection", side_effect=ValueError("fixture SSH stop")):
+            with self.assertRaisesRegex(ValueError, "fixture SSH stop"):
+                self.backend.connect("demo", lambda _: None, expected_installation=self.state["installation"])
+        self.assertTrue(path.read_bytes().startswith(profiles.LINUX_PROFILE_HEADER))
+        self.assertEqual(profiles.read_state(path), self.state)
+
     def test_profiles_and_credentials_work_offline_and_isolate_corrupt_state(self):
         (self.store / "broken.state").write_bytes(b"damaged")
         (self.sshdir / "config").write_text("Host unrelated\n  HostName other.example\n")

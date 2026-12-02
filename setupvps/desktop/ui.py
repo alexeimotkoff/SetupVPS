@@ -771,6 +771,7 @@ class MainWindow(QMainWindow):
         self.closing_backend = False
         self.closed = False
         self.page = None
+        self.profile_states = {}
         self.setWindowTitle("SetupVPS")
         self.resize(1050, 690)
         self.setMinimumSize(730, 480)
@@ -896,16 +897,12 @@ class MainWindow(QMainWindow):
         current = self.profiles.currentItem()
         alias = current.data(Qt.ItemDataRole.UserRole)["alias"] if current is not None else None
         rows = [self.profiles.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.profiles.count())]
-        try:
-            # Keep the displayed list and selection. Only a failed read needs a new, localized error.
-            if any(row.get("error") for row in rows):
-                refreshed = {row["alias"]: row for row in self.backend.profiles()}
-                rows = [refreshed.get(row["alias"], row) if row.get("error") else row for row in rows]
-            item = self.sidebar_profiles(alias, rows=rows, select_first=current is not None)
-        except Exception as error:
-            self.notice(str(error), True)
-            return
-        if not isinstance(page, (InstallForm, ProfilePage, InstallProgress)):
+        item = self.sidebar_profiles(alias, rows=rows, select_first=current is not None)
+        preserve_page = isinstance(page, (InstallForm, ProfilePage, InstallProgress))
+        if any(row.get("error") for row in rows):
+            # Read error messages again in the selected language without disturbing an open form or session.
+            self.reload_profiles(preferred=alias, preserve_page=preserve_page, select_first=current is not None)
+        elif not preserve_page:
             self.select_profile(item)
         self.scroll.verticalScrollBar().setValue(scroll_position)
 
@@ -1001,9 +998,7 @@ class MainWindow(QMainWindow):
         self.scroll.verticalScrollBar().setValue(0)
         self.notice()
 
-    def sidebar_profiles(self, preferred=None, *, rows=None, select_first=True):
-        if rows is None:
-            rows = self.backend.profiles()
+    def sidebar_profiles(self, preferred, *, rows, select_first=True):
         with QSignalBlocker(self.profiles):
             self.profiles.clear()
             index = -1
@@ -1032,22 +1027,29 @@ class MainWindow(QMainWindow):
                 self.profiles.setCurrentRow(max(0, index))
         return self.profiles.currentItem()
 
-    def reload_profiles(self, checked=False, preferred=None):
-        if self.busy:
-            return
+    def reload_profiles(self, checked=False, preferred=None, *, preserve_page=False, select_first=True, after=None):
         current = self.profiles.currentItem()
         if preferred is None and current is not None:
             preferred = current.data(Qt.ItemDataRole.UserRole)["alias"]
-        try:
-            item = self.sidebar_profiles(preferred)
-        except Exception as error:
-            self.new_wizard()
+
+        def loaded(snapshot):
+            rows, self.profile_states = snapshot
+            item = self.sidebar_profiles(preferred, rows=rows, select_first=select_first)
+            if not preserve_page:
+                if item is None:
+                    self.new_wizard()
+                else:
+                    self.select_profile(item)
+            if after is not None:
+                after()
+
+        def failed(error):
+            if not preserve_page:
+                self.new_wizard()
             self.notice(str(error), True)
-            return
-        if item is None:
-            self.new_wizard()
-        else:
-            self.select_profile(item)
+
+        self.run_task(tr("Чтение локальных профилей", "Reading local profiles"),
+                      lambda _: self.backend.profile_snapshot(), loaded, failed)
 
     def select_profile(self, item):
         if item is None or self.busy:
@@ -1056,7 +1058,7 @@ class MainWindow(QMainWindow):
         try:
             if summary.get("error"):
                 raise ValueError(summary["error"])
-            state = self.backend.profile(summary["alias"])
+            state = self.profile_states[summary["alias"]]
             page = ProfilePage(self, state)
             self.replace(page)
             if page.ready and self.backend.is_connected(state["alias"], state.get("installation"),
@@ -1089,13 +1091,7 @@ class MainWindow(QMainWindow):
         summary = index.data(Qt.ItemDataRole.UserRole)
         if self.busy or not summary or not summary.get("verified"):
             return
-        try:
-            state = self.backend.profile(summary["alias"])
-        except Exception as error:
-            self.notice(str(error), True)
-            return
-        if not state.get("verified"):
-            return
+        state = self.profile_states[summary["alias"]]
 
         def connect():
             if self.busy or not index.isValid():
@@ -1258,19 +1254,15 @@ class MainWindow(QMainWindow):
 
         def completed(_):
             page.complete()
-            self.reload_profiles(preferred=alias)
-            self.notice(tr(
+            self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
                 "Установка завершена. Данные для входа сохранены на этом ПК.",
                 "Installation complete. Your login details are saved on this PC."
-            ))
+            )))
 
         def failed(error):
             page.interrupt(error)
             self.notice()
-            try:
-                self.sidebar_profiles(alias)
-            except Exception as load_error:
-                self.notice(str(load_error), True)
+            self.reload_profiles(preferred=alias, preserve_page=True)
 
         self.run_task(tr("Подготовка установки", "Preparing installation"),
                       lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
@@ -1285,9 +1277,10 @@ class MainWindow(QMainWindow):
         alias = state["alias"]
 
         def retry():
-            self.reload_profiles(preferred=alias)
-            if isinstance(self.page, ProfilePage) and self.page.state["alias"] == alias:
-                self.choose_applications(self.page.state)
+            def choose():
+                if isinstance(self.page, ProfilePage) and self.page.state["alias"] == alias:
+                    self.choose_applications(self.page.state)
+            self.reload_profiles(preferred=alias, after=choose)
 
         page = InstallProgress(alias, state["host"], lambda: self.open_log(alias), app_ids=requested,
                                description=state.get("description"), adding=True, on_retry=retry)
@@ -1295,8 +1288,9 @@ class MainWindow(QMainWindow):
 
         def completed(_):
             page.complete()
-            self.reload_profiles(preferred=alias)
-            self.notice(tr("Приложения установлены.", "Applications installed."))
+            self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
+                "Приложения установлены.", "Applications installed."
+            )))
 
         def failed(error):
             page.interrupt(error)
@@ -1309,15 +1303,17 @@ class MainWindow(QMainWindow):
                       report_result=lambda success: self.report_install_result(state, success, added_apps=requested))
 
     def retry_install(self, alias, draft):
-        for i in range(self.profiles.count()):
-            row = self.profiles.item(i).data(Qt.ItemDataRole.UserRole)
-            if row["alias"].casefold() == alias.casefold():
-                try:
-                    self.wizard(self.backend.profile(row["alias"]), draft)
-                except Exception as error:
-                    self.notice(str(error), True)
-                return
-        self.wizard(draft=draft)
+        def resume():
+            item = self.profiles.currentItem()
+            row = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if row and row["alias"].casefold() == alias.casefold():
+                if row.get("error"):
+                    self.notice(row["error"], True)
+                else:
+                    self.wizard(self.profile_states[row["alias"]], draft)
+            else:
+                self.wizard(draft=draft)
+        self.reload_profiles(preferred=alias, preserve_page=True, select_first=False, after=resume)
 
     def open_log(self, alias):
         try:
@@ -1329,7 +1325,9 @@ class MainWindow(QMainWindow):
         if not self.page.connected:
             return
         alias = self.page.state["alias"]
-        self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"), lambda _: self.backend.open_console(alias),
+        installation = self.page.state.get("installation")
+        self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"),
+                      lambda _: self.backend.open_console(alias, expected_installation=installation),
                       lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_alias=alias)
 
     def open_panel(self):
@@ -1423,7 +1421,6 @@ class MainWindow(QMainWindow):
         dialog.setEscapeButton(cancel)
 
         def removed(archive):
-            self.reload_profiles()
             message = tr(
                 "Профиль «{alias}» удалён с этого ПК. {reminder}",
                 "Profile “{alias}” was removed from this PC. {reminder}"
@@ -1433,11 +1430,10 @@ class MainWindow(QMainWindow):
                     "\nАрхив локального отката — {archive}",
                     "\nLocal rollback archive — {archive}"
                 ).format(archive=archive)
-            self.notice(message)
+            self.reload_profiles(after=lambda: self.notice(message))
 
         def failed(error):
-            self.reload_profiles(preferred=alias)
-            self.notice(str(error), True)
+            self.reload_profiles(preferred=alias, after=lambda: self.notice(str(error), True))
 
         def chosen(control):
             if control == remove:

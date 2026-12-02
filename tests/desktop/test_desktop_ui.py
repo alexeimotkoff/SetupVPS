@@ -1,7 +1,9 @@
+import copy
 import base64
 from contextlib import contextmanager
 import importlib.util
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -13,7 +15,7 @@ from unittest.mock import patch
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
 if QT_AVAILABLE:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QBuffer, QCoreApplication, QEvent, QIODevice, QSettings, Qt
+    from PySide6.QtCore import QBuffer, QCoreApplication, QEvent, QIODevice, QSettings, Qt, QTimer
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
@@ -46,11 +48,9 @@ class OfflineBackend:
         self.connections = []
         self.disconnections = []
 
-    def profiles(self):
-        return list(self.states.values())
-
-    def profile(self, alias):
-        return self.states[alias].copy()
+    def profile_snapshot(self):
+        states = copy.deepcopy(self.states)
+        return list(states.values()), states
 
     def credentials(self, profile):
         return [("Логин", profile["username"], False), ("Пароль", "fake secret", True)]
@@ -170,7 +170,7 @@ class DesktopUiTests(unittest.TestCase):
         self.backend.qr = base64.b64encode(bytes(data.data())).decode("ascii")
         self.window = MainWindow(self.backend)
         self.window.show()
-        self.app.processEvents()
+        self.until(lambda: not self.window.busy)
 
     def tearDown(self):
         self.backend.release.set()
@@ -202,6 +202,51 @@ class DesktopUiTests(unittest.TestCase):
         self.button(self.window, "connectVps")
         self.until(lambda: self.window.job is None)
         self.assertEqual(self.backend.network, [("demo", "snapshot", {})])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
+    def test_slow_keyring_keeps_startup_and_refresh_responsive_and_selection_offline(self):
+        from setupvps import profiles
+        from setupvps.desktop.backend import DesktopBackend
+        from setupvps.desktop.ui import MainWindow
+        from tests.profile_store import use_test_keyring
+
+        use_test_keyring(self)
+        with tempfile.TemporaryDirectory() as directory:
+            backend = DesktopBackend(directory)
+            backend.store.mkdir()
+            for alias, state in self.backend.states.items():
+                profiles.save_state(backend.store / (alias + ".state"), dict(state, installation="fixture"))
+            lookup = profiles._secret_tool
+            released = threading.Event()
+            blocked_ui = []
+
+            def slow_lookup(*args):
+                if not released.wait(1):
+                    blocked_ui.append(True)
+                return lookup(*args)
+
+            with patch.object(profiles, "_secret_tool", side_effect=slow_lookup) as keyring:
+                QTimer.singleShot(50, released.set)
+                window = MainWindow(backend)
+                try:
+                    window.show()
+                    self.until(lambda: not window.busy)
+                    self.assertEqual(window.page.state["alias"], "demo")
+                    released.clear()
+                    QTimer.singleShot(50, released.set)
+                    window.reload_profiles(preferred="paused")
+                    self.until(lambda: not window.busy)
+                    self.assertEqual(window.page.state["alias"], "paused")
+                    reads = keyring.call_count
+                    window.profiles.setCurrentRow(0)
+                    self.assertEqual(window.page.state["alias"], "demo")
+                    self.assertEqual(keyring.call_count, reads)
+                    self.assertFalse(blocked_ui, "A Secret Service lookup blocked the Qt timer")
+                finally:
+                    released.set()
+                    window.close()
+                    self.until(lambda: window.closed and not window.busy)
+                    window.deleteLater()
 
     def test_header_icons_group_refresh_disconnect_and_delete_in_both_connection_states(self):
         page = self.window.page
@@ -382,6 +427,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_connect_uses_the_installation_shown_on_the_card(self):
         self.backend.states["demo"]["installation"] = "first"
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.backend.states["demo"]["installation"] = "replacement"
         self.button(self.window.page, "connectVps")
         self.until(lambda: not self.window.busy)
@@ -392,6 +438,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_description_is_the_title_and_the_alias_is_the_smaller_subtitle(self):
         self.backend.states["demo"]["description"] = "Офис в Омске"
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         page = self.window.page
         self.assertEqual(page.findChild(QLabel, "profileTitle").text(), "Офис в Омске")
         self.assertEqual(page.findChild(QLabel, "profileAlias").text(), "demo")
@@ -430,6 +477,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_finished_profile_displays_speedtest_warning_outside_credentials(self):
         self.backend.states["demo"]["speedtest_status"] = "failed"
         self.window.reload_profiles(preferred="demo")
+        self.until(lambda: not self.window.busy)
         page = self.window.page
         warnings = [label for label in page.findChildren(QLabel) if "Ookla Speedtest" in label.text()]
         self.assertEqual(len(warnings), 1)
@@ -439,6 +487,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_legacy_profile_keeps_delete_and_copy_visible_alongside_its_recovery_action(self):
         del self.backend.states["demo"]["panel_path"]
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         page = self.window.page
         page.tabs.setCurrentWidget(page.credentials_page)
         self.app.processEvents()
@@ -473,6 +522,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_context_menu_connects_to_the_clicked_vps(self):
         self.backend.states["paused"]["verified"] = True
         self.window.reload_profiles(preferred="demo")
+        self.until(lambda: not self.window.busy)
         menu = self.open_profile_context(1)
         self.assertIsNotNone(menu)
         self.assertFalse(self.backend.network)
@@ -488,6 +538,7 @@ class DesktopUiTests(unittest.TestCase):
         self.backend.states["paused"]["verified"] = True
         self.backend.sessions.add("paused")
         self.window.reload_profiles(preferred="demo")
+        self.until(lambda: not self.window.busy)
         menu = self.open_profile_context(1)
         self.assertIsNotNone(menu)
         connect, remove = menu.actions()
@@ -550,6 +601,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_long_offline_receipt_scrolls_inside_the_tab_at_laptop_window_size(self):
         self.backend.credentials = lambda _: [(f"Поле {i}", "значение", bool(i % 2)) for i in range(24)]
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.window.resize(800, 540)
         page = self.window.page
         page.tabs.setCurrentWidget(page.credentials_page)
@@ -878,6 +930,7 @@ class DesktopUiTests(unittest.TestCase):
     def test_refresh_icon_sits_beside_the_profile_heading(self):
         self.backend.states["demo"]["description"] = "Омск"
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.load_snapshot()
         page = self.window.page
         title = page.findChild(QLabel, "profileTitle")
@@ -937,7 +990,7 @@ class DesktopUiTests(unittest.TestCase):
             calls.append((action, alias, threading.get_ident()))
             self.backend.release.wait(4)
 
-        self.backend.open_console = lambda alias: record("console", alias)
+        self.backend.open_console = lambda alias, **_: record("console", alias)
         self.backend.open_panel = lambda alias: record("panel", alias)
 
         self.load_snapshot()
@@ -1248,6 +1301,7 @@ class DesktopUiTests(unittest.TestCase):
         state.update(apps=[], base_verified=True, description="Резерв")
         state.pop("panel_path")
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         page = self.window.page
         for name in ("openPanel", "createTrojan", "resumeInstall"):
             self.assertIsNone(page.findChild(QPushButton, name))
@@ -1322,6 +1376,7 @@ class DesktopUiTests(unittest.TestCase):
                      app_settings={"3x-ui": {"vpn_port": 24443}}, panel_path="/pending/",
                      add_apps_apt_security_mirror=True)
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.assertIsNone(self.window.page.findChild(QPushButton, "openPanel"))
         self.button(self.window.page, "addApplications")
         dialog = self.app.activeModalWidget()
@@ -1337,6 +1392,7 @@ class DesktopUiTests(unittest.TestCase):
         state.update(apps=["3x-ui"], app_status={"3x-ui": "pending"}, base_verified=True,
                      app_settings={"3x-ui": {"panel_path": "/saved/"}}, panel_path="/saved/")
         self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.button(self.window.page, "addApplications")
         dialog = self.app.activeModalWidget()
         dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port").setValue(24443)
@@ -1353,6 +1409,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertIn("Port is already in use", self.window.page.history.toPlainText())
 
         self.button(self.window, "retryInstall")
+        self.until(lambda: self.app.activeModalWidget() is not None)
         dialog = self.app.activeModalWidget()
         port = dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port")
         self.assertTrue(port.isEnabled())
@@ -1567,6 +1624,9 @@ class DesktopUiTests(unittest.TestCase):
     def test_interrupted_install_resumes_saved_settings_without_provider_after_ssh_switch(self):
         self.backend.states["paused"]["speedtest"] = True
         self.backend.states["paused"]["description"] = "Резерв"
+        self.backend.states["paused"]["installation"] = "fixture-installation"
+        self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.window.profiles.setCurrentRow(1)
         self.button(self.window, "resumeInstall")
         wizard = self.window.page
@@ -1584,6 +1644,7 @@ class DesktopUiTests(unittest.TestCase):
         self.button(wizard, "startInstall")
         self.until(lambda: self.window.job is None)
         self.assertTrue(self.backend.installed["resume"])
+        self.assertEqual(self.backend.installed["expected_installation"], "fixture-installation")
         self.assertIs(self.backend.installed["speedtest"], False)
         self.assertNotIn("apt_security_mirror", self.backend.installed)
         self.assertEqual(self.backend.installed["vpn_port"], 21000)
@@ -1592,6 +1653,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(self.backend.log_alias, "paused")
         self.backend.failure = None
         self.button(self.window, "retryInstall")
+        self.until(lambda: not self.window.busy)
         self.assertEqual(self.window.page.host.text(), "198.51.100.10")
 
     def test_close_waits_for_inflight_work_without_destroying_thread(self):
@@ -1609,6 +1671,8 @@ class DesktopUiTests(unittest.TestCase):
         self.backend.states["paused"]["desktop"].update(
             auth="key", bootstrap_key="former.key", remember=True, bootstrap_key_passphrase="remembered"
         )
+        self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
         self.window.profiles.setCurrentRow(1)
         self.button(self.window, "resumeInstall")
         wizard = self.window.page

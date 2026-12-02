@@ -754,7 +754,8 @@ def install(args, log):
                 "SSH alias {} is already in use. Choose another name.",
             ).format(alias))
         if statepath.exists():
-            state = profiles.read_state(statepath, protect_legacy=True)
+            state = profiles.read_state(statepath, protect_legacy=True,
+                                        expected_installation=getattr(args, "expected_installation", None))
             if requested_apps is not None and requested_apps != planned_apps(state):
                 raise ValueError(tr(
                     "Эта установка использует сохранённый список приложений. Для расширения готового VPS "

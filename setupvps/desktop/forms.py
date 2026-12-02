@@ -470,6 +470,7 @@ class InstallForm(QWidget):
             "key_passphrase": self.key_phrase.text(), "apps": selected, "app_settings": options,
             **options.get("3x-ui", {}), "speedtest": self.speedtest.isChecked(),
             "remember": self.remember.isChecked(), "resume": self.resume,
+            "expected_installation": self.profile.get("installation"),
         })
 
 

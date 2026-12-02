@@ -365,7 +365,7 @@ def run_install(settings, progress, *, on_phase=None):
                                                           "bootstrap_user", "bootstrap_key", "vpn_port", "panel_path",
                                                           "speedtest", "resume", "apps",
                                                           "app_settings")},
-                               desktop=desktop)
+                               expected_installation=settings.get("expected_installation"), desktop=desktop)
         try:
             installer.install(args, log)
         except Exception as exc:

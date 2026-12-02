@@ -44,7 +44,7 @@ class DesktopLanguageTests(unittest.TestCase):
 
         window = MainWindow(OfflineBackend())
         window.show()
-        self.app.processEvents()
+        self.until(lambda: not window.busy)
 
         def close():
             window.close()
@@ -173,6 +173,7 @@ class DesktopLanguageTests(unittest.TestCase):
             ports={"ssh": 50122, "inbound": 24443, "panel": 19999, "local": 23333},
             desktop={"bootstrap_password": "Пароль", "bootstrap_key_passphrase": "Фраза"})
         window.reload_profiles()
+        self.until(lambda: not window.busy)
         self.choose(window, "ru")
         window.page.tabs.setCurrentWidget(window.page.credentials_page)
         self.choose(window, "en")

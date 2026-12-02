@@ -279,6 +279,16 @@ class DesktopInstallTests(unittest.TestCase):
         key.assert_not_called()
         remote.assert_not_called()
 
+    def test_stale_resume_form_preserves_replacement_profile_and_skips_ssh(self):
+        self.bootstrap_attempt(self.settings)
+        previous = self.state_path.read_bytes()
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(installer, "provision", side_effect=AssertionError("unexpected SSH attempt")), \
+                patch.dict(os.environ, SETUPVPS_LANGUAGE="en"), self.assertRaisesRegex(ValueError, "installation"):
+            self.desktop.run_install(dict(self.settings, resume=True, expected_installation="previous"), lambda _: None)
+        self.assertEqual(self.state_path.read_bytes(), previous)
+
     def test_stale_new_install_form_cannot_overwrite_an_existing_profile(self):
         self.bootstrap_attempt(self.settings)
         previous = self.state_path.read_bytes()

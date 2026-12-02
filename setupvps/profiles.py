@@ -267,7 +267,7 @@ def save_state(path, data):
     atomic(path, raw)
 
 
-def read_state(path, *, protect_legacy=False):
+def read_state(path, *, protect_legacy=False, expected_installation=None):
     """Callers migrating plaintext must hold the alias lock for the entire read and save."""
     raw = path.read_bytes()
     legacy_linux = False
@@ -316,6 +316,11 @@ def read_state(path, *, protect_legacy=False):
         state["user_password"] = state.pop(names[0])
     if "username" in state:
         validate_username(state["username"])
+    if expected_installation is not None and state.get("installation") != expected_installation:
+        raise ValueError(tr(
+            "Для этого алиаса уже сохранена другая установка.",
+            "Another installation is already saved under this alias.",
+        ))
     if legacy_linux and protect_legacy:
         save_state(path, state)
     return state
