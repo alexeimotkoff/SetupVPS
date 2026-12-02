@@ -6,6 +6,7 @@ import logging
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from setupvps import installer, openssh, profiles, server
 from setupvps.log import RunLog
+from tests.profile_store import use_test_keyring
 
 
 class DesktopProgressTests(unittest.TestCase):
@@ -79,9 +81,10 @@ class DesktopProgressTests(unittest.TestCase):
                               command[-1])
 
 
-@unittest.skipUnless(os.name == "nt", "Нужны Windows DPAPI и OpenSSH")
+@unittest.skipUnless(os.name == "nt" or sys.platform == "linux", "Requires desktop OpenSSH")
 class DesktopInstallTests(unittest.TestCase):
     def setUp(self):
+        use_test_keyring(self)
         from setupvps.desktop import install as desktop_install
         self.desktop = desktop_install
         temporary = tempfile.TemporaryDirectory(prefix="setupvps desktop ")
@@ -158,7 +161,8 @@ class DesktopInstallTests(unittest.TestCase):
         self.assertIs(first.get("strict_ssh"), True)
         self.assertEqual(first["desktop"]["initial_port"], 2222)
         self.assertEqual(first["desktop"]["bootstrap_password"], secret)
-        self.assertTrue(self.state_path.read_bytes().startswith(b"DPAPI\n"))
+        header = b"DPAPI\n" if os.name == "nt" else b"SETUPVPS-FERNET-1\n"
+        self.assertTrue(self.state_path.read_bytes().startswith(header))
         self.assertNotIn(secret.encode(), self.state_path.read_bytes())
         local_key = self.home / ".ssh" / profiles.identity_relative("demo", first)
         original = local_key.read_bytes()
@@ -195,14 +199,85 @@ class DesktopInstallTests(unittest.TestCase):
         self.assertIn(str(key), command)
         self.assertNotIn(phrase, repr(env))
         self.assertNotIn(self.settings["bootstrap_password"], repr(env))
-        def ask(prompt):
-            return subprocess.run([env["SSH_ASKPASS"], prompt], env=env, stdin=subprocess.DEVNULL,
-                                  capture_output=True, timeout=10)
-        self.assertEqual(ask("Enter passphrase for key '" + str(key) + "': ").stdout.strip(), phrase.encode())
-        for prompt in ("cloud@192.0.2.18's password: ", "Are you sure you want to continue connecting?"):
-            reply = ask(prompt)
-            self.assertNotEqual(reply.returncode, 0)
-            self.assertEqual(reply.stdout, b"")
+        with self.desktop._askpass("key", key, phrase) as env:
+            def ask(prompt):
+                return subprocess.run([env["SSH_ASKPASS"], prompt], env=env, stdin=subprocess.DEVNULL,
+                                      capture_output=True, timeout=10)
+            self.assertEqual(ask("Enter passphrase for key '" + str(key) + "': ").stdout.strip(), phrase.encode())
+            for prompt in ("cloud@192.0.2.18's password: ", "Are you sure you want to continue connecting?"):
+                reply = ask(prompt)
+                self.assertNotEqual(reply.returncode, 0)
+                self.assertEqual(reply.stdout, b"")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux IPC")
+    def test_linux_helper_declines_unrelated_prompts_and_dies_with_its_context(self):
+        secret = "local-fixture-phrase"
+        with self.assertRaisesRegex(RuntimeError, "fixture"):
+            with self.desktop._askpass("password", "operator@127.0.0.1", secret) as live:
+                env = live.copy()
+                endpoint = Path(env["SETUPVPS_ASKPASS_SOCKET"])
+                self.assertTrue(endpoint.is_socket())
+                self.assertEqual(endpoint.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(endpoint.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn(secret, repr(env))
+                self.assertNotIn("SETUPVPS_ASKPASS_DATA", env)
+                prompt = "operator@127.0.0.1's password: "
+                for request, flag, expected in ((prompt, "", secret.encode() + b"\n"),
+                                                (prompt, "confirm", b""),
+                                                ("root@127.0.0.1's password: ", "", b""),
+                                                ("Enter passphrase for key 'other': ", "", b""),
+                                                ("Continue connecting (yes/no)?", "", b"")):
+                    command = [env["SSH_ASKPASS"], request]
+                    reply = subprocess.run(command, env=dict(env, SSH_ASKPASS_PROMPT=flag),
+                                           capture_output=True, timeout=5)
+                    self.assertEqual(reply.stdout, expected)
+                    self.assertEqual(reply.returncode == 0, bool(expected))
+                raise RuntimeError("fixture")
+        self.assertFalse(endpoint.parent.exists())
+        late = subprocess.run([env["SSH_ASKPASS"], prompt], env=env, capture_output=True, timeout=5)
+        self.assertNotEqual(late.returncode, 0)
+        self.assertEqual(late.stdout, b"")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux session ssh-agent")
+    def test_unlock_uses_real_session_agent_and_handles_wrong_and_empty_phrases(self):
+        address = str(self.home / "agent.sock")
+        with subprocess.Popen(["ssh-agent", "-D", "-a", address], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as agent:
+            try:
+                with patch.dict(os.environ, SSH_AUTH_SOCK=address, SETUPVPS_LANGUAGE="en"):
+                    for _ in range(100):
+                        if openssh.ensure_agent():
+                            break
+                        threading.Event().wait(0.03)
+                    self.assertTrue(openssh.ensure_agent())
+                    key = self.home / "managed key"
+                    self.desktop.generate_key(key, "fixture passphrase")
+                    public = Path(str(key) + ".pub").read_text()
+                    state = {"key": public, "desktop": {"key_passphrase": "wrong phrase"}}
+                    with self.assertRaises(self.desktop.KeyUnlockRequired):
+                        self.desktop.unlock_profile(state, key)
+                    self.desktop.unlock_profile(state, key, passphrase="fixture passphrase")
+                    self.desktop.unlock_profile(state, key)
+                with patch.dict(os.environ, SSH_AUTH_SOCK=address + ".missing", SETUPVPS_LANGUAGE="en"):
+                    with self.assertRaisesRegex(ValueError, "SSH_AUTH_SOCK"):
+                        self.desktop.unlock_profile(state, key, passphrase="fixture passphrase")
+                    plain = self.home / "unprotected"
+                    self.desktop.generate_key(plain, "")
+                    self.desktop.unlock_profile({"key": Path(str(plain) + ".pub").read_text()}, plain)
+            finally:
+                agent.terminate()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
+    def test_locked_keyring_stops_install_before_key_generation_and_provisioning(self):
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(profiles, "_secret_tool", side_effect=ValueError("Secret Service locked")), \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key") as key, patch.object(installer, "provision") as remote:
+            with self.assertRaisesRegex(ValueError, "Secret Service"):
+                self.desktop.run_install(self.settings, lambda _: None)
+        self.assertFalse(self.state_path.exists())
+        key.assert_not_called()
+        remote.assert_not_called()
 
     def test_stale_new_install_form_cannot_overwrite_an_existing_profile(self):
         self.bootstrap_attempt(self.settings)
@@ -265,7 +340,7 @@ class DesktopInstallTests(unittest.TestCase):
                 self.desktop.unlock_profile(state, key, passphrase="другая неверная фраза")
             self.assertNotIsInstance(wrong.exception, self.desktop.KeyUnlockRequired)
             service.return_value = False
-            with self.assertRaisesRegex(ValueError, "службу") as offline:
+            with self.assertRaisesRegex(ValueError, "ssh-agent") as offline:
                 self.desktop.unlock_profile(state, key)
             self.assertNotIsInstance(offline.exception, self.desktop.KeyUnlockRequired)
             service.return_value = True
