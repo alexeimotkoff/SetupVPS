@@ -38,7 +38,7 @@ All profiles support SSH and offline login details. 3x-ui adds panel access, cli
 
 **Remember passwords and passphrases on this PC** saves the provider password or its key's passphrase and the new SSH key's passphrase for this profile. Windows encrypts them for the current Windows account. This lets the wizard fill them in when resuming. The profile always saves the generated OS user and root passwords. Installing 3x-ui adds panel and database login details. If you change a password on the server yourself, the profile still shows the saved value.
 
-The globe beside the theme button switches between English, Russian and the Windows display language. With that default, Russian Windows uses Russian and all other languages use English. The theme button offers system, light and dark modes. While setup runs, scroll up to read earlier output or return to the bottom to follow it. On supported systems you can receive a notification when setup finishes.
+The globe beside the theme button switches between English, Russian and the Windows display language. With that default, Russian Windows uses Russian and all other languages use English. The theme button offers system, light and dark modes. While setup runs, scroll up to read earlier output or return to the bottom to follow it. SetupVPS sends a Windows notification after VPS setup and after installing applications from a server profile.
 
 ### Run or build the app from source
 

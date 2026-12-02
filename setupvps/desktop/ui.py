@@ -959,6 +959,27 @@ class MainWindow(QMainWindow):
             # Windows notification availability is independent of the installation result.
             return
 
+    def report_install_result(self, profile, success, *, added_apps=None):
+        name = alias = profile["alias"]
+        description = profile.get("description")
+        if description and description != alias:
+            name = tr("«{description}» ({alias})", "“{description}” ({alias})").format(
+                description=description, alias=alias)
+
+        if not success:
+            title = (tr("Настройка VPS прервана", "VPS setup interrupted") if added_apps is None
+                     else tr("Установка приложений прервана", "Application installation interrupted"))
+            text = tr("Сервер {name}. Подробности в журнале установки.",
+                      "Server {name}. See the installation log for details.").format(name=name)
+        elif added_apps is None:
+            title = tr("Настройка VPS завершена", "VPS setup complete")
+            text = tr("Сервер {name} готов к подключению.", "Server {name} is ready to connect.").format(name=name)
+        else:
+            title = tr("Приложения установлены", "Applications installed")
+            app_names = ", ".join(applications.APPLICATIONS[app_id].name for app_id in added_apps)
+            text = tr("Сервер {name} · {apps}", "Server {name} · {apps}").format(name=name, apps=app_names)
+        self.show_system_message(title, text)
+
     @Slot()
     def open_from_notification(self):
         if self.closing_after_job:
@@ -1140,6 +1161,10 @@ class MainWindow(QMainWindow):
         self.job = None
         job.deleteLater()
         try:
+            if (job.unlock_alias and isinstance(job.error, KeyUnlockRequired)
+                    and not self.closing_after_job and not job.cancelled):
+                self.ask_unlock(job.unlock_alias, job.title, job.work, job.success, job.failure, job.report_result)
+                return
             if job.report_result is not None and not job.cancelled:
                 job.report_result(job.error is None)
             if self.closing_after_job and not self.closing_backend:
@@ -1151,8 +1176,6 @@ class MainWindow(QMainWindow):
                 self.notice()
                 if job.success is not None:
                     job.success(job.value)
-            elif job.unlock_alias and isinstance(job.error, KeyUnlockRequired):
-                self.ask_unlock(job.unlock_alias, job.title, job.work, job.success, job.failure)
             elif job.failure is not None:
                 job.failure(job.error)
             else:
@@ -1167,7 +1190,7 @@ class MainWindow(QMainWindow):
             widget.accepted.connect(accepted)
         widget.open()
 
-    def ask_unlock(self, alias, title, work, success, failure):
+    def ask_unlock(self, alias, title, work, success, failure, report_result=None):
         form = FormDialog(self, tr("Разблокировать SSH-ключ", "Unlock SSH key"))
         form.body.addWidget(label(tr(
             "Введите кодовую фразу ключа профиля {alias}.",
@@ -1186,11 +1209,17 @@ class MainWindow(QMainWindow):
 
         def unlock():
             secret = phrase.text()
+
+            def report_unlock_failure(unlocked):
+                if not unlocked and report_result is not None:
+                    report_result(False)
+
             self.run_task(tr(
                 "Разблокировка SSH-ключа",
                 "Unlocking SSH key"
             ), lambda _: self.backend.unlock(alias, secret),
-                          lambda _: self.run_task(title, work, success, failure, alias), failure, alias)
+                          lambda _: self.run_task(title, work, success, failure, alias, report_result=report_result),
+                          failure, alias, report_result=report_unlock_failure)
 
         def cancelled():
             if self.snapshot_cancel is not None and isinstance(self.page, ProfilePage):
@@ -1226,29 +1255,6 @@ class MainWindow(QMainWindow):
                                description=settings.get("description"), app_ids=applications.planned_apps(settings),
                                on_retry=lambda: self.retry_install(alias, draft))
         self.replace(page)
-        description = settings.get("description")
-        name = alias
-        if description and description != alias:
-            name = tr("«{description}» ({alias})", "“{description}” ({alias})").format(
-                description=description, alias=alias)
-
-        def report_result(success):
-            if success:
-                self.show_system_message(tr(
-                    "Настройка VPS завершена",
-                    "VPS setup complete"
-                ), tr(
-                    "Сервер {name} готов к подключению.",
-                    "Server {name} is ready to connect."
-                ).format(name=name))
-            else:
-                self.show_system_message(tr(
-                    "Настройка VPS прервана",
-                    "VPS setup interrupted"
-                ), tr(
-                    "Сервер {name}. Подробности в журнале установки.",
-                    "Server {name}. See the installation log for details."
-                ).format(name=name))
 
         def completed(_):
             page.complete()
@@ -1269,7 +1275,7 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Подготовка установки", "Preparing installation"),
                       lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
                       completed, failed,
-                      report_result=report_result)
+                      report_result=lambda success: self.report_install_result(settings, success))
 
     def choose_applications(self, state):
         dialog = AddApplicationsDialog(self, state)
@@ -1299,7 +1305,8 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Установка приложений", "Installing applications"),
                       lambda progress: self.backend.add_applications(state, requested, options, progress,
                                                                      on_phase=page.phase_changed.emit),
-                      completed, failed, unlock_alias=alias)
+                      completed, failed, unlock_alias=alias,
+                      report_result=lambda success: self.report_install_result(state, success, added_apps=requested))
 
     def retry_install(self, alias, draft):
         for i in range(self.profiles.count()):

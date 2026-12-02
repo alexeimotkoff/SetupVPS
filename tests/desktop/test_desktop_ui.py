@@ -1245,7 +1245,7 @@ class DesktopUiTests(unittest.TestCase):
 
     def test_base_profile_connects_and_adds_apps_without_provider_settings(self):
         state = self.backend.states["demo"]
-        state.update(apps=[], base_verified=True)
+        state.update(apps=[], base_verified=True, description="Резерв")
         state.pop("panel_path")
         self.window.reload_profiles()
         page = self.window.page
@@ -1265,10 +1265,17 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(any("зеркал" in box.text().lower() for box in dialog.findChildren(QCheckBox)))
         dialog.findChild(QLineEdit, "setting-3x-ui-panel_path").setText("/added/")
         self.backend.release.clear()
-        self.button(dialog, "submit")
-        self.until(lambda: "3x-ui" in self.window.page.history.toPlainText())
-        self.backend.release.set()
-        self.until(lambda: self.window.job is None)
+        with self.notification_area() as send:
+            self.button(dialog, "submit")
+            self.until(lambda: "3x-ui" in self.window.page.history.toPlainText())
+            send.assert_not_called()
+            self.backend.release.set()
+            self.until(lambda: self.window.job is None)
+            send.assert_called_once()
+            title, body, _ = send.call_args.args
+            self.assertEqual(title, "Приложения установлены")
+            self.assertIn("«Резерв» (demo)", body)
+            self.assertIn("3x-ui", body)
         self.assertEqual(state["panel_path"], "/added/")
         self.assertIsNotNone(self.window.page.findChild(QPushButton, "openPanel"))
         self.button(self.window.page, "addApplications")
@@ -1333,9 +1340,16 @@ class DesktopUiTests(unittest.TestCase):
         self.button(self.window.page, "addApplications")
         dialog = self.app.activeModalWidget()
         dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port").setValue(24443)
-        with patch.object(self.backend, "add_applications", side_effect=ValueError("Port is already in use")):
+        with self.notification_area() as send, \
+                patch.object(self.backend, "add_applications", side_effect=ValueError("Port is already in use")):
             self.button(dialog, "submit")
             self.until(lambda: self.window.job is None)
+            send.assert_called_once()
+            title, body, _ = send.call_args.args
+            self.assertEqual(title, "Установка приложений прервана")
+            self.assertIn("demo", body)
+            self.assertIn("журнал", body)
+            self.assertNotIn("Port is already in use", body)
         self.assertIn("Port is already in use", self.window.page.history.toPlainText())
 
         self.button(self.window, "retryInstall")
@@ -1450,6 +1464,28 @@ class DesktopUiTests(unittest.TestCase):
             self.backend.release.set()
             self.until(lambda: self.window.closed)
             send.assert_called_once()
+
+    def test_app_install_notifies_after_unlock_and_completion_while_closing(self):
+        from setupvps.desktop.install import KeyUnlockRequired
+
+        state = self.backend.states["demo"]
+        state.update(apps=[], base_verified=True)
+        with self.notification_area() as send, patch.dict(os.environ, SETUPVPS_LANGUAGE="en"):
+            with patch.object(self.backend, "add_applications", side_effect=KeyUnlockRequired("Passphrase required")):
+                self.window.add_applications(state, ["3x-ui"], {"3x-ui": {"panel_path": "/added/"}})
+                self.until(lambda: self.app.activeModalWidget() is not None)
+            send.assert_not_called()
+            dialog = self.app.activeModalWidget()
+            dialog.findChild(QLineEdit).setText("test phrase")
+            self.backend.release.clear()
+            self.button(dialog, "submit")
+            self.until(lambda: self.window.page.indicator.value() > 0)
+            send.assert_not_called()
+            self.window.close()
+            self.backend.release.set()
+            self.until(lambda: self.window.closed)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[:2], ("Applications installed", "Server demo · 3x-ui"))
 
     def test_unavailable_notification_service_preserves_install_result(self):
         with self.notification_area() as send:
