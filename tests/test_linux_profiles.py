@@ -85,7 +85,8 @@ class LinuxProfileTests(unittest.TestCase):
         contents = self.path.read_bytes()
         original_keys = dict(keys)
         keys.clear()
-        for failure, saved in (("Secret Service", contents), ("damaged", contents[:-8])):
+        for failure, saved in (("Secret Service", contents), ("damaged", contents[:-8]),
+                               ("damaged", contents + b"$")):
             if saved != contents:
                 keys.update(original_keys)
                 self.path.write_bytes(saved)

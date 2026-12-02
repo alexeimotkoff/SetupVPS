@@ -226,7 +226,8 @@ def _profile_cipher(key_id):
 
 def _open_linux_profile(raw):
     key_id, separator, token = raw[len(LINUX_PROFILE_HEADER):].partition(b"\n")
-    if not separator or not re.fullmatch(rb"[0-9a-f]{32}", key_id):
+    # Older Fernet implementations ignore non-base64 bytes when decoding the token.
+    if not separator or not re.fullmatch(rb"[0-9a-f]{32}", key_id) or not re.fullmatch(rb"[A-Za-z0-9_-]+={0,2}", token):
         raise _damaged_profile()
     key_id, cipher = _profile_cipher(key_id.decode("ascii"))
     from cryptography.fernet import InvalidToken
