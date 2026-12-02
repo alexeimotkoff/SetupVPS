@@ -1,4 +1,4 @@
-"""Start the Windows desktop wizard from source or a PyInstaller executable."""
+"""Start the desktop wizard from source or a PyInstaller executable."""
 
 from setupvps.desktop import main
 
