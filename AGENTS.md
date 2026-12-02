@@ -29,7 +29,7 @@ SetupVPS provisions a fresh Ubuntu or Debian VPS from a Windows or Debian/Ubuntu
 
 For the Linux amd64 desktop, build the `.deb` on Debian 12 with `packaging/build-deb.sh VERSION`. The desktop CI installs the same package on Debian 12/13 and Ubuntu 24.04 and runs `packaging/check-installed.sh` with X11 and Wayland. Real Secret Service tests use a private D-Bus session and a disposable keyring. The OpenSSH authentication fixture listens on loopback.
 
-The Windows release checks run on **Windows 11 x64**. The build preceding the package reorganization passed the PySide6 UI tests and `SetupVPS.exe --self-test` on that platform.
+GitHub Actions runs the Windows desktop tests, builds `SetupVPS.exe` and runs its self-test on Windows Server 2022 x64. Manual release checks use **Windows 11 x64**. The build preceding the package reorganization passed the PySide6 UI tests and the packaged self-test on Windows 11.
 
 Run from the repository root. Install `requirements-desktop.txt` in a Python 3.10+ virtual environment for offscreen Qt tests.
 
