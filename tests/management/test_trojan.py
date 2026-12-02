@@ -15,8 +15,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from setupvps.server import provision
 from setupvps.server import vps_ports
 from setupvps.server import vps_trojan as trojan
-from tests.test_port_firewall import StackFixture
 from setupvps.server.vps_trojan import Server
+from tests.management.test_port_firewall import StackFixture
 
 
 def default_template():

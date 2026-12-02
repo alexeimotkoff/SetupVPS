@@ -22,14 +22,16 @@ if __package__:
     from .panel_api import DuplicateClientEmail, Panel, check_xray_config
     from .setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
     from .vps_ports import (
-        DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
+        DATA, PROJECT, PortInUse, Stack, installation_lock, manage, parse_port, recover_deletions, reserved,
     )
+    from .vps_state import OperatorError, atomic, finish, port_ranges
 else:
     from panel_api import DuplicateClientEmail, Panel, check_xray_config
     from setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
     from vps_ports import (
-        DATA, PROJECT, OperatorError, PortInUse, Stack, atomic, finish, installation_lock, manage, parse_port, reserved,
+        DATA, PROJECT, PortInUse, Stack, installation_lock, manage, parse_port, recover_deletions, reserved,
     )
+    from vps_state import OperatorError, atomic, finish, port_ranges
 
 NAME = "trojan-connection"
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
@@ -500,13 +502,6 @@ def panel_template(panel):
     return (json.loads(settings) if isinstance(settings, str) else settings)["xraySetting"]
 
 
-def port_ranges(value):
-    for part in str(value).split(","):
-        match = re.fullmatch(r"([0-9]{1,5})(?:\s*-\s*([0-9]{1,5}))?", part.strip())
-        if match:
-            yield range(int(match[1]), min(65535, int(match[2] or match[1])) + 1)
-
-
 def template_port_ranges(template):
     for row in template.get("inbounds", []):
         yield from port_ranges(row.get("port", ""))
@@ -869,10 +864,6 @@ def create_connection(stack, port, address, *, panel_password=None, routes=None)
     if routes is None:
         routes = default_routes()
     route_preset(routes)
-    if __package__:
-        from .vps_delete import recover_deletions
-    else:
-        from vps_delete import recover_deletions
     recover_deletions(stack, DATA)
     roles = json.loads((DATA / "ports.json").read_bytes())
     server = Server(stack)

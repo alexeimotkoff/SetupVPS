@@ -36,6 +36,8 @@ python -X utf8 -B -m unittest discover -s tests -q
 git diff --check
 ```
 
+For an architectural check, run `/path/to/deslop-please --lang python` from the repository root. On Linux or WSL, unpack the release archive for your CPU into a temporary directory. The binary runs without Rust or the desktop dependencies. [deslop-please v0.2.0 binaries and checksums](https://github.com/deterministic-machines/deslop-please/releases/tag/v0.2.0)
+
 Linux tests cover server logic. Report platform skips and label checks that used fixtures. Check DPAPI, Windows OpenSSH and the launchers on Windows. `desktop.cmd` runs from source. For packaging or payload changes, build with `SetupVPS.spec` on Windows and run `dist\SetupVPS.exe --self-test`. [Build instructions](README.md#run-or-build-the-app-from-source)
 
 Use a live VPS only for the requested operation and target. Keep credentials, SSH keys, state files, client links and real logs out of patches. Use examples such as `my-vps` and `203.0.113.10`.

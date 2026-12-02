@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tests.test_desktop_ui import OfflineBackend
+from tests.desktop.test_desktop_ui import OfflineBackend
 
 
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
@@ -14,7 +14,7 @@ if QT_AVAILABLE:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
+    from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QSpinBox
 
 
 @unittest.skipUnless(QT_AVAILABLE, "PySide6 required")
@@ -125,7 +125,7 @@ class DesktopLanguageTests(unittest.TestCase):
         form.key_phrase.setText("Фраза")
         form.advance()
         form.applications.checks["3x-ui"].click()
-        form.applications.editors["3x-ui"]["vpn_port"].setValue(20313)
+        form.findChild(QSpinBox, "setting-3x-ui-vpn_port").setValue(20313)
         form.remember.setChecked(True)
         self.choose(window, "ru")
         form = window.page
@@ -133,7 +133,7 @@ class DesktopLanguageTests(unittest.TestCase):
         self.assertEqual([form.password.text(), form.description.text(), form.key_phrase.text()],
                          ["Пароль", "Описание", "Фраза"])
         self.assertTrue(form.applications.checks["3x-ui"].isChecked())
-        self.assertEqual(form.applications.editors["3x-ui"]["vpn_port"].value(), 20313)
+        self.assertEqual(form.findChild(QSpinBox, "setting-3x-ui-vpn_port").value(), 20313)
         self.assertTrue(form.remember.isChecked())
         self.assertEqual(form.username.text(), "local-user")
         self.assertEqual(form.password.echoMode(), QLineEdit.EchoMode.Password)

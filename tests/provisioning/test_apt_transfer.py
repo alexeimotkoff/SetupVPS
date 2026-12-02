@@ -221,11 +221,14 @@ time.sleep(10)
             lists, archives = root / "lists", root / "archives"
             lists.mkdir()
             archives.mkdir()
+            status = root / "status"
+            status.touch()
             sources = root / "sources.list"
             sources.write_text(f"deb [trusted=yes] http://127.0.0.1:{server.server_port}/ ./\n")
             config = root / "apt.conf"
             config.write_text(f'Dir::Etc::sourcelist "{sources}";\nDir::Etc::sourceparts "-";\n'
                               f'Dir::State::lists "{lists}";\nDir::Cache::Archives "{archives}";\n'
+                              f'Dir::State::status "{status}";\n'
                               'Acquire::http::Proxy "DIRECT";\n')
             worker = threading.Thread(target=server.serve_forever)
             worker.start()

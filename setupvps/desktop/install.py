@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import DIRECTORY
-from .. import applications, installer, profiles
+from .. import applications, installer, openssh, profiles
 from ..server.setup_i18n import tr
 from ..log import RunLog
 
@@ -91,7 +91,7 @@ def compile_askpass(executable, *, show_output=False):
         [str(compiler), "/nologo", "/target:exe", "/optimize+", "/reference:System.Security.dll",
          "/out:" + str(executable), str(DIRECTORY / "desktop_askpass.cs")],
         stdin=subprocess.DEVNULL, capture_output=not show_output, timeout=45,
-        creationflags=installer.NO_WINDOW,
+        creationflags=openssh.NO_WINDOW,
     )
     if result.returncode:
         raise ValueError(tr(
@@ -149,10 +149,10 @@ def generate_key(path, passphrase):
         auth = contextlib.nullcontext(None)
     with auth as env:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, env=env,
-                                creationflags=installer.NO_WINDOW, timeout=45)
+                                creationflags=openssh.NO_WINDOW, timeout=45)
     if result.returncode:
         raise ValueError(tr("OpenSSH не смог создать ключ Ed25519.", "OpenSSH could not create an Ed25519 key."))
-    if passphrase and installer.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(path)).returncode == 0:
+    if passphrase and openssh.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(path)).returncode == 0:
         # Some older clients silently generate an unencrypted key if their askpass helper fails.
         raise ValueError(tr(
             "OpenSSH не применил кодовую фразу. Установите актуальный клиент OpenSSH.",
@@ -161,7 +161,7 @@ def generate_key(path, passphrase):
 
 
 def _unlock_key(path, fingerprint, passphrase, notify):
-    identity = installer.agent_identity(fingerprint)
+    identity = openssh.agent_identity(fingerprint)
     if identity:
         return identity
     if not passphrase:
@@ -169,14 +169,14 @@ def _unlock_key(path, fingerprint, passphrase, notify):
             "Введите кодовую фразу SSH-ключа {filename}.",
             "Enter the passphrase for SSH key {filename}."
         ).format(filename=path.name))
-    if not installer.ensure_agent(notify):
+    if not openssh.ensure_agent(notify):
         raise ValueError(tr(
             "Не удалось запустить службу ssh-agent Windows для защищённого ключа.",
             "Could not start the Windows ssh-agent service for the protected key."
         ))
     with _askpass("key", path, passphrase) as env:
         result = subprocess.run(["ssh-add", str(path)], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, creationflags=installer.NO_WINDOW, timeout=30)
+                                capture_output=True, creationflags=openssh.NO_WINDOW, timeout=30)
     if result.returncode:
         message = tr(
             "Не удалось открыть SSH-ключ {filename}. Проверьте его кодовую фразу.",
@@ -186,7 +186,7 @@ def _unlock_key(path, fingerprint, passphrase, notify):
         if result.returncode == 1 and not result.stderr.strip():
             raise _KeyPassphraseRejected(message)
         raise ValueError(message)
-    identity = installer.agent_identity(fingerprint)
+    identity = openssh.agent_identity(fingerprint)
     if identity is None:
         raise ValueError(tr(
             "ssh-agent не подтвердил загрузку ключа {filename}.",
@@ -204,7 +204,7 @@ def unlock_profile(state, identity, progress=None, *, passphrase=None):
             "Restore the original SSH key {identity}"
         ).format(identity=identity))
     saved = state.get("key", "").split()
-    if len(saved) < 2 or installer.private_fingerprint(identity) != installer.key_fingerprint(
+    if len(saved) < 2 or openssh.private_fingerprint(identity) != openssh.key_fingerprint(
         base64.b64decode(saved[1], validate=True)
     ):
         raise ValueError(tr(
@@ -216,7 +216,7 @@ def unlock_profile(state, identity, progress=None, *, passphrase=None):
         passphrase = state.get("desktop", {}).get("key_passphrase", "")
     desktop = DesktopAuth({}, progress or (lambda _: None), passphrase)
     try:
-        public = installer.usable_public_key(identity, desktop=desktop)
+        public = openssh.usable_public_key(identity, desktop=desktop)
     except _KeyPassphraseRejected:
         if use_saved_phrase:
             raise KeyUnlockRequired(tr(

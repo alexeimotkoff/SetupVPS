@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from setupvps import installer, profiles, server
+from setupvps import installer, openssh, profiles, server
 from setupvps.log import RunLog
 
 
@@ -108,7 +108,7 @@ class DesktopInstallTests(unittest.TestCase):
                 return session
             return launch(args, *other, **kwargs)
         with patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", return_value={}), \
+                patch.object(openssh, "ssh_config", return_value={}), \
                 patch.object(subprocess, "Popen", side_effect=local_or_peer), \
                 patch("builtins.input", side_effect=AssertionError("console input")), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout, \
@@ -208,7 +208,7 @@ class DesktopInstallTests(unittest.TestCase):
         self.bootstrap_attempt(self.settings)
         previous = self.state_path.read_bytes()
         with patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", return_value={}), \
+                patch.object(openssh, "ssh_config", return_value={}), \
                 patch.object(installer, "provision", side_effect=AssertionError("unexpected SSH attempt")), \
                 self.assertRaisesRegex(ValueError, "уже существует"):
             self.desktop.run_install(dict(self.settings, remember=False), lambda _: None)
@@ -220,11 +220,11 @@ class DesktopInstallTests(unittest.TestCase):
         self.desktop.generate_key(key, phrase)
         public = Path(str(key) + ".pub").read_bytes().split()[:2]
         self.assertEqual(public[0], b"ssh-ed25519")
-        self.assertNotEqual(installer.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(key)).returncode, 0)
+        self.assertNotEqual(openssh.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(key)).returncode, 0)
         data = key.read_bytes()
         state = {"key": b" ".join(public).decode(), "desktop": {}}
-        with patch.object(installer, "agent_identity", return_value=None), \
-                patch.object(installer, "ensure_agent") as ensure, \
+        with patch.object(openssh, "agent_identity", return_value=None), \
+                patch.object(openssh, "ensure_agent") as ensure, \
                 self.assertRaises(self.desktop.KeyUnlockRequired):
             self.desktop.unlock_profile(state, key)
         ensure.assert_not_called()
@@ -256,8 +256,8 @@ class DesktopInstallTests(unittest.TestCase):
                 loaded = public
             return subprocess.CompletedProcess(command, 0 if accepted else 1, b"", b"")
 
-        with patch.object(installer, "agent_identity", side_effect=lambda _: loaded), \
-                patch.object(installer, "ensure_agent", return_value=True) as service, \
+        with patch.object(openssh, "agent_identity", side_effect=lambda _: loaded), \
+                patch.object(openssh, "ensure_agent", return_value=True) as service, \
                 patch.object(subprocess, "run", side_effect=run):
             with self.assertRaises(self.desktop.KeyUnlockRequired):
                 self.desktop.unlock_profile(state, key)
@@ -275,7 +275,7 @@ class DesktopInstallTests(unittest.TestCase):
 
     def test_resume_requires_saved_alias(self):
         with patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", return_value={}), \
+                patch.object(openssh, "ssh_config", return_value={}), \
                 self.assertRaisesRegex(ValueError, "сохран"):
             self.desktop.run_install(dict(self.settings, resume=True), lambda _: None)
         self.assertFalse(self.state_path.exists())
@@ -286,8 +286,8 @@ class DesktopInstallTests(unittest.TestCase):
         state.update(cutover=True, ssh_secured=True, ports={"ssh": 24400, "inbound": 1443})
         profiles.save_state(self.state_path, state)
         with patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", return_value={}), \
-                patch.object(installer, "check_key", return_value=False), \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "check_key", return_value=False), \
                 self.assertRaisesRegex(ValueError, "SSH-доступ"):
             self.desktop.run_install(dict(self.settings, bootstrap_password="", resume=True), lambda _: None)
         self.assertEqual(profiles.read_state(self.state_path)["desktop"]["bootstrap_password"],
@@ -304,8 +304,8 @@ class DesktopInstallTests(unittest.TestCase):
         progress = []
         phases = []
         with patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", side_effect=[{}, effective]), \
-                patch.object(installer, "check_key", return_value=True) as check, \
+                patch.object(openssh, "ssh_config", side_effect=[{}, effective]), \
+                patch.object(openssh, "check_key", return_value=True) as check, \
                 patch.object(installer, "update_configured_system", side_effect=AssertionError("already confirmed")), \
                 patch.object(installer, "verify_tunnel") as tunnel, \
                 patch.object(installer, "check_private_panel", return_value=None), \
@@ -357,7 +357,7 @@ class DesktopInstallTests(unittest.TestCase):
                 return True
 
         with socket.socket() as listener, patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", return_value={}), \
+                patch.object(openssh, "ssh_config", return_value={}), \
                 patch.object(logging.getLogger("setupvps.test.ssh"), "disabled", True):
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)

@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import setup_vps
-from setupvps import installer, profiles, server
+from setupvps import installer, openssh, profiles, server
 
 
 class ReceiptTests(unittest.TestCase):
@@ -71,8 +71,8 @@ class ReceiptTests(unittest.TestCase):
     def test_enabling_optional_package_preserves_an_already_verified_os_update(self):
         self.state.update(ports=self.ports, cutover=True, verified=True, os_update_boot="confirmed-boot")
         profiles.save_state(self.state_path, self.state)
-        with patch.object(installer, "ssh_config", return_value={}), \
-                patch.object(installer, "public_key", side_effect=ValueError("fixture stop")), \
+        with patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", side_effect=ValueError("fixture stop")), \
                 patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", "203.0.113.10", "--alias", "my-vps", "--speedtest"]), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(setup_vps.main(), 1)
@@ -90,9 +90,9 @@ class ReceiptTests(unittest.TestCase):
             "port": ["27481"],
             "localforward": ["18240 127.0.0.1:23170"],
         }
-        with patch.object(installer, "ssh_config", return_value=effective), \
-                patch.object(installer, "public_key", return_value="ssh-ed25519 AAAA"), \
-                patch.object(installer, "check_key", return_value=True), \
+        with patch.object(openssh, "ssh_config", return_value=effective), \
+                patch.object(openssh, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(openssh, "check_key", return_value=True), \
                 patch.object(installer, "check_private_panel", return_value=None), \
                 patch.object(installer, "verify_tunnel"):
             installed = self.run_wizard("203.0.113.10", "--alias", "my-vps")
@@ -144,9 +144,9 @@ class ReceiptTests(unittest.TestCase):
                 with profiles.lock_file(statepath.parent / "known-hosts.lock"):
                     return "ssh-ed25519 AAAA"
             with self.subTest(alias=alias), \
-                    patch.object(installer, "ssh_config", side_effect=[{"hostname": [alias.lower()]}, effective]), \
-                    patch.object(installer, "public_key", side_effect=key), \
-                    patch.object(installer, "check_key", return_value=True), \
+                    patch.object(openssh, "ssh_config", side_effect=[{"hostname": [alias.lower()]}, effective]), \
+                    patch.object(openssh, "public_key", side_effect=key), \
+                    patch.object(openssh, "check_key", return_value=True), \
                     patch.object(installer, "check_private_panel", return_value=None), \
                     patch.object(installer, "verify_tunnel"):
                 self.run_wizard(self.state["host"], "--alias", alias)
@@ -322,10 +322,10 @@ class ReceiptTests(unittest.TestCase):
             argv.extend(["--panel-path", supplied])
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), \
-                patch.object(installer, "ssh_config", return_value=effective), \
-                patch.object(installer, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(openssh, "ssh_config", return_value=effective), \
+                patch.object(openssh, "public_key", return_value="ssh-ed25519 AAAA"), \
                 patch.object(installer.subprocess, "Popen", return_value=session) as ssh, \
-                patch.object(installer, "check_key", return_value=True), \
+                patch.object(openssh, "check_key", return_value=True), \
                 patch.object(installer, "provision") as provision, \
                 patch.object(installer, "update_configured_system",
                              side_effect=lambda h, i, t, s, p, log: s.update(os_update_boot="boot")) as update, \
@@ -497,8 +497,8 @@ class ReceiptTests(unittest.TestCase):
 
             with self.subTest(name=name), patch.object(Path, "home", return_value=home), \
                     patch.object(sys, "argv", argv), patch.object(installer, "time") as clock, \
-                    patch.object(installer, "ssh_config", side_effect=[{"hostname": ["my-vps"]}, effective]), \
-                    patch.object(installer, "public_key", return_value="ssh-ed25519 AAAA"), \
+                    patch.object(openssh, "ssh_config", side_effect=[{"hostname": ["my-vps"]}, effective]), \
+                    patch.object(openssh, "public_key", return_value="ssh-ed25519 AAAA"), \
                     patch.object(installer, "provision", side_effect=deploy), \
                     patch.object(installer, "check_private_panel", return_value=None), \
                     patch.object(installer, "verify_tunnel", side_effect=probe), \

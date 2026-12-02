@@ -19,8 +19,12 @@ from urllib.parse import quote
 
 if __package__:
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
+    from .vps_delete_journal import recover_all
+    from .vps_state import OperatorError, atomic, finish
 else:
     from setup_i18n import ArgumentParser, set_language, system_language, tr
+    from vps_delete_journal import recover_all
+    from vps_state import OperatorError, atomic, finish
 
 PROJECT = Path("/root/3x-ui")
 DATA = Path("/var/lib/setup-vps")
@@ -37,10 +41,6 @@ INFO = (
     '"mode":{{json .HostConfig.NetworkMode}},"all":{{json .HostConfig.PublishAllPorts}},'
     '"networks":{{json .NetworkSettings.Networks}},"ports":{{json .NetworkSettings.Ports}}}'
 )
-
-
-class OperatorError(ValueError):
-    """A message safe to display to the operator, without secrets or subprocess output."""
 
 
 class PortInUse(OperatorError):
@@ -116,11 +116,11 @@ class Block:
                 "Маркеры должны находиться в services.3xui.ports",
                 "The markers must be inside services.3xui.ports",
             ))
-        self.head = b"".join(lines[: start + 1])
-        self.tail = b"".join(lines[end:])
-        self.eol = b"\r\n" if lines[start].endswith(b"\r\n") else b"\n"
-        self.inbound = inbound
-        self.entries = {}
+        self._head = b"".join(lines[: start + 1])
+        self._tail = b"".join(lines[end:])
+        self._eol = b"\r\n" if lines[start].endswith(b"\r\n") else b"\n"
+        self._inbound = inbound
+        self._entries = {}
         for line in lines[start + 1 : end]:
             bare_line = line.rstrip(b"\r\n")
             if bare_line == INITIAL:
@@ -137,56 +137,37 @@ class Block:
                         )
                     )
                 item = parse_port(match[1].decode() + "/" + match[2].decode())
-            if item in self.entries:
+            if item in self._entries:
                 raise ValueError(tr(
                     "Внутри маркеров повторяется {port}/{protocol}",
                     "Duplicate port {port}/{protocol} between the markers",
                 ).format(port=item[0], protocol=item[1]))
-            self.entries[item] = line
-        self.body = b"".join(self.entries.values())
+            self._entries[item] = line
+
+    @property
+    def body(self):
+        return b"".join(self._entries.values())
+
+    @property
+    def ports(self):
+        return self._entries.keys()
+
+    def with_body(self, body):
+        return self._head + body + self._tail
 
     def edited(self, item, add):
-        entries = self.entries.copy()
+        entries = self._entries.copy()
         if add:
             number, proto = item
             line = (
                 INITIAL
-                if item == (self.inbound, "tcp")
+                if item == (self._inbound, "tcp")
                 else f'      - "{number}:{number}/{proto}"'.encode()
             )
-            entries[item] = line + self.eol
+            entries[item] = line + self._eol
         else:
             del entries[item]
         return b"".join(entries.values())
-
-
-def sync_directory(path):
-    if os.name == "posix":
-        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def atomic(path, content, mode=0o600):
-    if path.is_symlink():
-        raise ValueError(tr(
-            "Ожидался обычный файл {path}",
-            "Expected a regular file at {path}",
-        ).format(path=path))
-    fd, name = tempfile.mkstemp(prefix=".vps-port-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            if os.name == "posix":
-                os.fchmod(handle.fileno(), mode)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-        sync_directory(path.parent)
-    finally:
-        Path(name).unlink(missing_ok=True)
 
 
 def command(args, timeout=20, *, data=None):
@@ -658,15 +639,16 @@ class Stack:
 
 def install_block(path, inbound, accepted, body):
     block = Block(path.read_bytes(), inbound)
-    if block.body not in accepted:
+    current = block.body
+    if current not in accepted:
         raise ValueError(
             tr(
                 "Управляемый блок compose.yaml изменён вручную во время операции",
                 "The managed block in compose.yaml was edited during the operation",
             )
         )
-    if block.body != body:
-        atomic(path, block.head + body + block.tail, path.stat().st_mode & 0o777)
+    if current != body:
+        atomic(path, block.with_body(body), path.stat().st_mode & 0o777)
 
 
 def write_list(project, items):
@@ -676,29 +658,24 @@ def write_list(project, items):
         atomic(path, value, 0o644)
 
 
-def finish(journal):
-    journal.unlink()
-    sync_directory(journal.parent)
-
-
 def recover(project, journal, roles, stack):
     record = json.loads(journal.read_bytes())
     path = project / "compose.yaml"
     orig, new = (record[key].encode("ascii") for key in ("before", "after"))
     block = Block(path.read_bytes(), roles["inbound"])
-    desired = Block(block.head + orig + block.tail, roles["inbound"])
-    attempted = Block(block.head + new + block.tail, roles["inbound"])
-    was_add = len(desired.entries) < len(attempted.entries)
+    desired = Block(block.with_body(orig), roles["inbound"]).ports
+    attempted = Block(block.with_body(new), roles["inbound"]).ports
+    was_add = len(desired) < len(attempted)
 
     def restore_files():
         install_block(path, roles["inbound"], (orig, new), orig)
-        write_list(project, desired.entries)
+        write_list(project, desired)
 
     if was_add:
         restore_files()
     else:
         # The removal may have stopped before either the list or the live firewall changed.
-        write_list(project, attempted.entries)
+        write_list(project, attempted)
     stack.ingress("--sync")
     db = stack.database()
     previous = record["postgres"]
@@ -715,13 +692,13 @@ def recover(project, journal, roles, stack):
     if not was_add:
         restore_files()
     stack.settings(roles, require_private=False)
-    configured = stack.config(path, roles, desired.entries)
+    configured = stack.config(path, roles, desired)
     try:
         stack.app_bindings(configured)
     except (ValueError, RuntimeError):
         stack.up()
         stack.app_bindings(configured)
-    stack.health(roles["panel"], stack.settings(roles), desired.entries)
+    stack.health(roles["panel"], stack.settings(roles), desired)
     stack.database(db)
     stack.ingress("--verify" if was_add else "--sync")
     finish(journal)
@@ -749,7 +726,7 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
     path = project / "compose.yaml"
     original = path.read_bytes()
     block = Block(original, roles["inbound"])
-    managed = set(block.entries)
+    managed = block.ports
     configured = stack.config(path, roles, managed)
     db = stack.database()
     stack.app_bindings(configured)
@@ -768,6 +745,7 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
     if add:
         stack.free(item)
     after = (managed | {item}) if add else (managed - {item})
+    before = block.body
     body = block.edited(item, add)
     number, proto = item
     mutation = {(number, proto, number, "")}
@@ -777,7 +755,7 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
     ) as handle:
         candidate = Path(handle.name)
     try:
-        candidate.write_bytes(block.head + body + block.tail)
+        candidate.write_bytes(block.with_body(body))
         parsed = stack.config(candidate, roles, after)
         if parsed != expected or (
             not add and any((p, t) == item for _, t, p, _ in parsed)
@@ -791,14 +769,14 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
     finally:
         candidate.unlink(missing_ok=True)
     transaction = {
-        "before": block.body.decode(),
+        "before": before.decode(),
         "after": body.decode(),
         "postgres": db,
     }
     record = json.dumps(transaction).encode()
     atomic(journal, record)
     try:
-        install_block(path, roles["inbound"], (block.body,), body)
+        install_block(path, roles["inbound"], (before,), body)
         write_list(project, after)
         if not add:
             stack.ingress("--sync")
@@ -853,6 +831,13 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
     return sorted(after)
 
 
+def recover_deletions(stack, data, *, keep_port=None):
+    """Reconcile port and deletion journals in order under the installation lock."""
+    if (data / JOURNAL).exists():
+        manage(stack.project, data, stack, "list")
+    recover_all(stack, data, manage, keep_port=keep_port)
+
+
 def main(argv=None):
     parser = ArgumentParser(
         prog="vps-port", description=tr(
@@ -872,10 +857,6 @@ def main(argv=None):
         ))
     item = parse_port(args.port) if args.action != "list" else None
     with installation_lock(DATA):
-        if __package__:
-            from .vps_delete import recover_deletions
-        else:
-            from vps_delete import recover_deletions
         stack = Stack(PROJECT)
         recover_deletions(stack, DATA, keep_port=item if args.action == "add" else None)
         values = manage(PROJECT, DATA, stack, args.action, item)

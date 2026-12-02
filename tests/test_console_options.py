@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import setup_vps
-from setupvps import installer, profiles
+from setupvps import installer, openssh, profiles
 from setupvps.log import RunLog, latest_install_log
 from setupvps.server import provision
 
@@ -184,8 +184,8 @@ class ProfileDescriptionTests(unittest.TestCase):
         errors = io.StringIO()
         with patch.dict(os.environ), patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru", *argv]), \
                 patch.object(Path, "home", return_value=self.home), \
-                patch.object(installer, "ssh_config", return_value={}), \
-                patch.object(installer, "public_key", side_effect=ValueError("local test stop")), \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", side_effect=ValueError("local test stop")), \
                 patch("builtins.input", side_effect=answer or AssertionError("unexpected input")), \
                 redirect_stdout(io.StringIO()), redirect_stderr(errors):
             self.assertEqual(setup_vps.main(), 1)
@@ -260,8 +260,8 @@ class ProfileDescriptionTests(unittest.TestCase):
 class OptionalSpeedtestTests(unittest.TestCase):
     def test_console_wizard_saves_choice_and_can_disable_it_after_interruption(self):
         with patch.dict(os.environ), tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
-                patch.object(installer, "ssh_config", return_value={}), \
-                patch.object(installer, "public_key", side_effect=ValueError("fixture stop")), \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", side_effect=ValueError("fixture stop")), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             profile = Path(tmp) / ".ssh/vps-setup/example.state"
             for answers, expected in (([""], False), (["ошибка", "ДА"], True), ([""], True), (["нет"], False)):

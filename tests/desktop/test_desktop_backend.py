@@ -15,7 +15,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 import setup_vps
-from setupvps import installer, profiles
+from setupvps import installer, openssh, profiles
 from setupvps.server import provision
 from setupvps.server.vps_desktop import desktop_proof
 
@@ -539,7 +539,7 @@ class DesktopBackendTests(unittest.TestCase):
         key = self.sshdir / "identity"
         pin = self.sshdir / "folder with spaces" / "known_hosts"
         for mode, expected in (({"terminal":True}, "yes"), ({"forwarding":True}, "no")):
-            args = installer.pinned_connection(self.state["host"], key, pin, self.state, **mode)
+            args = openssh.pinned_connection(self.state["host"], key, pin, self.state, **mode)
             self.assertIn("ClearAllForwardings=" + expected, args)
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertIn("ForwardAgent=no", args)
