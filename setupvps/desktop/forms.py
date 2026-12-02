@@ -3,6 +3,7 @@
 import base64
 import binascii
 import ipaddress
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QRegularExpression, Qt, Signal
@@ -283,26 +284,29 @@ class InstallForm(QWidget):
             "Запомнить пароли и кодовые фразы на этом ПК",
             "Remember passwords and passphrases on this PC"
         ))
+        storage = (tr("Ключ шифрования хранится в вашей системной связке ключей Linux.",
+                      "The encryption key is stored in your Linux desktop keyring.")
+                   if sys.platform.startswith("linux") else
+                   tr("Windows шифрует профиль для вашей учётной записи.",
+                      "Windows encrypts the profile for your user account."))
         self.remember.setToolTip(
             tr(
-                "<p>Windows сохранит в профиле этого VPS пароль провайдера или кодовую фразу его SSH-ключа, "
-                "а также фразу нового SSH-ключа. Данные зашифрованы для вашей учётной записи Windows в "
-                "файле <code>%USERPROFILE%\\.ssh\\vps-setup\\&lt;алиас&gt;.state</code>.</p><p>Если "
+                "<p>Мастер сохранит в профиле этого VPS пароль провайдера или кодовую фразу его SSH-ключа, "
+                "а также фразу нового SSH-ключа. {storage}</p><p>Если "
                 "установка прервётся, откройте тот же профиль и нажмите «Продолжить установку». Мастер "
                 "подставит сохранённые данные для входа. При следующих подключениях приложение также сможет "
                 "разблокировать новый ключ. В новом профиле с тем же IP поля заполняются заново.</p><p>При "
                 "снятой галочке вводите пароль или фразу, когда приложение их запросит. Созданные мастером "
                 "пароли root, пользователя ОС и выбранных приложений сохраняются в профиле при любом "
                 "выборе.</p>",
-                "<p>Windows saves the provider password or SSH key passphrase and the new SSH key "
-                "passphrase in this VPS profile. The data is encrypted for your Windows account in "
-                "<code>%USERPROFILE%\\.ssh\\vps-setup\\&lt;alias&gt;.state</code>.</p><p>If setup is "
+                "<p>Setup saves the provider password or SSH key passphrase and the new SSH key "
+                "passphrase in this VPS profile. {storage}</p><p>If setup is "
                 "interrupted, open the same profile and select “Resume installation”. Setup will fill in "
                 "the saved credentials and can unlock the new key for future connections. A new profile "
                 "with the same IP address needs its own credentials.</p><p>If you leave this box unchecked, "
                 "enter the password or passphrase when prompted. The profile always stores the passwords "
                 "generated for root, the OS user and selected applications.</p>"
-            )
+            ).format(storage=storage)
         )
         self.remember.setChecked(bool(options.get("remember")))
         second.addWidget(self.remember)

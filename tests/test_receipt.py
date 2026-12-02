@@ -14,11 +14,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import setup_vps
+from tests.profile_store import use_test_keyring
 from setupvps import installer, openssh, profiles, server
 
 
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
+        use_test_keyring(self)
         language = patch.dict(os.environ, SETUPVPS_LANGUAGE="ru")
         language.start()
         self.addCleanup(language.stop)
@@ -103,7 +105,8 @@ class ReceiptTests(unittest.TestCase):
         lines = [line.strip() for line in report.splitlines()]
         self.assertIn("ssh my-vps", lines)
         self.assertIn("http://127.0.0.1:18240/team/desk/", lines)
-        self.assertIn(r".\setup.cmd --credentials-by-alias my-vps", lines)
+        launcher = r".\setup.cmd" if sys.platform == "win32" else "python3 setup_vps.py"
+        self.assertIn(f"{launcher} --credentials-by-alias my-vps", lines)
         self.assertRegex(report, r"Первое VPN-подключение\s+24443/tcp")
         self.assertRegex(report, r"Пароль пользователя и 3x-ui +example-panel-password")
         self.assertRegex(report, r"Пароль root для su - +example-root-password")

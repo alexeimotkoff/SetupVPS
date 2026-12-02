@@ -1,6 +1,7 @@
 """Command-line wizard for setting up a VPS from the workstation."""
 
 import argparse
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -285,7 +286,10 @@ def main():
             private = sshdir / "vps-setup"
             private.mkdir(mode=0o700, exist_ok=True)
             with RunLog(private, args.alias, installation=not (args.rollback_local or args.update_tools)) as log:
-                launcher = "& '" + str(Path(__file__).resolve().with_name("setup.cmd")).replace("'", "''") + "'"
+                if sys.platform == "win32":
+                    launcher = "& '" + str(Path(__file__).resolve().with_name("setup.cmd")).replace("'", "''") + "'"
+                else:
+                    launcher = shlex.join([sys.executable, str(Path(__file__).resolve())])
                 reset = f"{launcher} --rollback-local --alias {args.alias}"
                 try:
                     if args.rollback_local:

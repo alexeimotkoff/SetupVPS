@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -141,6 +142,9 @@ class DesktopLanguageTests(unittest.TestCase):
         self.assertIn("Step 3 of 3", window.page.caption.text())
         self.assertEqual(window.page.back.text(), "Back")
         self.assertNotIn("Windows сохранит", window.page.remember.toolTip())
+        if sys.platform.startswith("linux"):
+            self.assertIn("keyring", window.page.remember.toolTip())
+            self.assertNotIn("%USERPROFILE%", window.page.remember.toolTip())
 
     def test_language_switch_keeps_snapshot_and_session_and_preserves_server_text(self):
         window = self.window()

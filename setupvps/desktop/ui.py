@@ -858,7 +858,7 @@ class MainWindow(QMainWindow):
     def retranslate_sidebar(self):
         title = tr("Язык", "Language")
         self.language_menu.setTitle(title)
-        names = {"system": tr("Как в Windows", "Windows display language"), "ru": "Русский", "en": "English"}
+        names = {"system": tr("Язык системы", "System language"), "ru": "Русский", "en": "English"}
         self.language_button.set_action("language", f"{title} · {names[self.language_preference]}")
         for action in self.language_menu.actions():
             action.setText(names[action.data()])

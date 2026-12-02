@@ -1,4 +1,4 @@
-"""Windows desktop operations using the installer's profiles and pinned OpenSSH connections."""
+"""Desktop operations using the installer's profiles and pinned OpenSSH connections."""
 
 import contextlib
 import hashlib
@@ -9,6 +9,7 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import threading
 import uuid
 import webbrowser
@@ -615,13 +616,16 @@ class DesktopBackend:
     def open_log(self, alias):
         if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
-        subprocess.Popen(["notepad.exe", str(latest_install_log(self.store, alias))])
+        opener = "xdg-open" if sys.platform.startswith("linux") else "notepad.exe"
+        subprocess.Popen([opener, str(latest_install_log(self.store, alias))])
 
     def open_console(self, alias):
         state = self._configured(alias)
         ssh = self._connection(state, terminal=True)
-        # Launch ssh.exe itself in its own console so it survives closure of the desktop app.
-        subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        if sys.platform.startswith("linux"):
+            subprocess.Popen(["x-terminal-emulator", "-e", *ssh], start_new_session=True)
+        else:
+            subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
     def open_panel(self, alias):
         session = self._active_session(alias)
