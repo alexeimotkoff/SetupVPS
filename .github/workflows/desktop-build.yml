@@ -26,7 +26,7 @@ jobs:
           QT_QPA_PLATFORM=offscreen .venv/bin/python -X utf8 -B -m unittest discover -s tests -q
       - name: Build amd64 package
         run: |
-          version="0~git$(git rev-parse --short HEAD)"
+          version=$(printf '0~ci%s.git%.7s' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA")
           if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; fi
           PATH="$PWD/.venv/bin:$PATH" packaging/build-deb.sh "$version"
       - uses: actions/upload-artifact@v4
