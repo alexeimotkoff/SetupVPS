@@ -1847,9 +1847,7 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         if not statepath.is_file():
             raise ValueError(tr("Не найден профиль {}.", "No profile found for {}.").format(alias))
         alias = statepath.stem
-        state = profiles.read_state(statepath, protect_legacy=True)
-        if expected_installation is not None and expected_installation != state.get("installation"):
-            raise ValueError(tr("Сохранённый SSH-профиль изменился.", "The saved SSH profile has changed."))
+        state = profiles.read_state(statepath, protect_legacy=True, expected_installation=expected_installation)
         if not state.get("verified"):
             raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
         if profiles.backup_directory(private, alias, state).exists():

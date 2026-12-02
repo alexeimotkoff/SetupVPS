@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from setupvps import profiles, rollback
+from setupvps import installer, profiles, rollback
 from tests.profile_store import use_test_keyring
 
 
@@ -57,6 +57,28 @@ class LinuxProfileTests(unittest.TestCase):
         profiles.save_state(active, {"next": True})
         self.assertNotIn(b"secret-fixture", archived.read_bytes())
         self.assertEqual(profiles.read_state(archived), state)
+
+    def test_stale_desktop_actions_leave_replacement_legacy_profile_and_keyring_untouched(self):
+        keys = use_test_keyring(self)
+        home = self.path.parent
+        store = home / ".ssh" / "vps-setup"
+        store.mkdir(parents=True)
+        profile = store / "demo.state"
+        replacement = dict(self.state, installation="00000000-0000-4000-8000-000000000022", verified=True)
+        original = json.dumps(replacement).encode()
+        previous = "00000000-0000-4000-8000-000000000011"
+        actions = {
+            "remove": lambda: rollback.rollback_local("demo", None, Mock(), expected_installation=previous),
+            "add": lambda: installer.add_applications("demo", ["3x-ui"], Mock(), expected_installation=previous),
+        }
+        with patch.object(Path, "home", return_value=home):
+            for name, action in actions.items():
+                with self.subTest(action=name):
+                    profile.write_bytes(original)
+                    with self.assertRaisesRegex(ValueError, "Another installation"):
+                        action()
+                    self.assertEqual(profile.read_bytes(), original)
+                    self.assertFalse(keys)
 
     def test_locked_install_read_protects_legacy_before_resuming(self):
         use_test_keyring(self)
