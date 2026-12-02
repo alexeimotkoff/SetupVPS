@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from setupvps import installer, profiles, rollback
@@ -78,6 +79,32 @@ class LinuxProfileTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Another installation"):
                         action()
                     self.assertEqual(profile.read_bytes(), original)
+                    self.assertFalse(keys)
+
+    def test_wrong_host_does_not_migrate_the_alias_profile(self):
+        keys = use_test_keyring(self)
+        home = self.path.parent
+        store = home / ".ssh" / "vps-setup"
+        store.mkdir(parents=True)
+        path = store / "demo.state"
+        state = dict(self.state, host="192.0.2.24", installation="00000000-0000-4000-8000-000000000024",
+                     user_password="fixture-password", apps=[])
+        wrong_host = "192.0.2.25"
+        args = SimpleNamespace(alias="demo", host=wrong_host, initial_port=22, username=None)
+        actions = {
+            "install": lambda: installer.install(args, Mock()),
+            "update": lambda: installer.update_tools("demo", wrong_host, Mock()),
+            "rollback": lambda: rollback.rollback_local("demo", wrong_host, Mock()),
+        }
+        with patch.object(Path, "home", return_value=home), \
+                patch.object(installer.openssh, "ssh_config", return_value={}):
+            for name, action in actions.items():
+                with self.subTest(action=name):
+                    original = json.dumps(dict(state, verified=name == "update")).encode()
+                    path.write_bytes(original)
+                    with self.assertRaisesRegex(ValueError, "another VPS|IP address differs"):
+                        action()
+                    self.assertEqual(path.read_bytes(), original)
                     self.assertFalse(keys)
 
     def test_locked_install_read_protects_legacy_before_resuming(self):

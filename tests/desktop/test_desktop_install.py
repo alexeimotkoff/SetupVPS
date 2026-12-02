@@ -225,6 +225,9 @@ class DesktopInstallTests(unittest.TestCase):
                 for request, flag, expected in ((prompt, "", secret.encode() + b"\n"),
                                                 (prompt, "confirm", b""),
                                                 ("root@127.0.0.1's password: ", "", b""),
+                                                ("Enter operator@127.0.0.1's old password: ", "", b""),
+                                                ("Enter operator@127.0.0.1's new password: ", "", b""),
+                                                ("Retype operator@127.0.0.1's new password: ", "", b""),
                                                 ("Enter passphrase for key 'other': ", "", b""),
                                                 ("Continue connecting (yes/no)?", "", b"")):
                     command = [env["SSH_ASKPASS"], request]
@@ -267,6 +270,19 @@ class DesktopInstallTests(unittest.TestCase):
             finally:
                 agent.terminate()
 
+    @unittest.skipUnless(sys.platform == "linux", "POSIX private key permissions")
+    def test_unlock_reports_bad_key_permissions_without_asking_for_a_passphrase(self):
+        key = self.home / "restored key"
+        self.desktop.generate_key(key, "")
+        state = {"key": Path(str(key) + ".pub").read_text()}
+        with patch.dict(os.environ, SSH_AUTH_SOCK=str(self.home / "unavailable.sock")):
+            key.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "chmod 600") as raised:
+                self.desktop.unlock_profile(state, key)
+            self.assertNotIsInstance(raised.exception, self.desktop.KeyUnlockRequired)
+            key.chmod(0o600)
+            self.desktop.unlock_profile(state, key)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
     def test_locked_keyring_stops_install_before_key_generation_and_provisioning(self):
         with patch.object(Path, "home", return_value=self.home), \
@@ -278,6 +294,18 @@ class DesktopInstallTests(unittest.TestCase):
         self.assertFalse(self.state_path.exists())
         key.assert_not_called()
         remote.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX directory permissions")
+    def test_first_desktop_install_creates_private_ssh_and_profile_directories(self):
+        old_mask = os.umask(0o022)
+        try:
+            with patch.object(Path, "home", return_value=self.home), patch.object(installer, "install"):
+                self.desktop.run_install(self.settings, lambda _: None)
+        finally:
+            os.umask(old_mask)
+        for directory in (self.home / ".ssh", self.state_path.parent):
+            with self.subTest(directory=directory.name):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
 
     def test_stale_resume_form_preserves_replacement_profile_and_skips_ssh(self):
         self.bootstrap_attempt(self.settings)

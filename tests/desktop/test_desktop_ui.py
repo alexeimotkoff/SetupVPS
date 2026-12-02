@@ -131,7 +131,7 @@ class OfflineBackend:
     def open_log(self, alias):
         self.log_alias = alias
 
-    def unlock(self, alias, passphrase):
+    def unlock(self, alias, passphrase, *, expected_installation=None):
         self.unlocked = (alias, passphrase)
         self.failure = None
 
@@ -748,6 +748,35 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(self.window.page.clients.rowCount(), 1)
         self.assertEqual(len(self.backend.network), 2)
 
+    def test_key_prompt_cannot_unlock_a_replacement_profile(self):
+        from setupvps import profiles
+        from setupvps.desktop.backend import DesktopBackend
+        from setupvps.desktop.install import KeyUnlockRequired
+        from tests.profile_store import use_test_keyring
+
+        use_test_keyring(self)
+        with tempfile.TemporaryDirectory() as directory:
+            local = DesktopBackend(directory)
+            local.store.mkdir()
+            path = local.store / "demo.state"
+            original = dict(self.backend.states["demo"], installation="774d8061-5896-4b6a-9c2a-a87193d8e6e5",
+                            layout=4, apps=[])
+            profiles.save_state(path, original)
+            self.window.backend = local
+            self.window.reload_profiles()
+            self.until(lambda: not self.window.busy)
+            with patch.object(local, "_connection", side_effect=KeyUnlockRequired("key required")), \
+                    patch("setupvps.desktop.backend.unlock_profile") as use_key:
+                self.button(self.window, "connectVps")
+                self.until(lambda: self.app.activeModalWidget() is not None)
+                prompt = self.app.activeModalWidget()
+                profiles.save_state(path, dict(original, installation="540895a9-037e-47e3-a630-a685def2b7c8"))
+                prompt.findChild(QLineEdit).setText("fixture")
+                self.button(prompt, "submit")
+                self.until(lambda: not self.window.busy)
+                use_key.assert_not_called()
+                self.assertIn("другая установка", self.window.message.text())
+
     def test_invalid_snapshot_clears_stale_controls_and_keeps_offline_credentials(self):
         self.load_snapshot()
         self.backend.manage = lambda *_args, **_params: {"unexpected": []}
@@ -1324,6 +1353,58 @@ class DesktopUiTests(unittest.TestCase):
         self.assertNotIn("panel_path", self.backend.installed)
         self.assertNotIn("vpn_port", self.backend.installed)
 
+    def test_install_form_waits_for_profile_refresh_before_submitting(self):
+        self.button(self.window, "newVps")
+        form = self.window.page
+        form.host.setText("192.0.2.24")
+        form.alias.setText("workstation-test")
+        form.password.setText("fixture")
+        self.button(form, "nextStep")
+        form.username.setText("operator")
+        self.button(form, "nextStep")
+        snapshot = self.backend.profile_snapshot
+        self.backend.release.clear()
+
+        def delayed():
+            self.backend.release.wait(4)
+            return snapshot()
+
+        with patch.object(self.backend, "profile_snapshot", delayed):
+            self.window.reload_profiles(preserve_page=True)
+            try:
+                form.start.click()
+                self.assertIs(self.window.page, form)
+                self.assertFalse(form.start.isEnabled())
+            finally:
+                self.backend.release.set()
+            self.until(lambda: not self.window.busy)
+        self.button(form, "startInstall")
+        self.until(lambda: not self.window.busy)
+        self.assertEqual(self.backend.installed["alias"], "workstation-test")
+
+    def test_interrupted_install_keeps_log_available_while_refreshing_for_retry(self):
+        snapshot = self.backend.profile_snapshot
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed():
+            entered.set()
+            release.wait(4)
+            return snapshot()
+
+        self.backend.failure = ValueError("fixture interrupted")
+        with patch.object(self.backend, "profile_snapshot", delayed):
+            self.window.install({"alias": "test-retry", "host": "192.0.2.24", "apps": [], "resume": False})
+            try:
+                self.until(entered.is_set)
+                retry = self.window.page.findChild(QPushButton, "retryInstall")
+                self.assertFalse(retry.isEnabled())
+                self.button(self.window.page, "openLog")
+                self.assertEqual(self.backend.log_alias, "test-retry")
+            finally:
+                release.set()
+            self.until(lambda: not self.window.busy)
+            self.assertTrue(retry.isEnabled())
+
     def test_base_profile_connects_and_adds_apps_without_provider_settings(self):
         state = self.backend.states["demo"]
         state.update(apps=[], base_verified=True, description="Резерв")
@@ -1414,6 +1495,30 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(choice.isEnabled())
         self.assertEqual(dialog.findChild(QSpinBox, "setting-3x-ui-vpn_port").value(), 24443)
         self.assertFalse(dialog.findChild(QLineEdit, "setting-3x-ui-panel_path").isEnabled())
+
+    def test_reopening_profile_after_failed_addition_uses_saved_plan(self):
+        state = self.backend.states["demo"]
+        state.update(apps=[], base_verified=True)
+        state.pop("panel_path")
+        self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
+        options = {"3x-ui": {"panel_path": "/pending/"}}
+
+        def save_then_fail(profile, selected, settings, progress, *, on_phase):
+            state.update(apps=selected, app_status={"3x-ui": "pending"}, app_settings=settings,
+                         panel_path=settings["3x-ui"]["panel_path"])
+            raise ValueError("fixture interrupted")
+
+        with patch.object(self.backend, "add_applications", save_then_fail):
+            self.window.add_applications(self.window.page.state, ["3x-ui"], options)
+            self.until(lambda: not self.window.busy)
+        self.window.profiles.setCurrentRow(1)
+        self.window.profiles.setCurrentRow(0)
+        self.button(self.window.page, "addApplications")
+        dialog = self.app.activeModalWidget()
+        self.assertTrue(dialog.submit.isEnabled())
+        self.assertFalse(dialog.applications.checks["3x-ui"].isEnabled())
+        self.assertEqual(dialog.findChild(QLineEdit, "setting-3x-ui-panel_path").text(), "/pending/")
 
     def test_retry_can_replace_a_rejected_vpn_port_before_allocation(self):
         state = self.backend.states["demo"]

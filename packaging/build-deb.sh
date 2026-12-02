@@ -19,7 +19,21 @@ output=$(CDPATH='' cd -- "$output" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$root"
-python -m PyInstaller --noconfirm --distpath "$work/dist" --workpath "$work/build" SetupVPS.spec
+# Debian's interpreter is statically linked. Prefer its matching shared library
+# without changing the lookup order for Qt or other system libraries.
+mkdir "$work/python-lib"
+python - "$work/python-lib" <<'PY'
+import sys
+import sysconfig
+from pathlib import Path
+
+name = sysconfig.get_config_var('INSTSONAME')
+library = Path(sysconfig.get_config_var('LIBDIR')) / name
+(Path(sys.argv[1]) / name).symlink_to(library.resolve(strict=True))
+PY
+LD_LIBRARY_PATH="$work/python-lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    python -m PyInstaller --noconfirm --distpath "$work/dist" --workpath "$work/build" SetupVPS.spec
+XDG_CONFIG_HOME="$work/config" QT_QPA_PLATFORM=offscreen "$work/dist/SetupVPS/SetupVPS" --self-test
 stage=$work/package
 mkdir -p "$stage/opt" "$stage/usr/bin" "$stage/DEBIAN"
 mv "$work/dist/SetupVPS" "$stage/opt/setupvps"

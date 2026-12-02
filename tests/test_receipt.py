@@ -70,6 +70,13 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn(credentials, output)
         self.assertEqual(output.partition(credentials)[2].strip(), installer.SPEEDTEST_WARNING)
 
+    def test_linux_source_receipt_uses_its_own_python_for_offline_recovery(self):
+        executable = "/home/test user/SetupVPS/.venv/bin/python"
+        with patch.object(sys, "platform", "linux"), patch.object(sys, "executable", executable):
+            report = installer.saved_receipt("my-vps", self.state)
+        command, = (line for line in report.splitlines() if "--credentials-by-alias" in line)
+        self.assertEqual(shlex.split(command), [executable, "setup_vps.py", "--credentials-by-alias", "my-vps"])
+
     def test_enabling_optional_package_preserves_an_already_verified_os_update(self):
         self.state.update(ports=self.ports, cutover=True, verified=True, os_update_boot="confirmed-boot")
         profiles.save_state(self.state_path, self.state)
@@ -105,8 +112,11 @@ class ReceiptTests(unittest.TestCase):
         lines = [line.strip() for line in report.splitlines()]
         self.assertIn("ssh my-vps", lines)
         self.assertIn("http://127.0.0.1:18240/team/desk/", lines)
-        launcher = r".\setup.cmd" if sys.platform == "win32" else "python3 setup_vps.py"
-        self.assertIn(f"{launcher} --credentials-by-alias my-vps", lines)
+        command, = (line for line in lines if "--credentials-by-alias" in line)
+        if sys.platform == "win32":
+            self.assertEqual(command, r".\setup.cmd --credentials-by-alias my-vps")
+        else:
+            self.assertEqual(shlex.split(command), [sys.executable, "setup_vps.py", "--credentials-by-alias", "my-vps"])
         self.assertRegex(report, r"Первое VPN-подключение\s+24443/tcp")
         self.assertRegex(report, r"Пароль пользователя и 3x-ui +example-panel-password")
         self.assertRegex(report, r"Пароль root для su - +example-root-password")
@@ -229,6 +239,16 @@ class ReceiptTests(unittest.TestCase):
             self.assertIn(value, report)
         self.assertNotIn("http://", report)
         self.assertNotIn("ssh -", report)
+
+    def test_offline_details_survive_a_missing_legacy_shared_key(self):
+        self.state.update(layout=3, ports=self.ports, key="ssh-ed25519 Zml4dHVyZQ==")
+        profiles.save_state(self.state_path, self.state)
+        report = self.run_wizard("--credentials-by-alias", "my-vps")
+        self.assertIn(self.state["root"], report)
+        self.assertIn(self.state["user_password"], report)
+        self.assertIn("http://127.0.0.1:18240/team/desk/", report)
+        self.assertIn("IdentityFile", report)
+        self.assertNotIn(" -i ", report)
 
     def test_old_state_without_a_saved_panel_path_does_not_invent_a_url(self):
         del self.state["panel_path"], self.state["layout"]

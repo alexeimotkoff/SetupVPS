@@ -267,7 +267,7 @@ def save_state(path, data):
     atomic(path, raw)
 
 
-def read_state(path, *, protect_legacy=False, expected_installation=None):
+def read_state(path, *, protect_legacy=False, expected_installation=None, expected_host=None):
     """Callers migrating plaintext must hold the alias lock for the entire read and save."""
     raw = path.read_bytes()
     legacy_linux = False
@@ -320,6 +320,11 @@ def read_state(path, *, protect_legacy=False, expected_installation=None):
         raise ValueError(tr(
             "Для этого алиаса уже сохранена другая установка.",
             "Another installation is already saved under this alias.",
+        ))
+    if expected_host and normalize_ip(expected_host) != normalize_ip(state["host"]):
+        raise ValueError(tr(
+            "Указанный IP отличается от сохранённого для этого алиаса.",
+            "The IP address differs from the one saved for this alias.",
         ))
     if legacy_linux and protect_legacy:
         save_state(path, state)

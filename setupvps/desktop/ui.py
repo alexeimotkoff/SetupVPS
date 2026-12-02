@@ -115,14 +115,14 @@ def stylesheet(dark):
 class Operation(QThread):
     progress = Signal(str)
 
-    def __init__(self, owner, title, work, success, failure, unlock_alias, report_result=None):
+    def __init__(self, owner, title, work, success, failure, unlock_state, report_result=None):
         super().__init__(owner)
         self.title = title
         self.work = work
         self.success = success
         self.failure = failure
         self.report_result = report_result
-        self.unlock_alias = unlock_alias
+        self.unlock_state = unlock_state
         self.cancelled = False
         self.value = None
         self.error = None
@@ -138,7 +138,7 @@ class Operation(QThread):
         # finished can be delivered before the native thread has torn down its thread-local data.
         self.wait()
         self.work = self.success = self.failure = self.report_result = None
-        self.value = self.error = None
+        self.value = self.error = self.unlock_state = None
         self.deleteLater()
 
 
@@ -758,6 +758,9 @@ class InstallProgress(QWidget):
         self._retry.show()
         self._show_progress()
 
+    def set_busy(self, busy):
+        self._retry.setEnabled(not busy)
+
 
 class MainWindow(QMainWindow):
     notification_clicked = Signal()
@@ -1134,13 +1137,15 @@ class MainWindow(QMainWindow):
     def set_busy(self, busy):
         for control in (self.language_button, self.new, self.profiles, self.reload):
             control.setEnabled(not busy)
-        if isinstance(self.page, ProfilePage):
+        if isinstance(self.page, (ProfilePage, InstallProgress)):
             self.page.set_busy(busy)
+        elif isinstance(self.page, InstallForm):
+            self.page.setEnabled(not busy)
 
-    def run_task(self, title, work, success=None, failure=None, unlock_alias=None, *, report_result=None):
+    def run_task(self, title, work, success=None, failure=None, unlock_state=None, *, report_result=None):
         if self.busy or self.closed:
             return
-        job = Operation(self, title, work, success, failure, unlock_alias, report_result)
+        job = Operation(self, title, work, success, failure, unlock_state, report_result)
         self.job = job
         self.set_busy(True)
         self.notice(title + "…")
@@ -1164,9 +1169,9 @@ class MainWindow(QMainWindow):
             return
         self.job = None
         try:
-            if (job.unlock_alias and isinstance(job.error, KeyUnlockRequired)
+            if (job.unlock_state and isinstance(job.error, KeyUnlockRequired)
                     and not self.closing_after_job and not job.cancelled):
-                self.ask_unlock(job.unlock_alias, job.title, job.work, job.success, job.failure, job.report_result)
+                self.ask_unlock(job.unlock_state, job.title, job.work, job.success, job.failure, job.report_result)
                 return
             if job.report_result is not None and not job.cancelled:
                 job.report_result(job.error is None)
@@ -1194,7 +1199,9 @@ class MainWindow(QMainWindow):
             widget.accepted.connect(accepted)
         widget.open()
 
-    def ask_unlock(self, alias, title, work, success, failure, report_result=None):
+    def ask_unlock(self, state, title, work, success, failure, report_result=None):
+        alias = state["alias"]
+        installation = state.get("installation")
         form = FormDialog(self, tr("Разблокировать SSH-ключ", "Unlock SSH key"))
         form.body.addWidget(label(tr(
             "Введите кодовую фразу ключа профиля {alias}.",
@@ -1221,9 +1228,9 @@ class MainWindow(QMainWindow):
             self.run_task(tr(
                 "Разблокировка SSH-ключа",
                 "Unlocking SSH key"
-            ), lambda _: self.backend.unlock(alias, secret),
-                          lambda _: self.run_task(title, work, success, failure, alias, report_result=report_result),
-                          failure, alias, report_result=report_unlock_failure)
+            ), lambda _: self.backend.unlock(alias, secret, expected_installation=installation),
+                          lambda _: self.run_task(title, work, success, failure, state, report_result=report_result),
+                          failure, state, report_result=report_unlock_failure)
 
         def cancelled():
             if self.snapshot_cancel is not None and isinstance(self.page, ProfilePage):
@@ -1303,11 +1310,12 @@ class MainWindow(QMainWindow):
         def failed(error):
             page.interrupt(error)
             self.notice()
+            self.reload_profiles(preferred=alias, preserve_page=True)
 
         self.run_task(tr("Установка приложений", "Installing applications"),
                       lambda progress: self.backend.add_applications(state, requested, options, progress,
                                                                      on_phase=page.phase_changed.emit),
-                      completed, failed, unlock_alias=alias,
+                      completed, failed, unlock_state=state,
                       report_result=lambda success: self.report_install_result(state, success, added_apps=requested))
 
     def retry_install(self, alias, draft):
@@ -1332,19 +1340,20 @@ class MainWindow(QMainWindow):
     def open_console(self):
         if not self.page.connected:
             return
-        alias = self.page.state["alias"]
-        installation = self.page.state.get("installation")
+        state = self.page.state
+        alias, installation = state["alias"], state.get("installation")
         self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"),
                       lambda _: self.backend.open_console(alias, expected_installation=installation),
-                      lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_alias=alias)
+                      lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_state=state)
 
     def open_panel(self):
         if not self.page.connected:
             return
-        alias = self.page.state["alias"]
+        state = self.page.state
+        alias = state["alias"]
         self.run_task(tr("Подключение к 3x-ui", "Connecting to 3x-ui"), lambda _: self.backend.open_panel(alias),
                       lambda _: self.notice(tr("Панель открыта в браузере.", "Panel opened in the browser.")),
-                      unlock_alias=alias)
+                      unlock_state=state)
 
     def check_connection(self):
         page = self.page
@@ -1366,7 +1375,7 @@ class MainWindow(QMainWindow):
             return
         alias = page.state["alias"]
         if self.job is not None:
-            if self.job.unlock_alias != alias:
+            if not self.job.unlock_state or self.job.unlock_state["alias"] != alias:
                 return
             self.job.cancelled = True
         if self.snapshot_cancel is not None:
@@ -1521,7 +1530,7 @@ class MainWindow(QMainWindow):
 
         title = (tr("Подключение к VPS", "Connecting to the VPS") if connect
                  else tr("Чтение данных с VPS", "Reading data from the VPS"))
-        self.run_task(title, work, loaded, failed, alias)
+        self.run_task(title, work, loaded, failed, page.state)
         if operation_failed:
             self.notice(message, True)
 
@@ -1565,7 +1574,7 @@ class MainWindow(QMainWindow):
                 return
             self.load_snapshot(message=str(error), operation_failed=True)
 
-        self.run_task(title, work, completed, failed, alias)
+        self.run_task(title, work, completed, failed, page.state)
 
     def add_client(self):
         dialog = ClientDialog(self, self.page.available_inbounds())

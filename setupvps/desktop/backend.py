@@ -434,8 +434,8 @@ class DesktopBackend:
             self.sshdir, profiles.trust_option(key, state) or "~/.ssh/known_hosts"
         )
 
-    def unlock(self, alias, passphrase):
-        state = self._configured(alias)
+    def unlock(self, alias, passphrase, *, expected_installation=None):
+        state = self._configured(alias, expected_installation=expected_installation)
         identity, _ = self._identity(state)
         unlock_profile(state, identity, passphrase=passphrase)
 

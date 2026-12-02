@@ -182,6 +182,13 @@ def _unlock_key(path, fingerprint, passphrase, notify):
     identity = openssh.agent_identity(fingerprint)
     if identity:
         return identity
+    if sys.platform == "linux":
+        info = path.stat()
+        if info.st_uid == os.getuid() and info.st_mode & 0o077:
+            raise ValueError(tr(
+                "OpenSSH отклонил права доступа к ключу {path}. Оставьте доступ только владельцу (chmod 600).",
+                "OpenSSH rejected the permissions on {path}. Restrict the key to its owner (chmod 600).",
+            ).format(path=path))
     if not passphrase:
         raise KeyUnlockRequired(tr(
             "Введите кодовую фразу SSH-ключа {filename}.",
@@ -357,7 +364,10 @@ def run_install(settings, progress, *, on_phase=None):
             "Installation from the desktop app requires Windows or Linux with OpenSSH."
         ))
     values = _settings(settings)
-    private = Path.home() / ".ssh/vps-setup"
+    sshdir = Path.home() / ".ssh"
+    sshdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private = sshdir / "vps-setup"
+    private.mkdir(mode=0o700, exist_ok=True)
     with RunLog(private, values["alias"], progress, installation=True, on_phase=on_phase) as log:
         log.hide(values["bootstrap_password"], values["bootstrap_key_passphrase"], values["key_passphrase"])
         desktop = DesktopAuth(values, log.note, values["key_passphrase"])
