@@ -11,6 +11,8 @@ import secrets
 import shlex
 import stat
 import string
+import subprocess
+import sys
 import tempfile
 import unicodedata
 import uuid
@@ -173,13 +175,101 @@ def dpapi(data, encrypt):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
+LINUX_PROFILE_HEADER = b"SETUPVPS-FERNET-1\n"
+
+
+def _secret_tool(key_id, key=None):
+    attributes = ["application", "SetupVPS", "profile-key", key_id]
+    operation = ["lookup"] if key is None else ["store", "--label=SetupVPS profile key"]
+    try:
+        result = subprocess.run(
+            ["secret-tool", *operation, *attributes], input=key or b"", capture_output=True, timeout=30
+        )
+        if result.returncode == 0 and (key is not None or result.stdout.strip()):
+            return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise ValueError(tr(
+        "Не удалось получить доступ к ключу профиля в Secret Service. Установите libsecret-tools, "
+        "разблокируйте связку ключей вашего сеанса и при необходимости восстановите исходный ключ из копии.",
+        "Could not access the profile key in Secret Service. Install libsecret-tools, unlock your session "
+        "keyring and, if the key is missing, restore the original key from backup.",
+    ))
+
+
+def _damaged_profile():
+    return ValueError(tr(
+        "Файл профиля повреждён или имеет неизвестный формат. Восстановите файл и его ключ из резервной копии.",
+        "The profile is damaged or has an unknown format. Restore the file and its key from backup.",
+    ))
+
+
+def _profile_cipher(key_id):
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        raise ValueError(tr(
+            "Для шифрования профиля установите пакет Python cryptography.",
+            "Install the Python cryptography package to encrypt or decrypt profiles.",
+        )) from None
+
+    if key_id is None:
+        # Never replace a key. An archive or a concurrent writer can still refer to it.
+        key_id = uuid.uuid4().hex
+        _secret_tool(key_id, Fernet.generate_key())
+    key = _secret_tool(key_id)
+    try:
+        return key_id, Fernet(key)
+    except ValueError:
+        raise _damaged_profile() from None
+
+
+def _open_linux_profile(raw):
+    key_id, separator, token = raw[len(LINUX_PROFILE_HEADER):].partition(b"\n")
+    if not separator or not re.fullmatch(rb"[0-9a-f]{32}", key_id):
+        raise _damaged_profile()
+    key_id, cipher = _profile_cipher(key_id.decode("ascii"))
+    from cryptography.fernet import InvalidToken
+
+    try:
+        return key_id, cipher, cipher.decrypt(token)
+    except InvalidToken:
+        raise _damaged_profile() from None
+
+
+def _profile_json(raw):
+    try:
+        state = json.loads(raw)
+    except ValueError:
+        raise _damaged_profile() from None
+    if not isinstance(state, dict):
+        raise _damaged_profile()
+    return state
+
+
 def save_state(path, data):
     raw = json.dumps(data).encode()
-    atomic(path, b"DPAPI\n" + dpapi(raw, True) if os.name == "nt" else raw)
+    if os.name == "nt":
+        raw = b"DPAPI\n" + dpapi(raw, True)
+    elif sys.platform == "linux":
+        try:
+            previous = path.read_bytes()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None and previous.startswith(LINUX_PROFILE_HEADER):
+            key_id, cipher, _ = _open_linux_profile(previous)
+        else:
+            if previous is not None:
+                _profile_json(previous)
+            key_id, cipher = _profile_cipher(None)
+        raw = LINUX_PROFILE_HEADER + key_id.encode("ascii") + b"\n" + cipher.encrypt(raw)
+    atomic(path, raw)
 
 
-def read_state(path):
+def read_state(path, *, protect_legacy=False):
+    """Callers migrating plaintext must hold the alias lock for the entire read and save."""
     raw = path.read_bytes()
+    legacy_linux = False
     if os.name == "nt":
         if not raw.startswith(b"DPAPI\n"):
             raise ValueError(tr(
@@ -187,7 +277,12 @@ def read_state(path):
                 "Unexpected credentials file format",
             ))
         raw = dpapi(raw[6:], False)
-    state = json.loads(raw)
+    elif sys.platform == "linux":
+        if raw.startswith(LINUX_PROFILE_HEADER):
+            _, _, raw = _open_linux_profile(raw)
+        else:
+            legacy_linux = True
+    state = _profile_json(raw) if sys.platform == "linux" else json.loads(raw)
     if "username" not in state and "installation" in state and "root" in state:
         # Older versions used the actual OS login as the field name for its password.
         fields = {
@@ -220,6 +315,8 @@ def read_state(path):
         state["user_password"] = state.pop(names[0])
     if "username" in state:
         validate_username(state["username"])
+    if legacy_linux and protect_legacy:
+        save_state(path, state)
     return state
 
 

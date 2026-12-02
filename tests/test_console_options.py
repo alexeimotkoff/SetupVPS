@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import setup_vps
+from tests.profile_store import use_test_keyring
 from setupvps import installer, openssh, profiles
 from setupvps.log import RunLog, latest_install_log
 from setupvps.server import provision
@@ -174,6 +175,7 @@ class ConsoleLanguageTests(unittest.TestCase):
 
 class ProfileDescriptionTests(unittest.TestCase):
     def setUp(self):
+        use_test_keyring(self)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
@@ -259,6 +261,7 @@ class ProfileDescriptionTests(unittest.TestCase):
 
 class OptionalSpeedtestTests(unittest.TestCase):
     def test_console_wizard_saves_choice_and_can_disable_it_after_interruption(self):
+        use_test_keyring(self)
         with patch.dict(os.environ), tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
                 patch.object(openssh, "ssh_config", return_value={}), \
                 patch.object(openssh, "public_key", side_effect=ValueError("fixture stop")), \

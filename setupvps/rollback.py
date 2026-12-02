@@ -67,7 +67,7 @@ def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, e
                     "There is no active installation for {}. You can start a new one.",
                 ).format(alias))
             return
-        state = profiles.read_state(active)
+        state = profiles.read_state(active, protect_legacy=True)
         if expected_installation is not None and state["installation"] != expected_installation:
             raise ValueError(tr(
                 "За этим алиасом уже другая установка. Проверьте выбранный профиль VPS.",
