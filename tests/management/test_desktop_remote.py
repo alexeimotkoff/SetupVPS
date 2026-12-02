@@ -14,8 +14,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from setupvps.server import provision, vps_client, vps_ports, vps_trojan
-from .test_port_firewall import StackFixture
-from .test_vps_client import PanelFixture, PinFixture, inbound
+from tests.management.test_port_firewall import StackFixture
+from tests.management.test_vps_client import PanelFixture, PinFixture, inbound
 
 
 INSTANCE = "5661cef7-9ab9-4be0-a25c-a402a060e235"

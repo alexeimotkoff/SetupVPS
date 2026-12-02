@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from .test_desktop_ui import OfflineBackend
+from tests.desktop.test_desktop_ui import OfflineBackend
 
 
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
