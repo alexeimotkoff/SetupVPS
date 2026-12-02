@@ -131,7 +131,15 @@ class Operation(QThread):
         try:
             self.value = self.work(self.progress.emit)
         except Exception as error:
-            self.error = error
+            # Retain the error type and message without carrying worker frames into a GUI callback.
+            self.error = error.with_traceback(None)
+
+    def dispose(self):
+        # finished can be delivered before the native thread has torn down its thread-local data.
+        self.wait()
+        self.work = self.success = self.failure = self.report_result = None
+        self.value = self.error = None
+        self.deleteLater()
 
 
 def table(headers):
@@ -1155,7 +1163,6 @@ class MainWindow(QMainWindow):
         if job is None or self.sender() != job:
             return
         self.job = None
-        job.deleteLater()
         try:
             if (job.unlock_alias and isinstance(job.error, KeyUnlockRequired)
                     and not self.closing_after_job and not job.cancelled):
@@ -1177,6 +1184,7 @@ class MainWindow(QMainWindow):
             else:
                 self.notice(str(job.error), True)
         finally:
+            job.dispose()
             # A completion callback can start a refresh before the profile becomes interactive.
             self.set_busy(self.busy)
 
@@ -1383,13 +1391,15 @@ class MainWindow(QMainWindow):
             return
         self.disconnect_job = None
         self.set_busy(self.busy)
-        job.deleteLater()
-        if self.closing_after_job:
-            self.close()
-        elif job.error is not None:
-            self.notice(str(job.error), True)
-        else:
-            job.success(None)
+        try:
+            if self.closing_after_job:
+                self.close()
+            elif job.error is not None:
+                self.notice(str(job.error), True)
+            else:
+                job.success(None)
+        finally:
+            job.dispose()
 
     def delete_profile(self, state):
         if self.busy:
@@ -1452,6 +1462,7 @@ class MainWindow(QMainWindow):
 
     def load_snapshot(self, *, connect=False, message="", operation_failed=False):
         page = self.page
+        backend, has_panel = self.backend, page.has_panel
         alias = page.state["alias"]
         installation = page.state.get("installation")
         cancel = self.snapshot_cancel = threading.Event()
@@ -1472,15 +1483,15 @@ class MainWindow(QMainWindow):
         def work(progress):
             try:
                 if connect:
-                    data = self.backend.connect(alias, progress, cancel_event=cancel,
-                                                expected_installation=installation)
-                    return prepare(data) if page.has_panel else None
-                return prepare(self.backend.manage(alias, "snapshot"))
+                    data = backend.connect(alias, progress, cancel_event=cancel,
+                                           expected_installation=installation)
+                    return prepare(data) if has_panel else None
+                return prepare(backend.manage(alias, "snapshot"))
             except Exception:
                 # Only repeat the read on the same live SSH session. Disconnect interrupts the wait.
-                if not page.has_panel or not self.backend.is_connected(alias, installation) or cancel.wait(SNAPSHOT_RETRY_DELAY):
+                if not has_panel or not backend.is_connected(alias, installation) or cancel.wait(SNAPSHOT_RETRY_DELAY):
                     raise
-            return prepare(self.backend.manage(alias, "snapshot"))
+            return prepare(backend.manage(alias, "snapshot"))
 
         def loaded(result):
             self.snapshot_cancel = None

@@ -1,7 +1,11 @@
 import importlib.util
 import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
+
+from tests.desktop import delete_widget
 
 
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
@@ -20,6 +24,20 @@ class DesktopProgressCredentialsTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_native_qt_setters_survive_repeated_calls(self):
+        # A PySide 6.12.0 void setter consumed a borrowed None reference on Python 3.11.
+        # Run separately so a broken binding reports a single failed test with its native traceback.
+        script = """
+from PySide6.QtWidgets import QApplication, QWidget
+app = QApplication([])
+widget = QWidget()
+for index in range(100_000):
+    widget.setEnabled(bool(index % 2))
+"""
+        process = subprocess.run([sys.executable, "-X", "faulthandler", "-c", script],
+                                 capture_output=True, timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr.decode(errors="replace"))
+
     def progress(self):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -28,7 +46,7 @@ class DesktopProgressCredentialsTests(unittest.TestCase):
         page = InstallProgress("demo", "192.0.2.10", lambda: None)
         scroll.setWidget(page)
         scroll.show()
-        self.addCleanup(scroll.close)
+        self.addCleanup(delete_widget, scroll)
         self.app.processEvents()
         return scroll, page
 
@@ -91,8 +109,8 @@ class DesktopProgressCredentialsTests(unittest.TestCase):
         with patch.dict(applications.APPLICATIONS, sample=module):
             base = InstallProgress("demo", "192.0.2.24", lambda: None, app_ids=[])
             add = InstallProgress("demo", "192.0.2.24", lambda: None, app_ids=["sample"], adding=True)
-            self.addCleanup(base.close)
-            self.addCleanup(add.close)
+            self.addCleanup(delete_widget, base)
+            self.addCleanup(delete_widget, add)
             base.set_phase("firewall", "firewall")
             before = base.indicator.value()
             base.set_phase("build", "build")
@@ -164,7 +182,7 @@ class DesktopProgressCredentialsTests(unittest.TestCase):
         page.setStyleSheet(stylesheet(False))
         page.tabs.setCurrentWidget(page.credentials_page)
         page.show()
-        self.addCleanup(page.close)
+        self.addCleanup(delete_widget, page)
         self.app.processEvents()
         reveal, copy, receipt = (page.findChild(QPushButton, name) for name in
                                  ("revealCredential0", "copyCredential0", "copyReceipt"))

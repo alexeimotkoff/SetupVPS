@@ -8,8 +8,11 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
+
+from tests.desktop import delete_widget
 
 
 QT_AVAILABLE = importlib.util.find_spec("PySide6") is not None
@@ -246,7 +249,7 @@ class DesktopUiTests(unittest.TestCase):
                     released.set()
                     window.close()
                     self.until(lambda: window.closed and not window.busy)
-                    window.deleteLater()
+                    delete_widget(window)
 
     def test_header_icons_group_refresh_disconnect_and_delete_in_both_connection_states(self):
         page = self.window.page
@@ -306,7 +309,7 @@ class DesktopUiTests(unittest.TestCase):
                 finally:
                     second.close()
                     self.until(lambda: second.closed)
-                    second.deleteLater()
+                    delete_widget(second)
 
     def test_system_theme_follows_os_changes_and_can_be_selected_again(self):
         from setupvps.desktop.ui import stylesheet
@@ -325,6 +328,31 @@ class DesktopUiTests(unittest.TestCase):
             hints.colorSchemeChanged.emit(scheme)
             self.assertEqual(self.window.styleSheet(), stylesheet(scheme == Qt.ColorScheme.Dark))
             self.assertTrue(choices["Системная"].isChecked())
+
+    def test_finished_job_releases_callbacks_and_worker_traceback_on_gui_thread(self):
+        errors, released = [], []
+        gui_thread = threading.get_ident()
+
+        class Work:
+            def __call__(self, progress):
+                raise ValueError("fixture failure")
+
+        class Report:
+            def __call__(self, error):
+                errors.append(error)
+
+        work, report = Work(), Report()
+        for callback in (work, report):
+            weakref.finalize(callback, lambda: released.append(threading.get_ident()))
+        del callback
+        self.window.run_task("fixture", work, failure=report)
+        job = self.window.job
+        del work, report
+        self.until(lambda: not self.window.busy)
+        self.assertEqual(str(errors[0]), "fixture failure")
+        self.assertIsNone(errors[0].__traceback__)
+        self.assertIsNone(job.work)
+        self.assertEqual(released, [gui_thread, gui_thread])
 
     def test_connect_gate_blocks_remote_actions_until_connected_and_returns_on_disconnect(self):
         page = self.window.page
@@ -1347,7 +1375,7 @@ class DesktopUiTests(unittest.TestCase):
             for selected in (["example"], ["3x-ui", "example"]):
                 with self.subTest(selected=selected):
                     form = InstallForm()
-                    self.addCleanup(form.close)
+                    self.addCleanup(delete_widget, form)
                     form.host.setText("192.0.2.4")
                     form.alias.setText("sample")
                     form.password.setText("fixture")
@@ -1493,7 +1521,7 @@ class DesktopUiTests(unittest.TestCase):
         for lang, waiting in (("ru", "Ожидание освобождения блокировки APT"), ("en", "Waiting for the APT lock")):
             with self.subTest(lang=lang), patch.dict(os.environ, SETUPVPS_LANGUAGE=lang), tempfile.TemporaryDirectory() as root:
                 page = InstallProgress("fixture", "192.0.2.1", lambda: None)
-                self.addCleanup(page.close)
+                self.addCleanup(delete_widget, page)
                 with RunLog(Path(root), "fixture", page.append, on_phase=page.phase_changed.emit) as log, \
                         patch.object(provision, "event", side_effect=lambda **event: log.note(event["info"])):
                     log.step("APT", phase="update")
