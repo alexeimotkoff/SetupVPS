@@ -17,8 +17,9 @@
 
 | Where | What you need |
 | --- | --- |
+| Linux desktop | Debian 12/13 or Ubuntu 24.04 LTS, amd64. Install the `.deb` with APT and run SetupVPS as your logged-in user. Unlock the Secret Service keyring for profile access and use the session SSH agent for protected keys. |
 | Windows PC | For the console wizard from source, install Python 3.9 or later. Select **Add python.exe to PATH** if offered. For the desktop app from source use Python 3.10 or later. The standalone exe includes Python. [Python for Windows](https://www.python.org/downloads/windows/) |
-| SSH client | Windows OpenSSH Client. If Windows cannot find `ssh`, open **Optional features** from Start and add **OpenSSH Client**. [OpenSSH on Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse) |
+| SSH client | Linux uses `openssh-client`. Windows uses OpenSSH Client. If Windows cannot find `ssh`, open **Optional features** from Start and add **OpenSSH Client**. [OpenSSH on Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse) |
 | VPS | A fresh Ubuntu 20.04 LTS or later, or Debian 11 or later, on `amd64` or `arm64`, with systemd, system Python 3.8+. Installing 3x-ui also requires Docker Engine 28+ to be available for the release. The wizard installs the required packages. Debian 10 with its stock repositories is unsupported. |
 | Memory and storage | For the 3x-ui build, with less than 4 GiB of available VPS memory, the wizard requires at least 2 GiB of active swap and can create and verify a swap file before changing SSH. Allow 1 GiB for sources and 6 GiB for Docker image storage. If these share a filesystem, allow 7 GiB, or 9 GiB if the swap file will also go there. The wizard checks `/boot` for kernel and initramfs space before SSH cutover and again before upgrading packages. |
 | Outbound network | Base setup needs the OS package repositories. Installing 3x-ui also needs GitHub and the image and build dependency registries. An IPv6-only VPS needs NAT64 or a configured proxy to reach IPv4-only services. |
@@ -95,7 +96,7 @@ During APT downloads, the wizard reports the mirror and transfer progress. Three
 
 On Ubuntu, setup starts with the VPS's configured APT sources. After a network failure reaching `security.ubuntu.com`, it retries using an official country mirror if one is configured for that release. It uses a temporary copy of the sources with their original signature settings. If there is no eligible mirror, setup retries the original source. A signature error stops the operation. Debian uses its own sources.
 
-**To resume on the same VPS**, check the stage, error and log path at the end of the output. Resolve the cause, then run the wizard from the same PC and Windows account. Enter the previous IP, alias, initial SSH port and provider username. If you originally passed command-line options, repeat the command. Resume uses the application plan and progress saved on the PC and VPS, along with the original key, ports and passwords. An explicit empty list means base setup only. Older profiles without an application list retain the original 3x-ui plan. To extend a verified profile, use **Add applications**.
+**To resume on the same VPS**, check the stage, error and log path at the end of the output. Resolve the cause, then run the wizard from the same PC and workstation account. Enter the previous IP, alias, initial SSH port and provider username. If you originally passed command-line options, repeat the command. Resume uses the application plan and progress saved on the PC and VPS, along with the original key, ports and passwords. An explicit empty list means base setup only. Older profiles without an application list retain the original 3x-ui plan. To extend a verified profile, use **Add applications**.
 
 The original provider login can stop working before the local SSH alias is written. Run the same wizard command even if `ssh my-vps` does not resolve yet. If `su` asks for the new root password, you can view the saved value privately in another PowerShell window with `.\setup.cmd --credentials-by-alias my-vps`.
 
@@ -291,6 +292,8 @@ The rule recognizes unknown Trojan credentials without fallback, unknown VLESS U
 Xray logs under `/root/3x-ui/logs` contain client IPs and may contain destination addresses. A timer checks every ten minutes. Rotation happens daily or when a file exceeds 8 MiB. Files can grow between checks. Each log keeps up to three compressed archives, with archives older than seven days removed during rotation. Docker retains up to three 10 MB files for the panel's console log.
 
 ### Files on the PC
+
+On Linux the directories below start at `~/.ssh/`. Each `.state` is encrypted with a key held by Secret Service. Restoring a profile or rollback archive needs the saved keyring and SSH files from that account. Legacy Linux JSON profiles are encrypted on the next update.
 
 | Location | Contents |
 | --- | --- |

@@ -1,6 +1,6 @@
 # SetupVPS
 
-SetupVPS provisions a fresh Ubuntu or Debian VPS from Windows over OpenSSH. It installs 3x-ui, Xray and PostgreSQL, exposes the panel through an SSH tunnel and publishes the first VPN port. The operator creates inbounds and clients afterwards.
+SetupVPS provisions a fresh Ubuntu or Debian VPS from a Windows or Debian/Ubuntu desktop over OpenSSH. It installs 3x-ui, Xray and PostgreSQL, exposes the panel through an SSH tunnel and publishes the first VPN port. The operator creates inbounds and clients afterwards.
 
 ## Start here
 
@@ -27,6 +27,8 @@ SetupVPS provisions a fresh Ubuntu or Debian VPS from Windows over OpenSSH. It i
 
 ## Verification
 
+For the Linux amd64 desktop, build the `.deb` on Debian 12 with `packaging/build-deb.sh VERSION`. The desktop CI installs the same package on Debian 12/13 and Ubuntu 24.04 and runs `packaging/check-installed.sh` with X11 and Wayland. Real Secret Service tests use a private D-Bus session and a disposable keyring. The OpenSSH authentication fixture listens on loopback.
+
 The Windows release checks run on **Windows 11 x64**. The build preceding the package reorganization passed the PySide6 UI tests and `SetupVPS.exe --self-test` on that platform.
 
 Run from the repository root. Install `requirements-desktop.txt` in a Python 3.10+ virtual environment for offscreen Qt tests.
@@ -38,6 +40,6 @@ git diff --check
 
 For an architectural check, run `/path/to/deslop-please --lang python` from the repository root. On Linux or WSL, unpack the release archive for your CPU into a temporary directory. The binary runs without Rust or the desktop dependencies. [deslop-please v0.2.0 binaries and checksums](https://github.com/deterministic-machines/deslop-please/releases/tag/v0.2.0)
 
-Linux tests cover server logic. Report platform skips and label checks that used fixtures. Check DPAPI, Windows OpenSSH and the launchers on Windows. `desktop.cmd` runs from source. For packaging or payload changes, build with `SetupVPS.spec` on Windows and run `dist\SetupVPS.exe --self-test`. [Build instructions](README.md#run-or-build-the-app-from-source)
+Linux tests cover the server, workstation and desktop logic. Report platform skips and label checks that used fixtures. Check DPAPI, Windows OpenSSH and the launchers on Windows. `desktop.cmd` runs from source. For packaging or payload changes, build with `SetupVPS.spec` on Windows and run `dist\SetupVPS.exe --self-test`. [Build instructions](README.md#run-or-build-the-app-from-source)
 
 Use a live VPS only for the requested operation and target. Keep credentials, SSH keys, state files, client links and real logs out of patches. Use examples such as `my-vps` and `203.0.113.10`.

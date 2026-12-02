@@ -2,20 +2,22 @@
 
 English · [Русский](README.ru.md)
 
-SetupVPS prepares a fresh Ubuntu or Debian VPS from Windows. Base setup updates the OS, creates a key for SSH access, configures the firewall and protects SSH with Fail2ban. Use the local shortcut, for example `ssh my-vps`, to sign in. If you want to create VPN connections, install 3x-ui during setup or add it later.
+SetupVPS prepares a fresh Ubuntu or Debian VPS from a Windows, Debian or Ubuntu workstation. Base setup updates the OS, creates a key for SSH access, configures the firewall and protects SSH with Fail2ban. Use the local shortcut, for example `ssh my-vps`, to sign in. If you want to create VPN connections, install 3x-ui during setup or add it later.
 
 ## Choose how to set up your VPS
 
-Have the VPS IP address, SSH port, username and password or private key from your hosting provider ready. The initial account must be `root` or have passwordless `sudo`. All three paths use Windows OpenSSH Client. If Windows cannot find `ssh`, add **OpenSSH Client** in **Optional features**.
+Have the VPS IP address, SSH port, username and password or private key from your hosting provider ready. The initial account must be `root` or have passwordless `sudo`. The workstation uses OpenSSH Client. If Windows cannot find `ssh`, add **OpenSSH Client** in **Optional features**.
 
 If your provider filters incoming connections, allow the TCP port labelled `SSH` in the wizard’s output. When installing 3x-ui, also allow the first VPN port labelled `Xray TCP`.
 
 <details>
-<summary><strong>1. Desktop app for Windows</strong> — download one executable and follow the wizard</summary>
+<summary><strong>1. Desktop app for Windows, Debian and Ubuntu</strong> — install the app and follow the wizard</summary>
 
 ### Quick start
 
-1. Open the latest GitHub release. Under **Assets**, download **SetupVPS.exe** and double-click it. The executable includes Python, the interface and the installer. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Download SetupVPS.exe](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/SetupVPS.exe)
+**On Debian 12/13 or Ubuntu 24.04 LTS (amd64)**, download the `setupvps-linux-amd64` artifact from a successful Desktop packages run and extract it. In the directory containing the `.deb`, run `sudo apt install ./setupvps_*_amd64.deb`. Start **SetupVPS** from the applications menu or run `setupvps` as your desktop user. The app uses your session keyring and uses `ssh-agent` for passphrase-protected keys. Continue at step 2. [Desktop packages](https://github.com/alexeimotkoff/SetupVPS/actions/workflows/desktop-build.yml)
+
+1. **On Windows**, open the latest GitHub release. Under **Assets**, download **SetupVPS.exe** and double-click it. The executable includes Python, the interface and the installer. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Download SetupVPS.exe](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/SetupVPS.exe)
 2. Click **Set up VPS**. Enter the provider's IP, give the VPS an unused local name such as `my-vps`, and enter the provider's password or select its private key file. Keep `root` and port `22` if they match your provider's details. **Description** is an optional label of up to 20 characters.
 3. Choose a new OS username, for example `vpsuser`, different from the provider account. On **Applications**, leave all boxes clear for SSH only, or select **3x-ui** for VPN management. With 3x-ui selected, leave the VPN port and panel path blank to choose them automatically. The SSH key passphrase and Speedtest are optional with either choice.
 4. Click **Start installation** and leave the window open through the reboot. The app saves the SSH host key on first contact and checks it on subsequent connections. When setup finishes, select the VPS and click **Connect**. Use **SSH console** to open a shell. If you installed 3x-ui, click **Open 3x-ui** and sign in with the user credentials on **Login details**.
@@ -36,9 +38,9 @@ All profiles support SSH and offline login details. 3x-ui adds panel access, cli
 | Resume an interrupted installation | Select the same VPS and click **Resume installation**. If `security.ubuntu.com` has a network failure, the wizard checks for a configured Ubuntu country mirror automatically. Debian uses its own repositories. |
 | Remove a local profile | Right-click the VPS and choose **Delete VPS…**. This archives its local keys and settings. The server keeps running until you delete it separately in the provider's control panel. |
 
-**Remember passwords and passphrases on this PC** saves the provider password or its key's passphrase and the new SSH key's passphrase for this profile. Windows encrypts them for the current Windows account. This lets the wizard fill them in when resuming. The profile always saves the generated OS user and root passwords. Installing 3x-ui adds panel and database login details. If you change a password on the server yourself, the profile still shows the saved value.
+**Remember passwords and passphrases on this PC** saves the provider password or its key's passphrase and the new SSH key's passphrase for this profile. Windows encrypts the profile using DPAPI. Linux encrypts it with a key stored in your desktop Secret Service keyring. Unlock that keyring when prompted. Keep a backup of the keyring together with your SSH files to restore profiles and rollback archives. This lets the wizard fill them in when resuming. The profile always saves the generated OS user and root passwords. Installing 3x-ui adds panel and database login details. If you change a password on the server yourself, the profile still shows the saved value.
 
-The globe beside the theme button switches between English, Russian and the Windows display language. With that default, Russian Windows uses Russian and all other languages use English. The theme button offers system, light and dark modes. While setup runs, scroll up to read earlier output or return to the bottom to follow it. SetupVPS sends a Windows notification after VPS setup and after installing applications from a server profile.
+The globe beside the theme button switches between English, Russian and the system language. With that default, a Russian desktop uses Russian and other languages use English. The theme button offers system, light and dark modes. While setup runs, scroll up to read earlier output or return to the bottom to follow it. On Windows, SetupVPS sends a notification after VPS setup and after installing applications from a server profile.
 
 ### Run or build the app from source
 
@@ -53,6 +55,17 @@ python -m venv .venv
 ```
 
 Run `dist\SetupVPS.exe` or copy that file to another Windows PC with OpenSSH Client.
+
+For a Linux source run, install `python3-venv`, `openssh-client`, `libsecret-tools`, a Secret Service provider such as `gnome-keyring`, and `libxcb-cursor0` on your desktop. In the project directory run:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-desktop.txt
+python setup_desktop.py
+```
+
+To build the common amd64 `.deb`, use Debian 12 and the build dependencies listed in the [desktop workflow](.github/workflows/desktop-build.yml). From the active environment run `python -m pip install 'PyInstaller>=6.16,<7'` and `packaging/build-deb.sh 0~local1`. The package appears in `dist/`.
 
 </details>
 
@@ -107,6 +120,7 @@ With another assistant, open the skill file directly and ask it to follow the st
 | SSH and firewall | Each VPS gets its own Ed25519 key and SSH port. The wizard tests the new login before disabling SSH password authentication and direct root login. UFW and nftables allow SSH and published VPN ports. A separate provider firewall must also allow the new SSH port and any published VPN ports. |
 | Panel and VPN | With 3x-ui selected, Docker runs 3x-ui, Xray and PostgreSQL. The panel listens on a loopback port on the VPS. SSH forwards a local port on your PC to it. The first VPN port is published for an inbound you create later. The built-in Trojan profile uses TCP without TLS. Closing the SSH tunnel closes panel access. Configured VPN connections continue to work. [Ports and routing](docs/reference.md#machine-setup) |
 | Installation and recovery | Setup updates the installed OS release and reboots the VPS. During APT downloads it shows the source and transfer progress. After three minutes without progress or a transient network error, it waits 60 seconds and retries once. Package lock waits are reported separately. An optional Speedtest failure is logged as a warning. [Recovery and rollback](docs/reference.md#recovery) |
+| Files on Linux | SSH aliases live in `~/.ssh/config`. Profiles, keys, logs and rollback archives are under `~/.ssh/vps-setup/`. The profile encryption keys live in your desktop keyring. |
 | Files on Windows | SSH aliases live in `%USERPROFILE%\.ssh\config`. Under `%USERPROFILE%\.ssh\vps-setup\`, `<alias>.state` holds the encrypted profile, `instances\` holds the keys, `logs\` holds the logs, and `rollback\` holds archived profiles. Desktop preferences are stored in `HKEY_CURRENT_USER\Software\SetupVPS\Desktop`. |
 
 For implementation work, start with the repository instructions and the map of the Windows wizard, server provisioner and management tools. [AGENTS.md](AGENTS.md) · [Architecture](docs/architecture.md)
