@@ -88,7 +88,7 @@ def direct_ssh_command(host, key, state):
     return " ".join([*command, f"{state['username']}@{host}"])
 
 
-def receipt(alias, host, key, state):
+def receipt(alias, host, key, state, *, sshdir=None):
     ports = state.get("ports")
     verified = state.get("verified", False)
     has_panel = PANEL_APP in profiles.connection_apps(state)
@@ -99,8 +99,8 @@ def receipt(alias, host, key, state):
     sections = [tr("SetupVPS · {}\nСервер    {} · {}", "SetupVPS · {}\nServer    {} · {}").format(status, alias, host)]
 
     if verified:
-        sections.append(tr("1. Подключитесь к VPS из PowerShell\n   ssh {}",
-                           "1. Connect to the VPS from PowerShell\n   ssh {}").format(alias))
+        sections.append(tr("1. Подключитесь к VPS из терминала\n   ssh {}",
+                           "1. Connect to the VPS from a terminal\n   ssh {}").format(alias))
     else:
         sections.append(tr(
             "Чтобы продолжить, запустите мастер с теми же IP и алиасом.\n"
@@ -150,23 +150,34 @@ def receipt(alias, host, key, state):
         ) if has_panel else tr("Порты сервера\n   SSH                          {ssh}/tcp",
                               "Server ports\n   SSH                          {ssh}/tcp")
         sections.append(roles.format(**ports))
-        direct = direct_ssh_command(host, key, state)
-        heading = (tr("Подключение по IP с туннелем к панели", "Connect by IP with a tunnel to the panel")
-                   if has_panel else tr("Подключение по IP", "Connect by IP"))
-        sections.append(f"{heading}\n   {direct}")
+        try:
+            identity = key or profiles.identity_relative(alias, state, sshdir=sshdir)
+        except (OSError, ValueError) as error:
+            if state.get("layout") != 3:
+                raise
+            sections.append(str(error))
+        else:
+            direct = direct_ssh_command(host, identity, state)
+            heading = (tr("Подключение по IP с туннелем к панели", "Connect by IP with a tunnel to the panel")
+                       if has_panel else tr("Подключение по IP", "Connect by IP"))
+            sections.append(f"{heading}\n   {direct}")
     else:
         sections.append(tr("Порты ещё не сохранены.", "No ports have been saved yet."))
-    command = f".\\setup.cmd --credentials-by-alias {alias}"
-    sections.append(tr("Снова показать данные для входа из папки SetupVPS\n   {}",
-                       "Show login details again from the SetupVPS folder\n   {}").format(command))
+    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+        sections.append(tr("Чтобы снова показать данные для входа, откройте профиль {} в SetupVPS.",
+                           "To see the login details again, open the {} profile in SetupVPS.").format(alias))
+    else:
+        launcher = ".\\setup.cmd" if sys.platform == "win32" else shlex.join([sys.executable, "setup_vps.py"])
+        sections.append(tr("Снова показать данные для входа из папки SetupVPS\n   {}",
+                           "Show login details again from the SetupVPS folder\n   {}").format(
+                               f"{launcher} --credentials-by-alias {alias}"))
     header = tr(" ДАННЫЕ ДЛЯ ВХОДА ", " LOGIN DETAILS ").center(60, "=")
     footer = "=" * len(header)
     return "\n\n".join([f"\n{header}", *sections, f"{footer}\n"])
 
 
 def saved_receipt(alias, state, *, sshdir=None):
-    key = profiles.identity_relative(alias, state, sshdir=sshdir) if state.get("ports") else None
-    return receipt(alias, state["host"], key, state)
+    return receipt(alias, state["host"], None, state, sshdir=sshdir)
 
 
 def print_installation_result(credentials, state):
@@ -749,7 +760,8 @@ def install(args, log):
                 "SSH alias {} is already in use. Choose another name.",
             ).format(alias))
         if statepath.exists():
-            state = profiles.read_state(statepath)
+            state = profiles.read_state(statepath, protect_legacy=True, expected_host=host,
+                                        expected_installation=getattr(args, "expected_installation", None))
             if requested_apps is not None and requested_apps != planned_apps(state):
                 raise ValueError(tr(
                     "Эта установка использует сохранённый список приложений. Для расширения готового VPS "
@@ -757,11 +769,6 @@ def install(args, log):
                     "This installation uses its saved application plan. Use --add-apps to extend a configured VPS.",
                 ))
             settings = requested_app_settings(args, planned_apps(state), initial_port=args.initial_port)
-            if state["host"] != host:
-                raise ValueError(tr(
-                    "Этот алиас уже использовался для другого VPS",
-                    "Alias previously used for another VPS",
-                ))
             if args.username is not None and args.username != state["username"]:
                 raise ValueError(tr(
                     "За этой установкой закреплён логин {}.",
@@ -1261,18 +1268,13 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
                 "No saved installation data for alias {}",
             ).format(alias))
         alias = statepath.stem
-        state = profiles.read_state(statepath)
+        state = profiles.read_state(statepath, protect_legacy=True, expected_host=supplied_host)
         if state.get("verified") is not True:
             raise ValueError(tr(
                 "Для обновления утилит сначала завершите установку VPS",
                 "Complete the VPS installation before updating its tools",
             ))
         host = profiles.normalize_ip(state["host"])
-        if supplied_host and profiles.normalize_ip(supplied_host) != host:
-            raise ValueError(tr(
-                "Указанный IP отличается от сохранённого для этого алиаса",
-                "The IP address differs from the one saved for this alias",
-            ))
         if profiles.backup_directory(private, alias, state).exists():
             raise ValueError(tr(
                 "Для этого алиаса прерван локальный откат",
@@ -1437,32 +1439,33 @@ def provision(
     if add_apps is not None:
         request.update(operation="add_apps", app_ids=list(add_apps))
     auth = desktop.bootstrap_environment() if desktop is not None and not resume else contextlib.nullcontext(None)
-    with auth as env:
-        process = subprocess.Popen(remote, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                                   env=env, creationflags=openssh.NO_WINDOW if desktop is not None or resume else 0)
+    process = None
     try:
-        sent_password = False
-        for line in process.stdout:
-            if authenticated and line.rstrip() == authenticated.encode("ascii") and not sent_password:
-                process.stdin.write(state["root"].encode("ascii") + b"\n")
-                process.stdin.flush()
-                sent_password = True
-            if line.rstrip() == b"SETUPVPS-READY":
-                if add_apps is not None and not sent_password:
-                    raise ValueError(tr(
-                        "VPS не подтвердил пользователя и идентификатор установки.",
-                        "The VPS did not confirm the configured username and installation ID.",
-                    ))
-                break
-            if line.startswith(b"SETUPVPS-ERROR "):
-                raise ValueError(line[len(b"SETUPVPS-ERROR ") :].decode(errors="replace").strip())
-        else:
-            raise ValueError(
-                tr(
-                    "VPS не подтвердил готовность к установке. Код SSH {}. Подробности входа в журнале.",
-                    "The VPS did not confirm it is ready for installation. SSH exit code: {}. See the log for connection details.",
-                ).format(process.wait())
-            )
+        with auth as env:
+            process = subprocess.Popen(remote, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                                       env=env, creationflags=openssh.NO_WINDOW if desktop is not None or resume else 0)
+            sent_password = False
+            for line in process.stdout:
+                if authenticated and line.rstrip() == authenticated.encode("ascii") and not sent_password:
+                    process.stdin.write(state["root"].encode("ascii") + b"\n")
+                    process.stdin.flush()
+                    sent_password = True
+                if line.rstrip() == b"SETUPVPS-READY":
+                    if add_apps is not None and not sent_password:
+                        raise ValueError(tr(
+                            "VPS не подтвердил пользователя и идентификатор установки.",
+                            "The VPS did not confirm the configured username and installation ID.",
+                        ))
+                    break
+                if line.startswith(b"SETUPVPS-ERROR "):
+                    raise ValueError(line[len(b"SETUPVPS-ERROR ") :].decode(errors="replace").strip())
+            else:
+                raise ValueError(
+                    tr(
+                        "VPS не подтвердил готовность к установке. Код SSH {}. Подробности входа в журнале.",
+                        "The VPS did not confirm it is ready for installation. SSH exit code: {}. See the log for connection details.",
+                    ).format(process.wait())
+                )
         process.stdin.write(
             wire_script(source) + json.dumps(request, ensure_ascii=True).encode() + b"\n"
         )
@@ -1615,20 +1618,23 @@ def provision(
                 ).format(code)
             )
     except BrokenPipeError as exc:
+        if process is None:
+            raise
         code = process.wait(timeout=10)
         raise ValueError(tr(
             "Связь с установщиком VPS прервалась. Код SSH {}.",
             "Lost the connection to the VPS installer. SSH exit code: {}.",
         ).format(code)) from exc
     finally:
-        with contextlib.suppress(BrokenPipeError, OSError):
-            process.stdin.close()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        process.stdout.close()
+        if process is not None:
+            with contextlib.suppress(BrokenPipeError, OSError):
+                process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            process.stdout.close()
 
 
 def application_settings(app_ids, settings, *, initial_port=None):
@@ -1837,9 +1843,7 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         if not statepath.is_file():
             raise ValueError(tr("Не найден профиль {}.", "No profile found for {}.").format(alias))
         alias = statepath.stem
-        state = profiles.read_state(statepath)
-        if expected_installation is not None and expected_installation != state.get("installation"):
-            raise ValueError(tr("Сохранённый SSH-профиль изменился.", "The saved SSH profile has changed."))
+        state = profiles.read_state(statepath, protect_legacy=True, expected_installation=expected_installation)
         if not state.get("verified"):
             raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
         if profiles.backup_directory(private, alias, state).exists():

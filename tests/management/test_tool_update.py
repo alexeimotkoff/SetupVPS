@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import setup_vps
 from setupvps import installer, openssh, profiles, server
 from setupvps.server import provision
+from tests.profile_store import use_test_keyring
 
 
 NAMES = provision.TOOL_FILES
@@ -284,12 +285,12 @@ class ToolUpdateTests(unittest.TestCase):
         self.assertIn("заверш", console.getvalue())
 
     def test_rejects_wrong_saved_destination_before_opening_ssh(self):
+        use_test_keyring(self)
         private = self.root / ".ssh/vps-setup"
         private.mkdir(parents=True)
-        (private / "demo.state").touch()
         state = {"host": "192.0.2.10", "verified": True}
+        profiles.save_state(private / "demo.state", state)
         with patch.object(Path, "home", return_value=self.root), \
-                patch.object(profiles, "read_state", return_value=state), \
                 patch.object(installer.subprocess, "Popen", side_effect=AssertionError("SSH started")), \
                 self.assertRaisesRegex(ValueError, "IP"):
             installer.update_tools("demo", "192.0.2.11", Mock())

@@ -67,17 +67,8 @@ def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, e
                     "There is no active installation for {}. You can start a new one.",
                 ).format(alias))
             return
-        state = profiles.read_state(active)
-        if expected_installation is not None and state["installation"] != expected_installation:
-            raise ValueError(tr(
-                "За этим алиасом уже другая установка. Проверьте выбранный профиль VPS.",
-                "This alias now belongs to another installation. Check the selected VPS profile.",
-            ))
-        if host and profiles.normalize_ip(host) != state["host"]:
-            raise ValueError(tr(
-                "Указанный IP отличается от сохранённого для этого алиаса",
-                "The IP address differs from the one saved for this alias",
-            ))
+        state = profiles.read_state(active, protect_legacy=True, expected_installation=expected_installation,
+                                    expected_host=host)
         archive = profiles.backup_directory(private, alias, state)
         shared = state.get("layout") == 3
         relative = "" if shared else profiles.identity_relative(alias, state)

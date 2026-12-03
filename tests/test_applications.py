@@ -12,12 +12,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import setup_vps
+from tests.profile_store import use_test_keyring
 from setupvps import applications, installer, openssh, profiles
 from setupvps.log import RunLog
 
 
 class ApplicationsTests(unittest.TestCase):
     def setUp(self):
+        use_test_keyring(self)
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)

@@ -1,4 +1,4 @@
-"""Windows desktop adapter for the shared SetupVPS installer."""
+"""Desktop adapter for the shared SetupVPS installer."""
 
 import atexit
 import base64
@@ -7,6 +7,7 @@ import functools
 import ipaddress
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,6 +103,14 @@ def compile_askpass(executable, *, show_output=False):
 
 @functools.lru_cache(maxsize=1)
 def _askpass_helper():
+    if sys.platform == "linux":
+        helper = DIRECTORY / "linux_askpass.py"
+        if not helper.is_file() or not os.access(helper, os.X_OK):
+            raise ValueError(tr(
+                "Восстановите исполняемый помощник OpenSSH linux_askpass.py.",
+                "Restore the executable OpenSSH helper linux_askpass.py.",
+            ))
+        return helper
     bundled = DIRECTORY / "desktop_askpass.exe"
     if bundled.is_file():
         return bundled
@@ -129,11 +138,20 @@ def _secret(value):
 def _askpass(kind, target, secret):
     env = os.environ.copy()
     env.pop("SSH_ASKPASS_PROMPT", None)
-    env.update(SSH_ASKPASS=str(_askpass_helper()), SSH_ASKPASS_REQUIRE="force", DISPLAY="setupvps",
-               SETUPVPS_ASKPASS_KIND=kind, SETUPVPS_ASKPASS_TARGET=str(target),
-               SETUPVPS_ASKPASS_DATA=base64.b64encode(profiles.dpapi(_secret(secret).encode(), True)).decode("ascii"))
+    env.update(SSH_ASKPASS=str(_askpass_helper()), SSH_ASKPASS_REQUIRE="force", DISPLAY="setupvps")
+    secret = _secret(secret)
     try:
-        yield env
+        if sys.platform == "linux":
+            from .linux_askpass import answer_prompts
+
+            env.pop("SETUPVPS_ASKPASS_DATA", None)
+            with answer_prompts(kind, target, secret) as endpoint:
+                env["SETUPVPS_ASKPASS_SOCKET"] = endpoint
+                yield env
+        else:
+            env.update(SETUPVPS_ASKPASS_KIND=kind, SETUPVPS_ASKPASS_TARGET=str(target),
+                       SETUPVPS_ASKPASS_DATA=base64.b64encode(profiles.dpapi(secret.encode(), True)).decode("ascii"))
+            yield env
     finally:
         env.clear()
 
@@ -164,12 +182,24 @@ def _unlock_key(path, fingerprint, passphrase, notify):
     identity = openssh.agent_identity(fingerprint)
     if identity:
         return identity
+    if sys.platform == "linux":
+        info = path.stat()
+        if info.st_uid == os.getuid() and info.st_mode & 0o077:
+            raise ValueError(tr(
+                "OpenSSH отклонил права доступа к ключу {path}. Оставьте доступ только владельцу (chmod 600).",
+                "OpenSSH rejected the permissions on {path}. Restrict the key to its owner (chmod 600).",
+            ).format(path=path))
     if not passphrase:
         raise KeyUnlockRequired(tr(
             "Введите кодовую фразу SSH-ключа {filename}.",
             "Enter the passphrase for SSH key {filename}."
         ).format(filename=path.name))
     if not openssh.ensure_agent(notify):
+        if sys.platform == "linux":
+            raise ValueError(tr(
+                "Запустите ssh-agent в своём сеансе и откройте SetupVPS с доступным SSH_AUTH_SOCK.",
+                "Start ssh-agent in your login session and open SetupVPS with a working SSH_AUTH_SOCK.",
+            ))
         raise ValueError(tr(
             "Не удалось запустить службу ssh-agent Windows для защищённого ключа.",
             "Could not start the Windows ssh-agent service for the protected key."
@@ -328,13 +358,16 @@ def _settings(values):
 
 
 def run_install(settings, progress, *, on_phase=None):
-    if os.name != "nt":
+    if os.name != "nt" and sys.platform != "linux":
         raise ValueError(tr(
-            "Для установки из приложения требуется Windows с OpenSSH.",
-            "Installation from the desktop app requires Windows with OpenSSH."
+            "Для установки из приложения требуется Windows или Linux с OpenSSH.",
+            "Installation from the desktop app requires Windows or Linux with OpenSSH."
         ))
     values = _settings(settings)
-    private = Path.home() / ".ssh/vps-setup"
+    sshdir = Path.home() / ".ssh"
+    sshdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private = sshdir / "vps-setup"
+    private.mkdir(mode=0o700, exist_ok=True)
     with RunLog(private, values["alias"], progress, installation=True, on_phase=on_phase) as log:
         log.hide(values["bootstrap_password"], values["bootstrap_key_passphrase"], values["key_passphrase"])
         desktop = DesktopAuth(values, log.note, values["key_passphrase"])
@@ -342,7 +375,7 @@ def run_install(settings, progress, *, on_phase=None):
                                                           "bootstrap_user", "bootstrap_key", "vpn_port", "panel_path",
                                                           "speedtest", "resume", "apps",
                                                           "app_settings")},
-                               desktop=desktop)
+                               expected_installation=settings.get("expected_installation"), desktop=desktop)
         try:
             installer.install(args, log)
         except Exception as exc:

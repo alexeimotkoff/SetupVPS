@@ -1,4 +1,4 @@
-"""Windows desktop operations using the installer's profiles and pinned OpenSSH connections."""
+"""Desktop operations using the installer's profiles and pinned OpenSSH connections."""
 
 import contextlib
 import hashlib
@@ -9,6 +9,7 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import threading
 import uuid
 import webbrowser
@@ -296,17 +297,19 @@ class DesktopBackend:
         self._retiring = set()
         self._closed = False
 
-    def profile(self, alias):
+    def profile(self, alias, *, protect_legacy=False, expected_installation=None):
         if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
-        path = profiles.active_statepath(self.store, alias)
-        if not path.is_file():
-            raise ValueError(tr(
-                "Для {alias} нет сохранённых данных установки.",
-                "No saved installation data for {alias}."
-            ).format(alias=alias))
-        profiles.plain_path(path)
-        state = profiles.read_state(path)
+        guard = profiles.alias_lock(self.store, alias) if protect_legacy else contextlib.nullcontext()
+        with guard:
+            path = profiles.active_statepath(self.store, alias)
+            if not path.is_file():
+                raise ValueError(tr(
+                    "Для {alias} нет сохранённых данных установки.",
+                    "No saved installation data for {alias}."
+                ).format(alias=alias))
+            profiles.plain_path(path)
+            state = profiles.read_state(path, protect_legacy=protect_legacy, expected_installation=expected_installation)
         if not isinstance(state, dict) or not state.get("username"):
             raise ValueError(tr(
                 "Не удалось прочитать сохранённый профиль VPS.",
@@ -314,15 +317,20 @@ class DesktopBackend:
             ))
         return dict(state, alias=path.stem)
 
-    def profiles(self):
-        rows = []
+    def profile_snapshot(self):
+        rows, states = [], {}
         for path in sorted(self.store.glob("*.state"), key=lambda p: p.stem.casefold()):
             try:
                 state = self.profile(path.stem)
                 rows.append({"alias": path.stem, "host": state["host"], "verified": state.get("verified") is True,
                              "description": state.get("description", "")})
+                states[path.stem] = state
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 rows.append({"alias": path.stem, "host": "", "verified": False, "error": str(exc)})
+        return rows, states
+
+    def profiles(self):
+        rows, _ = self.profile_snapshot()
         return rows
 
     def credentials(self, state):
@@ -409,8 +417,8 @@ class DesktopBackend:
                     raise
                 raise ValueError(log.clean(str(error))) from None
 
-    def _configured(self, alias):
-        state = self.profile(alias)
+    def _configured(self, alias, *, protect_legacy=False, expected_installation=None):
+        state = self.profile(alias, protect_legacy=protect_legacy, expected_installation=expected_installation)
         if state.get("verified") is not True:
             raise ValueError(tr("Сначала завершите установку VPS.", "Complete the VPS installation first."))
         if profiles.backup_directory(self.store, state["alias"], state).exists():
@@ -426,8 +434,8 @@ class DesktopBackend:
             self.sshdir, profiles.trust_option(key, state) or "~/.ssh/known_hosts"
         )
 
-    def unlock(self, alias, passphrase):
-        state = self._configured(alias)
+    def unlock(self, alias, passphrase, *, expected_installation=None):
+        state = self._configured(alias, expected_installation=expected_installation)
         identity, _ = self._identity(state)
         unlock_profile(state, identity, passphrase=passphrase)
 
@@ -445,25 +453,29 @@ class DesktopBackend:
     def is_connected(self, alias, installation=None, *, app_ids=None):
         with self._lock:
             session = self._sessions.get(alias.casefold())
-            if session is None or not session.connected():
+        if session is None or not session.connected():
+            return False
+        if installation is None:
+            try:
+                state = self._configured(alias)
+                installation = state["installation"]
+                app_ids = applications.installed_apps(state)
+            except (OSError, ValueError, TypeError, KeyError):
                 return False
-            if installation is None:
-                try:
-                    state = self._configured(alias)
-                    installation = state["installation"]
-                    app_ids = applications.installed_apps(state)
-                except (OSError, ValueError, TypeError, KeyError):
-                    return False
-            return (session.state["installation"] == installation
+        with self._lock:
+            return (self._sessions.get(alias.casefold()) is session and session.connected()
+                    and session.state["installation"] == installation
                     and (app_ids is None or applications.installed_apps(session.state) == app_ids))
 
     def _active_session(self, alias):
         with self._lock:
             session = self._sessions.get(alias.casefold())
-            if session is None or not session.connected():
-                raise ValueError(tr("Сначала подключитесь к VPS.", "Connect to the VPS first."))
-            if self.is_connected(alias):
-                return session
+        if session is None or not session.connected():
+            raise ValueError(tr("Сначала подключитесь к VPS.", "Connect to the VPS first."))
+        if self.is_connected(alias):
+            with self._lock:
+                if self._sessions.get(alias.casefold()) is session:
+                    return session
         self._release(alias, session)
         raise _ConnectionLost(tr(
             "Сохранённый профиль VPS изменился. Подключитесь к VPS заново.",
@@ -484,15 +496,10 @@ class DesktopBackend:
     def connect(self, alias, progress, *, cancel_event=None, expected_installation=None):
         if cancel_event is None:
             cancel_event = threading.Event()
+        state = self._configured(alias, protect_legacy=True, expected_installation=expected_installation)
         with self._lock:
             if self._closed:
                 raise ValueError(tr("Приложение закрывается.", "The application is closing."))
-            state = self._configured(alias)
-            if expected_installation is not None and state["installation"] != expected_installation:
-                raise ValueError(tr(
-                    "Для этого алиаса уже сохранена другая установка.",
-                    "Another installation is already saved under this alias."
-                ))
             installation = str(uuid.UUID(state["installation"]))
             previous = self._sessions.get(alias.casefold())
             session = _Session(state, cancel_event)
@@ -523,8 +530,9 @@ class DesktopBackend:
                         raise ValueError(tr("VPS не подтвердил пользователя и установку.",
                                             "The VPS could not verify the user and installation."))
                 snapshot = None
+            current = self._configured(alias)
             with self._lock:
-                session.mark_ready(self._configured(alias)["installation"], self._watch_ssh)
+                session.mark_ready(current["installation"], self._watch_ssh)
             return snapshot
         except BaseException:
             self._release(alias, session)
@@ -615,13 +623,16 @@ class DesktopBackend:
     def open_log(self, alias):
         if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(tr("Недопустимый SSH-алиас.", "Invalid SSH alias."))
-        subprocess.Popen(["notepad.exe", str(latest_install_log(self.store, alias))])
+        opener = "xdg-open" if sys.platform.startswith("linux") else "notepad.exe"
+        subprocess.Popen([opener, str(latest_install_log(self.store, alias))])
 
-    def open_console(self, alias):
-        state = self._configured(alias)
+    def open_console(self, alias, *, expected_installation=None):
+        state = self._configured(alias, protect_legacy=True, expected_installation=expected_installation)
         ssh = self._connection(state, terminal=True)
-        # Launch ssh.exe itself in its own console so it survives closure of the desktop app.
-        subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        if sys.platform.startswith("linux"):
+            subprocess.Popen(["x-terminal-emulator", "-e", *ssh], start_new_session=True)
+        else:
+            subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
     def open_panel(self, alias):
         session = self._active_session(alias)

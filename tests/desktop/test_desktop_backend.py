@@ -15,6 +15,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 import setup_vps
+from tests.profile_store import use_test_keyring
 from setupvps import installer, openssh, profiles
 from setupvps.server import provision
 from setupvps.server.vps_desktop import desktop_proof
@@ -61,6 +62,7 @@ else:
 
 class DesktopBackendTests(unittest.TestCase):
     def setUp(self):
+        use_test_keyring(self)
         from setupvps.desktop import backend as desktop_backend
 
         self.module = desktop_backend
@@ -137,6 +139,29 @@ class DesktopBackendTests(unittest.TestCase):
                 self.backend.disconnect(alias)
                 listener.shutdown()
                 thread.join(2)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
+    def test_connect_protects_legacy_before_any_ssh_and_keeps_offline_reads_available(self):
+        path = self.store / "demo.state"
+        original = json.dumps(self.state).encode()
+        path.write_bytes(original)
+        self.assertEqual(self.backend.profile("demo")["installation"], self.state["installation"])
+        self.assertEqual(path.read_bytes(), original)
+        def locked(*_):
+            with self.assertRaises(BlockingIOError), profiles.alias_lock(self.store, "demo"):
+                self.fail("Legacy migration must hold the alias lock")
+            raise ValueError("Secret Service locked")
+
+        with patch.object(profiles, "_secret_tool", side_effect=locked), \
+                patch.object(self.backend, "_connection") as ssh, self.assertRaisesRegex(ValueError, "Secret Service"):
+            self.backend.connect("demo", lambda _: None, expected_installation=self.state["installation"])
+        self.assertEqual(path.read_bytes(), original)
+        ssh.assert_not_called()
+        with patch.object(self.backend, "_connection", side_effect=ValueError("fixture SSH stop")):
+            with self.assertRaisesRegex(ValueError, "fixture SSH stop"):
+                self.backend.connect("demo", lambda _: None, expected_installation=self.state["installation"])
+        self.assertTrue(path.read_bytes().startswith(profiles.LINUX_PROFILE_HEADER))
+        self.assertEqual(profiles.read_state(path), self.state)
 
     def test_profiles_and_credentials_work_offline_and_isolate_corrupt_state(self):
         (self.store / "broken.state").write_bytes(b"damaged")
@@ -547,9 +572,23 @@ class DesktopBackendTests(unittest.TestCase):
             self.assertIn("none", args)
             self.assertIn("-t" if mode.get("terminal") else "-T", args)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop launchers")
+    def test_linux_desktop_launches_pinned_ssh_in_a_terminal_and_opens_the_log(self):
+        from setupvps.log import RunLog
+        ssh = ["ssh", "-t", "-i", "/home/operator/my key", "operator@192.0.2.18"]
+        with patch.object(self.backend, "_connection", return_value=ssh), \
+                patch.object(subprocess, "Popen") as launch:
+            self.backend.open_console("demo")
+            self.assertEqual(launch.call_args.args[0], ["x-terminal-emulator", "-e", *ssh])
+            self.assertTrue(launch.call_args.kwargs["start_new_session"])
+            with RunLog(self.store, "demo", lambda _: None, installation=True) as log:
+                self.backend.open_log("demo")
+                self.assertEqual(launch.call_args.args[0], ["xdg-open", str(log.path)])
+
     def test_console_is_an_independent_interactive_ssh_process(self):
         ssh = ["ssh", "-t", "operator@192.0.2.18"]
-        with patch.object(self.backend, "_connection", return_value=ssh) as connect, \
+        with patch.object(self.module, "sys", platform="win32"), \
+                patch.object(self.backend, "_connection", return_value=ssh) as connect, \
                 patch.object(self.module.subprocess, "CREATE_NEW_CONSOLE", 16, create=True), \
                 patch.object(self.module.subprocess, "Popen") as spawn:
             self.backend.open_console("demo")

@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -43,7 +44,7 @@ class DesktopLanguageTests(unittest.TestCase):
 
         window = MainWindow(OfflineBackend())
         window.show()
-        self.app.processEvents()
+        self.until(lambda: not window.busy)
 
         def close():
             window.close()
@@ -141,6 +142,9 @@ class DesktopLanguageTests(unittest.TestCase):
         self.assertIn("Step 3 of 3", window.page.caption.text())
         self.assertEqual(window.page.back.text(), "Back")
         self.assertNotIn("Windows сохранит", window.page.remember.toolTip())
+        if sys.platform.startswith("linux"):
+            self.assertIn("keyring", window.page.remember.toolTip())
+            self.assertNotIn("%USERPROFILE%", window.page.remember.toolTip())
 
     def test_language_switch_keeps_snapshot_and_session_and_preserves_server_text(self):
         window = self.window()
@@ -169,6 +173,7 @@ class DesktopLanguageTests(unittest.TestCase):
             ports={"ssh": 50122, "inbound": 24443, "panel": 19999, "local": 23333},
             desktop={"bootstrap_password": "Пароль", "bootstrap_key_passphrase": "Фраза"})
         window.reload_profiles()
+        self.until(lambda: not window.busy)
         self.choose(window, "ru")
         window.page.tabs.setCurrentWidget(window.page.credentials_page)
         self.choose(window, "en")

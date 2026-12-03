@@ -1,3 +1,5 @@
 setup.cmd text eol=crlf
 desktop.cmd text eol=crlf
 setupvps/desktop/desktop_askpass.cs text eol=crlf
+packaging/*.sh text eol=lf
+setupvps/desktop/linux_askpass.py text eol=lf

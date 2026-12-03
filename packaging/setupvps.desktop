@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SetupVPS
+Comment=Set up and manage your VPS over SSH
+Comment[ru]=Настройка VPS и управление им по SSH
+Exec=setupvps
+TryExec=setupvps
+Icon=setupvps
+Terminal=false
+Categories=Network;RemoteAccess;

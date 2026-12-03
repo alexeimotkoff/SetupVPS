@@ -1,4 +1,4 @@
-"""Startup and Windows integration for the portable desktop application."""
+"""Start the desktop application and integrate with the operating system."""
 
 from functools import cache
 from hashlib import sha256
@@ -89,21 +89,51 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(WINDOWS_APP_ID)
     app = QApplication(sys.argv)
     app.setApplicationName("SetupVPS")
+    if sys.platform == "linux":
+        app.setDesktopFileName("setupvps")
+        if getattr(sys, "frozen", False):
+            # The bootloader prepends its libraries. Child processes such as the system
+            # ssh, secret-tool and the user's terminal must load their own libraries.
+            if "LD_LIBRARY_PATH_ORIG" in os.environ:
+                os.environ["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
+            else:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            # Qt has resolved the bundle's plugin directories for this application.
+            app.setLibraryPaths(app.libraryPaths())
+            os.environ.pop("QT_PLUGIN_PATH", None)
+            os.environ.pop("QML2_IMPORT_PATH", None)
     app.setWindowIcon(QIcon(str(APP_ICON)))
-    window = MainWindow()
-    window.show()
-    if check_build:
+    if not check_build:
+        window = MainWindow()
+        window.show()
+        return app.exec()
+
+    import tempfile
+    from .backend import DesktopBackend
+
+    with tempfile.TemporaryDirectory() as directory:
+        # Never inspect the operator's SSH profiles or unlock their keyring when testing a build.
+        temp = Path(directory)
+        window = MainWindow(DesktopBackend(temp / "ssh"))
+        window.show()
         if sys.platform == "win32":
             import windows_toasts  # Verify the frozen WinRT bindings without sending a notification.
 
-        helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
+        if sys.platform == "linux":
+            from cryptography.fernet import Fernet
+            from .install import generate_key
+
+            helper = DIRECTORY / "linux_askpass.py"
+            generate_key(temp / "self-test-key", Fernet.generate_key().decode("ascii"))
+        else:
+            helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
         app_files = [
-            item for app in applications.APPLICATIONS.values() if app.server_module
-            for item in (app.server_module + ".py", *app.server_assets)
+            item for module in applications.APPLICATIONS.values() if module.server_module
+            for item in (module.server_module + ".py", *module.server_assets)
         ]
         if (not helper.is_file() or not Path(applications.__file__).is_file()
                 or any(not (server.DIRECTORY / name).is_file() for name in (*server.FILES, *app_files))
                 or window.windowIcon().pixmap(16, 16).isNull()):
             return 1
         QTimer.singleShot(0, window.close)
-    return app.exec()
+        return app.exec()
