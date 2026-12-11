@@ -16,6 +16,11 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
+SOURCE_URL = "https://github.com/MHSanaei/3x-ui.git"
+PREVIOUS_COMMIT = "c621ba9014a6aa21fd7c9ecf45655e44e24ebf13"
+PREVIOUS_IMAGE = "setup-vps/3x-ui:3.11.0"
+
+
 class Application:
     def __init__(self, host, request, distro, suite, arch):
         self.host = host
@@ -178,6 +183,11 @@ class Stack:
     def stack_bridge(self):
         model = json.loads(self.compose("config", "--format", "json", capture=True))
         services = model["services"]
+        if services["3xui"].get("image") != self.IMAGE:
+            raise RuntimeError(self.tr(
+                "В сохранённом compose.yaml укажите {image} в services.3xui.image.",
+                "Set services.3xui.image to {image} in the saved compose.yaml.",
+            ).format(image=self.IMAGE))
         networks = set(services["3xui"].get("networks") or ())
         if len(networks) != 1 or set(services["postgres"].get("networks") or ()) != networks:
             raise RuntimeError(self.tr(
@@ -244,14 +254,35 @@ class Stack:
         self.PROJECT.mkdir(mode=0o700, parents=True, exist_ok=True)
         src = self.PROJECT / "src"
 
-        def verify(path):
-            if self.command("git", "-C", path, "rev-parse", "HEAD", capture=True) != self.COMMIT:
+        def require_clean(git):
+            if self.command(*git, "diff", "--quiet", "HEAD", check=False):
+                raise RuntimeError(self.tr("Отслеживаемые исходные файлы 3x-ui изменены",
+                                           "Tracked 3x-ui source files were modified"))
+            # Docker's COPY can include files ignored by Git, so do not apply Git's exclusions.
+            if self.command(*git, "ls-files", "--others", "-z", capture=True):
+                raise RuntimeError(self.tr(
+                    "В исходниках 3x-ui есть неотслеживаемые файлы. Проверьте и файлы, игнорируемые Git.",
+                    "The 3x-ui source contains untracked files. Check files ignored by Git too.",
+                ))
+
+        def verify(path, *, resume=False):
+            git = ("git", "-C", path)
+            revision = self.command(*git, "rev-parse", "HEAD", capture=True)
+            if resume and revision == PREVIOUS_COMMIT and not (self.DATA / "panel-configured").exists():
+                # Preflight cloned the previous release before the interrupted install.
+                require_clean(git)
+                self.retry_download(self.tr("Загрузка исходников 3x-ui", "Downloading the 3x-ui source"),
+                                    lambda: self.command(*git, "fetch", "--quiet", "--depth", "1", "--no-tags",
+                                                         SOURCE_URL, "refs/tags/" + self.TAG, quiet=True))
+                if self.command(*git, "rev-parse", "FETCH_HEAD^{commit}", capture=True) == self.COMMIT:
+                    self.command(*git, "checkout", "--quiet", "--no-overwrite-ignore", "--detach", self.COMMIT)
+                    revision = self.command(*git, "rev-parse", "HEAD", capture=True)
+            if revision != self.COMMIT:
                 raise RuntimeError(self.tr(
                     "Исходники в {path} отличаются от релиза {tag}. Проверьте версию установки",
                     "The source in {path} differs from release {tag}. Check the installation version",
                 ).format(path=path, tag=self.TAG))
-            if self.command("git", "-C", path, "diff", "--quiet", "HEAD", check=False):
-                raise RuntimeError(self.tr("Отслеживаемые исходные файлы 3x-ui изменены", "Tracked 3x-ui source files were modified"))
+            require_clean(git)
 
         if not src.exists():
             with tempfile.TemporaryDirectory(dir=self.PROJECT) as tmp:
@@ -259,7 +290,7 @@ class Stack:
                     # A failed Git process may leave a partially populated directory.
                     checkout = self.Path(tempfile.mkdtemp(dir=tmp)) / "source"
                     self.command("git", "clone", "--quiet", "--branch", self.TAG, "--depth", "1",
-                            "https://github.com/MHSanaei/3x-ui.git", checkout, quiet=True)
+                            SOURCE_URL, checkout, quiet=True)
                     return checkout
 
                 try:
@@ -275,7 +306,7 @@ class Stack:
                 verify(checkout)
                 checkout.rename(src)
         else:
-            verify(src)
+            verify(src, resume=True)
         return src
 
     def preflight_external_sources(self, arch, *, speedtest=True):
@@ -513,8 +544,23 @@ class Stack:
         src = self.panel_source()
         self.atomic(self.PROJECT / "Dockerfile.setup", self.panel_dockerfile((src / "Dockerfile").read_bytes()))
         compose_file = self.PROJECT / "compose.yaml"
-        if not compose_file.exists() or compose_file.read_text() == "name: 3x-ui\n" + compose_yaml:
-            self.atomic(compose_file, compose_yaml)
+        existing = compose_file.read_bytes().decode() if compose_file.exists() else None
+        updated = compose_yaml if existing is None else existing
+        if existing is not None and not (self.DATA / "panel-configured").exists():
+            # Only change the literal image in the service layout written by SetupVPS.
+            image = re.search(
+                r"^services:\r?\n(?:[ #].*\n|\r?\n)*?"
+                r"^  3xui:\r?\n(?:    .*\n| {0,3}#.*\n|\r?\n)*?"
+                rf"""^    image:[ \t]+(["']?)({re.escape(PREVIOUS_IMAGE)})\1(?:[ \t]+#.*)?[ \t\r]*$""",
+                existing, re.MULTILINE,
+            )
+            if image:
+                updated = existing[:image.start(2)] + self.IMAGE + existing[image.end(2):]
+        if updated.replace("\r\n", "\n") == "name: 3x-ui\n" + compose_yaml:
+            updated = updated.split("\n", 1)[1]
+        if updated != existing:
+            mode = (compose_file.stat().st_mode & 0o777) if existing is not None else 0o600
+            self.atomic(compose_file, updated, mode)
         self.check_stack_credentials(state, ports, create=True)
         self.event(progress=self.tr("Проверка конфигурации Docker Compose", "Validating the Docker Compose configuration"))
         migrating = self.prepare_stack_bridge(compose_file)

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from setupvps import installer
-from setupvps.server import provision
+from setupvps.server import provision, provision_3xui
 
 
 def unix_tool(name):
@@ -27,6 +27,63 @@ def unix_tool(name):
 
 
 class SourcePreflightTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    @patch.dict(os.environ, GIT_CONFIG_COUNT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                SETUPVPS_LANGUAGE="en")
+    def test_resume_advances_only_a_clean_previous_checkout_to_the_pinned_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, project = root / "origin", root / "project"
+            origin.mkdir()
+            project.mkdir()
+            src = project / "src"
+
+            def git(folder, *args):
+                return subprocess.check_output(["git", "-C", str(folder), "-c", "user.name=SetupVPS",
+                                                "-c", "user.email=test@example.invalid", *args], text=True).strip()
+
+            git(origin, "init", "-q")
+            for tag in ("previous", provision.TAG):
+                (origin / "version").write_text(tag)
+                git(origin, "add", "version")
+                git(origin, "commit", "-qm", tag)
+                git(origin, "tag", tag)
+            previous, current = (git(origin, "rev-parse", tag) for tag in ("previous", provision.TAG))
+            git(project, "-c", "advice.detachedHead=false", "clone", "-q", "--depth=1", "-b", "previous",
+                origin.as_uri(), "src")
+            with patch.object(provision, "PROJECT", project), patch.object(provision, "DATA", root), \
+                    patch.object(provision_3xui, "PREVIOUS_COMMIT", previous), \
+                    patch.object(provision_3xui, "SOURCE_URL", origin.as_uri()):
+                with patch.object(provision, "COMMIT", "0" * 40), self.assertRaisesRegex(RuntimeError, "differs"):
+                    provision.panel_source()
+                self.assertEqual(git(src, "rev-parse", "HEAD"), previous)
+                with patch.object(provision, "COMMIT", current):
+                    (src / "version").write_text("local edit")
+                    with self.assertRaisesRegex(RuntimeError, "modified"):
+                        provision.panel_source()
+                    self.assertEqual((src / "version").read_text(), "local edit")
+                    git(src, "restore", "version")
+                    extra = src / "local.go"
+                    extra.write_text("package main\n")
+                    with self.assertRaisesRegex(RuntimeError, "untracked"):
+                        provision.panel_source()
+                    self.assertEqual(git(src, "rev-parse", "HEAD"), previous)
+                    self.assertEqual(extra.read_text(), "package main\n")
+                    extra.unlink()
+                    marker = root / "panel-configured"
+                    marker.touch()
+                    with self.assertRaisesRegex(RuntimeError, "differs"):
+                        provision.panel_source()
+                    marker.unlink()
+                    self.assertEqual(provision.panel_source(), src)
+                    self.assertEqual(git(src, "rev-parse", "HEAD"), current)
+                    self.assertEqual(provision.panel_source(), src)
+                    (src / ".git/info/exclude").write_text("local.go\n")
+                    extra.touch()
+                    with self.assertRaisesRegex(RuntimeError, "untracked"):
+                        provision.panel_source()
+                    self.assertTrue(extra.exists())
+
     @unittest.skipUnless(unix_tool("sh"), "A POSIX shell is required")
     def test_bootstrap_receives_mirror_choice_and_preserves_upload_stdin(self):
         shell = unix_tool("sh")
