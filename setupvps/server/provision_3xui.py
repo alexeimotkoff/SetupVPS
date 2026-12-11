@@ -183,6 +183,11 @@ class Stack:
     def stack_bridge(self):
         model = json.loads(self.compose("config", "--format", "json", capture=True))
         services = model["services"]
+        if services["3xui"].get("image") != self.IMAGE:
+            raise RuntimeError(self.tr(
+                "В сохранённом compose.yaml укажите {image} в services.3xui.image.",
+                "Set services.3xui.image to {image} in the saved compose.yaml.",
+            ).format(image=self.IMAGE))
         networks = set(services["3xui"].get("networks") or ())
         if len(networks) != 1 or set(services["postgres"].get("networks") or ()) != networks:
             raise RuntimeError(self.tr(
@@ -253,6 +258,12 @@ class Stack:
             if self.command(*git, "diff", "--quiet", "HEAD", check=False):
                 raise RuntimeError(self.tr("Отслеживаемые исходные файлы 3x-ui изменены",
                                            "Tracked 3x-ui source files were modified"))
+            # Docker's COPY can include files ignored by Git, so do not apply Git's exclusions.
+            if self.command(*git, "ls-files", "--others", "-z", capture=True):
+                raise RuntimeError(self.tr(
+                    "В исходниках 3x-ui есть неотслеживаемые файлы. Проверьте и файлы, игнорируемые Git.",
+                    "The 3x-ui source contains untracked files. Check files ignored by Git too.",
+                ))
 
         def verify(path, *, resume=False):
             git = ("git", "-C", path)
@@ -533,14 +544,20 @@ class Stack:
         src = self.panel_source()
         self.atomic(self.PROJECT / "Dockerfile.setup", self.panel_dockerfile((src / "Dockerfile").read_bytes()))
         compose_file = self.PROJECT / "compose.yaml"
-        existing = compose_file.read_text() if compose_file.exists() else None
+        existing = compose_file.read_bytes().decode() if compose_file.exists() else None
         updated = compose_yaml if existing is None else existing
         if existing is not None and not (self.DATA / "panel-configured").exists():
-            old_entry = f"\n    image: {PREVIOUS_IMAGE}\n    container_name: 3xui_app\n"
-            new_entry = f"\n    image: {self.IMAGE}\n    container_name: 3xui_app\n"
-            updated = existing.replace(old_entry, new_entry, 1)
-        if updated == "name: 3x-ui\n" + compose_yaml:
-            updated = compose_yaml
+            # Only change the literal image in the service layout written by SetupVPS.
+            image = re.search(
+                r"^services:\r?\n(?:[ #].*\n|\r?\n)*?"
+                r"^  3xui:\r?\n(?:    .*\n| {0,3}#.*\n|\r?\n)*?"
+                rf"""^    image:[ \t]+(["']?)({re.escape(PREVIOUS_IMAGE)})\1(?:[ \t]+#.*)?[ \t\r]*$""",
+                existing, re.MULTILINE,
+            )
+            if image:
+                updated = existing[:image.start(2)] + self.IMAGE + existing[image.end(2):]
+        if updated.replace("\r\n", "\n") == "name: 3x-ui\n" + compose_yaml:
+            updated = updated.split("\n", 1)[1]
         if updated != existing:
             mode = (compose_file.stat().st_mode & 0o777) if existing is not None else 0o600
             self.atomic(compose_file, updated, mode)

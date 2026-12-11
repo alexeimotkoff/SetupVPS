@@ -286,7 +286,7 @@ class StackNetworkTests(unittest.TestCase):
         (root / "src/Dockerfile").write_text("FROM node:26-alpine\nRUN npm ci\nRUN go build ./...\n")
         (root / "built").write_text(provision.COMMIT)
         path = root / "compose.yaml"
-        path.write_text(original)
+        path.write_bytes(original.encode())
         def command(*args, **_):
             if args[:3] == ("docker", "image", "ls"):
                 return "fixture-image-id"
@@ -302,7 +302,7 @@ class StackNetworkTests(unittest.TestCase):
                 config["ipam"] = {}
                 service = {"networks": {"default": None}}
                 return json.dumps({"networks": {"default": config},
-                                   "services": {"3xui": service, "postgres": service}})
+                                   "services": {"3xui": dict(service, image=provision.IMAGE), "postgres": service}})
             return ""
 
         with patch.object(provision, "PROJECT", root), \
@@ -312,7 +312,7 @@ class StackNetworkTests(unittest.TestCase):
                 patch.object(provision, "event"), \
                 patch.object(provision, "start_panel"):
             provision.build_stack(self.template, {"db": "fixture"}, {"panel": 21001, "inbound": 21002})
-        return path.read_text()
+        return path.read_bytes().decode()
 
     def test_only_a_confirmed_version_mismatch_rebuilds_a_pending_image(self):
         cases = (
@@ -377,13 +377,28 @@ class StackNetworkTests(unittest.TestCase):
         self.assertIn('      - "24443:24443/tcp"', migrated)
         self.assertEqual(self.build(migrated), migrated)
 
-    def test_resumed_compose_updates_the_panel_image_and_keeps_custom_ports(self):
+    def test_resume_only_updates_the_saved_panel_image(self):
         customized = self.template.replace("      # END", '      - "24443:24443/tcp"\n      # END')
-        previous = customized.replace(provision.IMAGE, provision_3xui.PREVIOUS_IMAGE)
-        self.assertNotEqual(previous, customized)
-        self.assertEqual(self.build(previous), customized)
-        named = "name: 3x-ui\n" + self.template.replace(provision.IMAGE, provision_3xui.PREVIOUS_IMAGE)
+        old_image = provision_3xui.PREVIOUS_IMAGE
+        optional = f"  optional:\n    profiles: [manual]\n    image: {old_image}\n    env_file: ./manual.env\n"
+        customized = customized.replace("services:\n", "services:\n" + optional)
+        for value, newline in ((provision.IMAGE, "\n"), (f'"{provision.IMAGE}"  # panel', "\r\n"),
+                               (f"'{provision.IMAGE}'", "\n")):
+            with self.subTest(value=value):
+                expected = customized.replace(provision.IMAGE, value).replace("\n", newline)
+                self.assertEqual(self.build(expected.replace(provision.IMAGE, old_image)), expected)
+        named = "name: 3x-ui\n" + self.template.replace(provision.IMAGE, old_image)
         self.assertEqual(self.build(named), self.template)
+
+    def test_unexpected_or_missing_panel_image_stops_before_build(self):
+        previous = provision_3xui.PREVIOUS_IMAGE
+        service = {"networks": {"default": None}}
+        for image in (previous, "docker.io/" + previous, "registry.example/" + provision.IMAGE, None):
+            panel = dict(service, image=image) if image else service
+            config = {"services": {"3xui": panel, "postgres": service}, "networks": {"default": {}}}
+            with self.subTest(image=image), patch.object(provision, "compose", return_value=json.dumps(config)), \
+                    self.assertRaisesRegex(RuntimeError, r"services\.3xui\.image"):
+                provision.stack_bridge()
 
     def test_custom_conflicting_bridge_is_reported(self):
         with self.assertRaisesRegex(RuntimeError, "svps3xui0"):

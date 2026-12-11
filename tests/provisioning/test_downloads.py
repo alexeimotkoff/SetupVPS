@@ -28,6 +28,8 @@ def unix_tool(name):
 
 class SourcePreflightTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "Git is required")
+    @patch.dict(os.environ, GIT_CONFIG_COUNT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                SETUPVPS_LANGUAGE="en")
     def test_resume_advances_only_a_clean_previous_checkout_to_the_pinned_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -51,8 +53,7 @@ class SourcePreflightTests(unittest.TestCase):
                 origin.as_uri(), "src")
             with patch.object(provision, "PROJECT", project), patch.object(provision, "DATA", root), \
                     patch.object(provision_3xui, "PREVIOUS_COMMIT", previous), \
-                    patch.object(provision_3xui, "SOURCE_URL", origin.as_uri()), \
-                    patch.dict(os.environ, SETUPVPS_LANGUAGE="en"):
+                    patch.object(provision_3xui, "SOURCE_URL", origin.as_uri()):
                 with patch.object(provision, "COMMIT", "0" * 40), self.assertRaisesRegex(RuntimeError, "differs"):
                     provision.panel_source()
                 self.assertEqual(git(src, "rev-parse", "HEAD"), previous)
@@ -62,6 +63,13 @@ class SourcePreflightTests(unittest.TestCase):
                         provision.panel_source()
                     self.assertEqual((src / "version").read_text(), "local edit")
                     git(src, "restore", "version")
+                    extra = src / "local.go"
+                    extra.write_text("package main\n")
+                    with self.assertRaisesRegex(RuntimeError, "untracked"):
+                        provision.panel_source()
+                    self.assertEqual(git(src, "rev-parse", "HEAD"), previous)
+                    self.assertEqual(extra.read_text(), "package main\n")
+                    extra.unlink()
                     marker = root / "panel-configured"
                     marker.touch()
                     with self.assertRaisesRegex(RuntimeError, "differs"):
@@ -70,6 +78,11 @@ class SourcePreflightTests(unittest.TestCase):
                     self.assertEqual(provision.panel_source(), src)
                     self.assertEqual(git(src, "rev-parse", "HEAD"), current)
                     self.assertEqual(provision.panel_source(), src)
+                    (src / ".git/info/exclude").write_text("local.go\n")
+                    extra.touch()
+                    with self.assertRaisesRegex(RuntimeError, "untracked"):
+                        provision.panel_source()
+                    self.assertTrue(extra.exists())
 
     @unittest.skipUnless(unix_tool("sh"), "A POSIX shell is required")
     def test_bootstrap_receives_mirror_choice_and_preserves_upload_stdin(self):
