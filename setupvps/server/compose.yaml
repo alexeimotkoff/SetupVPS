@@ -20,7 +20,7 @@ services:
     build:
       context: ./src
       dockerfile: ../Dockerfile.setup
-    image: setup-vps/3x-ui:3.11.0
+    image: setup-vps/3x-ui:3.12.0
     container_name: 3xui_app
     restart: unless-stopped
     depends_on:

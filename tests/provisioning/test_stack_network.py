@@ -14,7 +14,7 @@ from itertools import count
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from setupvps.server import provision
+from setupvps.server import provision, provision_3xui
 
 
 class StackNetworkTests(unittest.TestCase):
@@ -376,6 +376,14 @@ class StackNetworkTests(unittest.TestCase):
         self.assertIn("com.docker.network.bridge.name: svps3xui0", migrated)
         self.assertIn('      - "24443:24443/tcp"', migrated)
         self.assertEqual(self.build(migrated), migrated)
+
+    def test_resumed_compose_updates_the_panel_image_and_keeps_custom_ports(self):
+        customized = self.template.replace("      # END", '      - "24443:24443/tcp"\n      # END')
+        previous = customized.replace(provision.IMAGE, provision_3xui.PREVIOUS_IMAGE)
+        self.assertNotEqual(previous, customized)
+        self.assertEqual(self.build(previous), customized)
+        named = "name: 3x-ui\n" + self.template.replace(provision.IMAGE, provision_3xui.PREVIOUS_IMAGE)
+        self.assertEqual(self.build(named), self.template)
 
     def test_custom_conflicting_bridge_is_reported(self):
         with self.assertRaisesRegex(RuntimeError, "svps3xui0"):

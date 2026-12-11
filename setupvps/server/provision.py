@@ -35,11 +35,11 @@ from urllib.request import (
     urlopen,
 )
 
-VERSION = "3.11.0"
+VERSION = "3.12.0"
 TAG = "v" + VERSION
 IMAGE = "setup-vps/3x-ui:" + VERSION
-COMMIT = "c621ba9014a6aa21fd7c9ecf45655e44e24ebf13"
-XRAY_VERSION = "26.10.21"
+COMMIT = "0ed4e0355cf1fe94a396d60cb637745a2ded28ec"
+XRAY_VERSION = "26.11.9"
 SUBSCRIPTION_PORT = 2096
 APT_DAILY_WAIT = "Ожидание фонового обновления APT"
 APT_DAILY_READY = "Блокировка фонового обновления APT освобождена."
