@@ -159,6 +159,23 @@ If you already changed the administrator password or base path in 3x-ui, open **
 
 A failed check keeps the original profile. If the connection or save fails, retry with the same details to finish an interrupted digest update. Refresh the profile list if another process edited the profile. A rejected login can also mean the panel requires a second factor. This dialog supports the saved username and password sign-in only.
 
+<a name="server-health"></a>
+
+## Check server health
+
+Select **Server health** on a configured VPS. Each check opens a separate SSH session using the saved key, host key, user, installation ID and root access. You can check a server with no panel or a failed inventory. **Refresh** starts a new check. **Cancel** stops it. Closing the window or choosing another profile discards late replies. Nothing runs on a schedule.
+
+| Reading | What it means |
+| --- | --- |
+| System | Debian or Ubuntu release, CPU architecture, running kernel and uptime. The check time uses your PC clock. |
+| Resources | CPU activity over one second excludes idle and I/O wait. RAM shows total minus available memory. Swap shows used and total space or no swap. Disk usage is used space divided by used plus available space. Separate filesystems for the panel project and Docker appear when detected. |
+| Services | SSH confirms this login. UFW reports its current status. Fail2ban and Docker report systemd unit state. These checks cannot prove external reachability or protection against a particular attack. |
+| Applications | Only verified applications are probed. Docker reports its server version. 3x-ui and Xray show processes. PostgreSQL uses the existing container health check. Image tags identify the selected images. Exact binary versions, including Xray, can be unavailable. Speedtest shows the executable and package version without running the CLI. |
+| Panel | The binding comes from Docker. Loopback means the expected port is published on 127.0.0.1. The tunnel indicator covers only the panel SSH process owned by this app on this PC. Neither check tests panel login or external connectivity. |
+| Operations | Reboot checks the OS marker and the setup boot record. Access, installation and management check saved statuses and pending journals. A missing marker alone cannot rule out a required reboot or an interrupted operation. |
+
+The probe runs in memory. It never uses **Connect** or the management inventory, updates tools, repairs pending work or starts services. Each external probe has two seconds, the remote collector has 30 seconds and the SSH process has 40 seconds. Local key unlocking takes place separately. A slow or unsupported check can leave other results available. **Unknown** and **Unavailable** do not confirm a healthy component. A failed or cancelled refresh marks earlier data as stale. Close the window to discard it.
+
 <a name="server-tools"></a>
 
 ## Update the server tools

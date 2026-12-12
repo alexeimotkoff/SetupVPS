@@ -5,7 +5,7 @@ from pathlib import Path
 from .provision import SERVER_ASSETS
 
 DIRECTORY = Path(__file__).resolve().parent
-FILES = ("provision.py", "compose.yaml", *SERVER_ASSETS)
+FILES = ("provision.py", "health.py", "compose.yaml", *SERVER_ASSETS)
 
 
 def read_assets(names):

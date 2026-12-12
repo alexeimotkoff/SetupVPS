@@ -18,6 +18,7 @@ from pathlib import Path
 from .. import applications, installer, openssh, profiles, server
 from .install import KeyUnlockRequired, run_install, unlock_profile
 from ..rollback import rollback_local
+from ..server import health
 from ..server.panel_api import check_panel_token
 from ..server.provision_3xui import panel_digest
 from ..server.provision import (
@@ -106,7 +107,7 @@ def _connection_check(state):
 
 
 @contextlib.contextmanager
-def _verified_channel(ssh, state, script, mode, timeout):
+def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None):
     """Stream a one-shot helper through the pinned SSH process. No local TCP listener."""
     login, installation = state["username"], str(uuid.UUID(state["installation"]))
     loader = "import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), 'probe', 'exec'))"
@@ -120,7 +121,7 @@ def _verified_channel(ssh, state, script, mode, timeout):
     try:
         with subprocess.Popen([*ssh, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW) as proc, \
-                openssh.ssh_deadline(proc, timeout):
+                openssh.ssh_deadline(proc, timeout, cancel_event=cancel_event):
             for marker, payload in ((b"SETUPVPS-SU", state["root"].encode("ascii") + b"\n"),
                                     (b"SETUPVPS-READY", installer.wire_script((server.DIRECTORY / script).read_bytes()))):
                 expected = marker + b" " + installation.encode("ascii")
@@ -781,6 +782,56 @@ class DesktopBackend:
             subprocess.Popen(["x-terminal-emulator", "-e", *ssh], start_new_session=True)
         else:
             subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+    def server_health(self, selected, cancel):
+        alias, installation = selected["alias"], selected["installation"]
+        changed = tr("Профиль изменился. Обновите список VPS.", "The profile changed. Refresh the VPS list.")
+        state = self._configured(alias, expected_installation=installation)
+        if state != selected:
+            raise ValueError(changed)
+        installed = applications.installed_apps(state)
+        plan = {name: "verified" if name in installed else "pending" for name in applications.planned_apps(state)}
+        if cancel.is_set():
+            raise ValueError(tr("Проверка отменена.", "Check cancelled."))
+        if state.get("speedtest_status") == "failed":
+            plan["speedtest"] = "failed"
+        ssh = self._connection(state)
+        values = {}
+        complete = True
+        try:
+            with _verified_channel(ssh, state, "health.py", "--health", 40, cancel) as proc:
+                proc.stdin.write(json.dumps(plan).encode() + b"\n")
+                proc.stdin.flush()
+                for line in iter(lambda: proc.stdout.readline(1024), b""):
+                    try:
+                        pair = json.loads(line)
+                        if not isinstance(pair, list):
+                            raise ValueError
+                        key, value = pair
+                        values[key] = health.checked(key, value)
+                    except (ValueError, TypeError, RecursionError):
+                        complete = False
+                complete = proc.wait() == 0 and complete
+        except ValueError:
+            if not values:
+                raise
+            complete = False
+        if cancel.is_set():
+            raise ValueError(tr("Проверка отменена.", "Check cancelled."))
+        if not values:
+            raise ValueError(tr("Не удалось получить данные VPS.", "Could not read server health."))
+        if self._configured(alias, expected_installation=installation) != state:
+            raise ValueError(changed)
+        if applications.PANEL_APP in installed:
+            with self._lock:
+                session = self._sessions.get(alias.casefold())
+            values["tunnel"] = "closed"
+            if session is not None and session.state["installation"] == installation:
+                with session.lock:
+                    tunnel = session.processes.get("panel")
+                    if not session.closed and session.panel_port and tunnel and tunnel.poll() is None:
+                        values["tunnel"] = "open"
+        return values, complete
 
     def update_panel_access(self, selected, password, path):
         alias = selected["alias"]

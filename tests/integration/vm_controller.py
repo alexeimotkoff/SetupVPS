@@ -9,6 +9,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -133,6 +134,38 @@ def verify(state, original, host_key, boot, selected):
         require(state["ports"].keys() == {"ssh"} and console("test ! -e /root/3x-ui && echo OK") == "OK"
                 and not {"db", "panel_path", "panel_password"}.intersection(state), "no panel or panel credentials")
         report("No panel or SSH forwarding")
+
+
+def verify_health(selected):
+    from setupvps.desktop.backend import DesktopBackend
+
+    panel = "3x-ui" in selected
+    inspect = ("sha256sum /var/lib/setup-vps/{installation,username,applications.json,ports.json} "
+               "/etc/setup-vps-install-id")
+    if panel:
+        inspect += (" && sha256sum /root/3x-ui/{compose.yaml,.env} && "
+                    "docker inspect -f '{{.Id}} {{.State.StartedAt}}' 3xui_app 3xui_postgres")
+    before = console(inspect)
+    require(len(before.splitlines()) == (9 if panel else 5), "state before health checks")
+    backend = DesktopBackend()
+    try:
+        profile = backend.profile("guest")
+        for _ in range(2):
+            data, complete = backend.server_health(profile, threading.Event())
+            require(complete and data["ssh"] == data["firewall"] == "running"
+                    and isinstance(data["cpu"], (int, float)) and isinstance(data["ram"], list)
+                    and isinstance(data["disk"], list), "health over pinned SSH")
+            require(("docker" in data) == panel and ("speedtest" in data) == ("speedtest" in selected),
+                    "health uses only the verified plan")
+            if panel:
+                require(data["docker"] == data["postgres"] == data["panel"] == "running"
+                        and data["isolation"] == "private" and data["tunnel"] == "closed", "stack health")
+            if "speedtest" in selected:
+                require(data["speedtest"] == "installed", "CLI presence")
+            require(console(inspect) == before, "unchanged installation, configuration and container generation")
+    finally:
+        backend.close()
+    report("Two passive SSH checks preserved the installed configuration and container generation")
 
 
 def panel_snapshot(state, *, seed=False):
@@ -411,6 +444,7 @@ def smoke(distro, port, scenario):
     require(proved, "post-firewall proof")
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
+    verify_health(selected)
     if scenario != "ssh":
         exercise_speedtest(scenario, state)
 

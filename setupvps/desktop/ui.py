@@ -23,6 +23,7 @@ from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
     PanelAccessDialog, inbound_title, label, line, panel_access_title,
 )
+from . import health
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
 from ..server.setup_i18n import get_language, set_language, system_language, tr
 from ..installer import speedtest_warning
@@ -308,6 +309,10 @@ class ProfilePage(QWidget):
         self.header_buttons.append(remove)
         heading.addWidget(remove)
         heading.addStretch(1)
+        if self.ready:
+            check = button(health.title(), "serverHealth", owner.show_health)
+            self.header_buttons.append(check)
+            heading.addWidget(check)
         layers.addLayout(heading, 0, 0)
         self.content = QWidget()
         self.profile_busy = ProfileBusyOverlay()
@@ -810,6 +815,8 @@ class MainWindow(QMainWindow):
         self.notification_clicked.connect(self.open_from_notification, Qt.ConnectionType.QueuedConnection)
         self.job = None
         self.disconnect_job = None
+        self.health_dialog = None
+        self.switching_profile = False
         self.snapshot_cancel = None
         self.closing_after_job = False
         self.closing_backend = False
@@ -1067,6 +1074,8 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def replace(self, widget):
+        if self.health_dialog:
+            self.health_dialog.reject()
         old = self.scroll.takeWidget()
         if old is not None:
             if isinstance(old, InstallProgress):
@@ -1136,6 +1145,10 @@ class MainWindow(QMainWindow):
                       lambda _: self.backend.profile_snapshot(), loaded, failed)
 
     def select_profile(self, item):
+        if self.job and self.health_dialog and self.health_dialog.checking:
+            # The worker may have finished already, with its callback still queued.
+            self.switching_profile = True
+            self.health_dialog.reject()
         if item is None or self.busy:
             return
         summary = item.data(Qt.ItemDataRole.UserRole)
@@ -1210,6 +1223,11 @@ class MainWindow(QMainWindow):
     def set_busy(self, busy):
         for control in (self.language_button, self.new, self.profiles, self.reload):
             control.setEnabled(not busy)
+        if self.health_dialog:
+            if self.health_dialog.checking:
+                self.profiles.setEnabled(not self.closing_after_job)
+            else:
+                self.health_dialog.setEnabled(not busy)
         if isinstance(self.page, (ProfilePage, InstallProgress)):
             self.page.set_busy(busy)
         elif isinstance(self.page, InstallForm):
@@ -1242,8 +1260,9 @@ class MainWindow(QMainWindow):
             return
         self.job = None
         try:
+            cancelled = self.health_dialog and self.health_dialog.cancelled
             if (job.unlock_state and isinstance(job.error, KeyUnlockRequired)
-                    and not self.closing_after_job and not job.cancelled):
+                    and not self.closing_after_job and not job.cancelled and not cancelled):
                 self.ask_unlock(job.unlock_state, job.title, job.work, job.success, job.failure, job.report_result)
                 return
             if job.report_result is not None and not job.cancelled:
@@ -1252,6 +1271,9 @@ class MainWindow(QMainWindow):
                 self.close()
                 return
             if job.cancelled:
+                if self.switching_profile:
+                    self.switching_profile = False
+                    self.select_profile(self.profiles.currentItem())
                 return
             if job.error is None:
                 self.notice()
@@ -1306,6 +1328,10 @@ class MainWindow(QMainWindow):
                           failure, state, report_result=report_unlock_failure)
 
         def cancelled():
+            if self.health_dialog and self.health_dialog.checking:
+                self.health_dialog.stop_check()
+                failure(ValueError(tr("Разблокировка ключа отменена.", "Key unlock cancelled.")))
+                return
             if self.snapshot_cancel is not None and isinstance(self.page, ProfilePage):
                 self.snapshot_cancel.set()
                 self.snapshot_cancel = None
@@ -1431,6 +1457,25 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"),
                       lambda _: self.backend.open_console(alias, expected_installation=installation),
                       lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_state=state)
+
+    def show_health(self):
+        if self.health_dialog:
+            self.health_dialog.raise_()
+            return
+        dialog = self.health_dialog = health.HealthDialog(self, self.page.state)
+
+        def closed():
+            if dialog.checking:
+                dialog.stop_check()
+                if self.job:
+                    self.job.cancelled = True
+                    self.profiles.setEnabled(False)
+                self.notice()
+            self.health_dialog = None
+
+        dialog.finished.connect(closed)
+        dialog.show()
+        dialog.check()
 
     def update_panel_access(self):
         if self.busy:
@@ -1774,6 +1819,8 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.closing_after_job = True
+        if self.health_dialog:
+            self.health_dialog.reject()
         if isinstance(self.page, InstallProgress):
             self.page.request = None
             self.page.set_busy(True)
