@@ -1,0 +1,49 @@
+name: SSH provisioning
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      github.actor == github.repository_owner &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [debian, ubuntu]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare disposable KVM runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils cloud-image-utils \
+            libnss-wrapper openssh-client python3-cryptography gnome-keyring libsecret-tools dbus-daemon
+          test -c /dev/kvm
+          mkdir -m700 "$RUNNER_TEMP/guests"
+      - name: Check cancellation cleanup with a live guest
+        if: matrix.guest == 'debian'
+        run: |
+          export TMPDIR="$RUNNER_TEMP/guests"
+          result=0
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          /usr/bin/python3 -B -m tests.integration.vm debian --cancel || result=$?
+          test "$result" = 143
+          test -z "$(ls -A "$TMPDIR")"
+          echo "SIGTERM stopped QEMU and removed the VM and credentials"
+      - name: Provision and verify SSH access
+        run: |
+          export TMPDIR="$RUNNER_TEMP/guests"
+          # KVM may have recreated its device node since the cancellation test.
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }}
+          test -z "$(ls -A "$TMPDIR")"
