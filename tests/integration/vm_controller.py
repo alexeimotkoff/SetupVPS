@@ -303,7 +303,15 @@ def smoke(distro, port, scenario):
                            bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
-    interrupt = distro == "debian" and scenario == "ssh"
+    interrupt = scenario == "ssh"
+    desktop = interrupt and distro != "debian"
+    if desktop:
+        from setupvps.desktop.backend import DesktopBackend
+        from setupvps.desktop.install import InstallRequest
+
+        backend = DesktopBackend()
+        request = InstallRequest(dict(vars(args), auth="key", resume=False))
+    active_phase = None
     proved = False
 
     def prepare_key(path, *params, **options):
@@ -322,12 +330,12 @@ def smoke(distro, port, scenario):
             return check_key(host, selected, key, *params, **options)
         require(f"[{HOST}]:{selected} {' '.join(host_key.split()[:2])}" in
                 key.with_name("known_hosts").read_text().splitlines(), "console matches SSH pin")
-        firewall = log.active_phase[0] == "firewall"
+        firewall = active_phase == "firewall"
         if firewall:
             require(state["cutover"] and console(f"{FIREWALL} && test -f {PENDING} && echo OK") == "OK",
                     "active firewall and pending rollback")
             if interrupt:
-                raise InterruptedHandoff
+                raise InterruptedHandoff("controlled interruption")
         ok = check_key(host, selected, key, **options)
         require(ok, "fresh key login")
         if firewall:
@@ -337,29 +345,41 @@ def smoke(distro, port, scenario):
         return ok
 
     def phase(name, checkpoint):
+        nonlocal active_phase
+        active_phase = name
         if name in {"profile", "preflight", "ssh", "firewall", "packages", "reboot", "alias", "speedtest",
                     "build", "database", "panel", "tunnel"}:
             report("Installer phase " + name)
 
+    def attempt():
+        if desktop:
+            return request.run(backend, lambda _: None, phase)
+        with RunLog(HOME, "guest", on_phase=phase) as log:
+            return installer.install(args, log)
+
     with patch.object(openssh, "public_key", prepare_key), patch.object(openssh, "check_key", check):
         if interrupt:
-            with RunLog(HOME, "guest", on_phase=phase) as log:
-                try:
-                    installer.install(args, log)
-                except InterruptedHandoff:
-                    report("Interrupted before firewall ACK, waiting for rollback")
-                else:
-                    raise AssertionError("Missed interruption")
+            try:
+                attempt()
+            except (InterruptedHandoff, ValueError) as error:
+                if str(error) != "controlled interruption":
+                    raise
+                report("Interrupted before firewall ACK, waiting for rollback")
+            else:
+                raise AssertionError("Missed interruption")
             deadline = time.monotonic() + 150
             while console(f"test ! -e {PENDING} && echo OK") != "OK":
                 require(time.monotonic() < deadline, "rollback timeout")
                 time.sleep(2)
             require(login(*provider) == [distro], "provider login after rollback")
             require(identity(profiles.read_state(STATE)) == original, "saved profile after rollback")
+            if desktop:
+                require(request.profile["resume"] and request.profile["expected_installation"] == original[0],
+                        "desktop retry bound to the interrupted installation")
+                report("Retrying the original desktop request")
             report("Rollback and fresh provider login passed, resuming the saved profile")
             interrupt = False
-        with RunLog(HOME, "guest", on_phase=phase) as log:
-            installer.install(args, log)
+        attempt()
     require(proved, "post-firewall proof")
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)

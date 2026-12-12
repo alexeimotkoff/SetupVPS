@@ -54,6 +54,7 @@ class RunLog:
         self.on_phase = on_phase
         self.active_phase = None
         self.secrets = ()
+        self.ssh_denied = False
         self.disk_error = False
         self.stage = tr("Запуск", "Startup")
         self.apt_wait_started = None
@@ -239,6 +240,8 @@ class RunLog:
                     return
                 message = line.decode("utf-8", errors="replace").strip()
                 if message:
+                    if "Permission denied (" in message:
+                        self.ssh_denied = True
                     if prompt:
                         with self.lock:
                             self._finish_apt_wait()
