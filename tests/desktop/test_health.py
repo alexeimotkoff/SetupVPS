@@ -158,7 +158,12 @@ class HealthUiTests(DesktopUiCase):
         self.window.resize(730, 480)
         self.window.reload_profiles(preferred=alias)
         self.until(lambda: not self.window.busy)
-        self.assertEqual(self.window.scroll.horizontalScrollBar().maximum(), 0)
+        self.app.processEvents()
+        scroll = self.window.scroll
+        action = self.window.page.findChild(QPushButton, "serverHealth")
+        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0,
+                         (scroll.viewport().size(), self.window.page.minimumSizeHint(), self.window.page.size()))
+        self.assertLessEqual(action.geometry().right(), scroll.viewport().width())
         self.button(self.window.page, "serverHealth")
         self.until(lambda: not self.window.busy)
         self.assertEqual(calls, [alias])

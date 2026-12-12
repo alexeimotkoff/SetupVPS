@@ -889,11 +889,11 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.profiles, 1)
         self.reload = button("", "reloadProfiles", self.reload_profiles)
         nav.addWidget(self.reload)
-        main = QVBoxLayout()
-        main.setContentsMargins(24, 22, 24, 16)
+        main = self.main_layout = QVBoxLayout()
         main.setSpacing(10)
         shell.addLayout(main, 1)
         self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidgetResizable(True)
         main.addWidget(self.scroll, 1)
         self.message = label("", "notice")
@@ -913,6 +913,12 @@ class MainWindow(QMainWindow):
         self.connection_timer.setInterval(1500)
         self.connection_timer.timeout.connect(self.check_connection)
         self.connection_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Keep the card actions inside the viewport with larger desktop fonts.
+        inset = 12 if event.size().width() < 800 else 24
+        self.main_layout.setContentsMargins(inset, 22, inset, 16)
 
     @property
     def busy(self):
