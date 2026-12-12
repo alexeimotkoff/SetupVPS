@@ -1,0 +1,27 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: xui
+      POSTGRES_USER: xui
+      POSTGRES_PASSWORD: "${DB_SECRET:?}"
+    networks: [database]
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "xui", "-d", "xui", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  3xui:
+    image: ghcr.io/mhsanaei/3x-ui:${PANEL_VERSION:?}
+    environment:
+      XUI_DB_TYPE: postgres
+      XUI_DB_DSN: "postgres://xui:${DB_SECRET:?}@postgres:5432/xui?sslmode=disable"
+      XUI_ENABLE_FAIL2BAN: "false"
+    ports:
+      - "127.0.0.1::2053"
+    networks: [default, database]
+networks:
+  database:
+    internal: true

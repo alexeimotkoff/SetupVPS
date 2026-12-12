@@ -9,12 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import setup_vps
 from tests.profile_store import use_test_keyring
 from setupvps import applications, installer, openssh, profiles
 from setupvps.log import RunLog
+from setupvps.server import provision
 
 
 class ApplicationsTests(unittest.TestCase):
@@ -133,6 +134,132 @@ class ApplicationsTests(unittest.TestCase):
         original = original.replace("Host *\n", "    LocalForward 31700 127.0.0.1:8000\nHost *\n")
         config.write_text(original + "Host other\n    HostName example.com\n", encoding="utf8")
         return profile, config, identity, pin
+
+    def test_resume_distinguishes_legacy_empty_and_unverified_plans(self):
+        for state, planned, installed in (
+            ({"verified": True}, ("3x-ui",), ("3x-ui",)),
+            ({"verified": True, "apps": []}, (), ()),
+            ({"verified": True, "apps": ["3x-ui"], "app_status": {"3x-ui": "installed"}}, ("3x-ui",), ()),
+            ({"verified": True, "apps": ["3x-ui"], "app_status": {"3x-ui": "verified"}}, ("3x-ui",), ("3x-ui",)),
+        ):
+            with self.subTest(state=state):
+                self.assertEqual(applications.planned_apps(state), planned)
+                self.assertEqual(applications.installed_apps(state), installed)
+
+    def test_cutover_without_ack_probes_both_markers_before_provider_fallback(self):
+        profile, config, identity, pin = self.base_profile()
+        original = dict(profiles.read_state(profile), base_verified=False, verified=False)
+        profiles.save_state(profile, original)
+        config.write_bytes(b"Host other\n    HostName example.com\n")
+        args = SimpleNamespace(host=original["host"], alias="demo", username=None, initial_port=22,
+                               bootstrap_user="root", bootstrap_key=None)
+        probe = {"check_port": 24521, "final": True, "host_key": "ssh-ed25519 AAAA"}
+        sessions, markers = [], []
+
+        def ssh(resume, *events, code=0):
+            output = b"SETUPVPS-READY\n" + b"".join(b"SETUPVPS " + json.dumps(e).encode() + b"\n" for e in events)
+            process = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(output), wait=lambda timeout=None: code)
+            sessions.append((resume, process))
+
+        ssh(False, probe, code=255)  # PC saved cutover, server rolled back
+        ssh(False, probe, {"handoff": True})
+        ssh(True, probe, code=255)  # firewall proof reached the server, secured reply was lost
+        ssh(True, probe, {"secured": True}, {"system_ready": "00000000-0000-4000-8000-000000000003"},
+            {"applied": True})
+
+        def start(command, **kwargs):
+            resume, process = sessions.pop(0)
+            self.assertIn(("operator" if resume else "root") + "@" + original["host"], command)
+            return process
+
+        def check(host, port, path, installation=None, *args, **kwargs):
+            self.assertEqual((host, port, path), (original["host"], 24521, identity))
+            if installation is None:
+                return True
+            self.assertEqual(installation, original["installation"])
+            markers.append(kwargs.get("secured", False))
+            return len(markers) == 4
+
+        with RunLog(profile.parent, "demo", lambda _: None) as log, \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", return_value=original["key"]), \
+                patch.object(openssh, "check_key", side_effect=check), patch.object(openssh, "remember_host"), \
+                patch.object(installer.subprocess, "Popen", side_effect=start), \
+                patch.object(installer, "verify_alias_config"), patch.object(installer, "verify_alias_login") as login, \
+                contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "255"):
+                    installer.install(args, log)
+                state = profiles.read_state(profile)
+                self.assertTrue(state["cutover"])
+                self.assertFalse(state.get("ssh_secured"))
+                self.assertFalse(state["verified"])
+                self.assertEqual(installer.saved_install_checkpoint(state, True), "ssh")
+            installer.install(args, log)
+            self.assertEqual(login.call_count, 1)
+        self.assertEqual(markers, [False, True, False, True])
+        self.assertFalse(sessions)
+        state = profiles.read_state(profile)
+        self.assertTrue(state["verified"] and state["ssh_secured"])
+        for key in ("installation", "username", "root", "user_password", "ports", "key"):
+            self.assertEqual(state[key], original[key])
+        self.assertEqual(identity.read_bytes(), b"fixture key")
+        self.assertEqual(pin.read_bytes(), b"fixture host key")
+        self.assertNotIn(b"LocalForward", config.read_bytes())
+
+    def test_addition_lost_verification_reply_rechecks_without_reinstalling(self):
+        profile, config, identity, pin = self.base_profile()
+        base = profiles.read_state(profile)
+        original = config.read_bytes()
+        remote = profile.parent / "applications.json"
+        remote.write_text(json.dumps({"base_verified": True, "apps": ["3x-ui"], "app_status": {"3x-ui": "pending"}}))
+        ports = {"ssh": 24521, "inbound": 443, "panel": 26200}
+        handler = Mock(dependencies=())
+        configured = profile.parent / "panel-configured"
+        handler.configured.side_effect = configured.exists
+        handler.install.side_effect = lambda *a, **k: configured.touch()
+        handler.verify.side_effect = [ConnectionError("verify interrupted"), None, None, None]
+        attempts = []
+
+        def deploy(_args, host, key, pub, state, path, *args, **kwargs):
+            self.assertEqual((host, key, pub), (base["host"], identity, base["key"]))
+            attempts.append((state["db"], state["panel_path"]))
+            state["ports"].update(ports, local=26700)
+            profiles.save_state(path, state)
+            provision.apply_applications({"3x-ui": handler}, json.loads(remote.read_text()), ports, adding=True)
+            if len(attempts) == 2:
+                raise ConnectionError("reply lost")
+
+        with RunLog(profile.parent, "demo", lambda _: None) as log, patch.object(provision, "DATA", remote.parent), \
+                patch.object(openssh, "usable_public_key", return_value=base["key"].encode()), \
+                patch.object(installer, "verify_alias_config"), patch.object(installer, "verify_alias_login"), \
+                patch.object(installer, "provision", side_effect=deploy), \
+                patch.object(installer, "verify_panel_access", side_effect=[ConnectionError("probe failed"), None]):
+            for error, server, local in (("verify interrupted", "installed", "pending"),
+                                         ("reply lost", "verified", "pending"), ("probe failed", "verified", "installed")):
+                with self.assertRaisesRegex(ConnectionError, error):
+                    installer.add_applications("demo", ["3x-ui"], log)
+                record = json.loads(remote.read_text())
+                self.assertTrue(record["base_verified"])
+                self.assertEqual(record["app_status"]["3x-ui"], server)
+                state = profiles.read_state(profile)
+                self.assertEqual(state["app_status"]["3x-ui"], local)
+                self.assertEqual(applications.installed_apps(state), ())
+                self.assertTrue(state["verified"] and state["base_verified"])
+                self.assertEqual(state["ports"], dict(ports, local=26700))
+                self.assertEqual(config.read_bytes(), original)
+            final = installer.add_applications("demo", ["3x-ui"], log)
+            self.assertEqual(installer.add_applications("demo", ["3x-ui"], log), final)
+        self.assertEqual((handler.install.call_count, handler.enable_management.call_count), (1, 1))
+        self.assertEqual(handler.verify.call_count, 4)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertEqual(applications.installed_apps(final), ("3x-ui",))
+        for field in ("installation", "username", "root", "user_password", "key"):
+            self.assertEqual(final[field], base[field])
+        self.assertEqual(identity.read_bytes(), b"fixture key")
+        self.assertEqual(pin.read_bytes(), b"fixture host key")
+        for forward in (b"LocalForward 31700 127.0.0.1:8000", b"LocalForward 26700 127.0.0.1:26200"):
+            self.assertEqual(config.read_bytes().count(forward), 1)
 
     def test_interactive_add_empty_selection_has_no_side_effects(self):
         profile, config, _, _ = self.base_profile()

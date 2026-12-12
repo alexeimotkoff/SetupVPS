@@ -76,6 +76,43 @@ class OsCompatibilityTests(unittest.TestCase):
         self.assertTrue(any(c.args[:3] == ("apt-get", "-s", "install") and "docker-ce" in c.args
                             for c in run.call_args_list))
 
+    def test_installed_project_chooses_compose_by_reading_it_without_a_version_command(self):
+        for plugin_works in (True, False):
+            calls = []
+
+            def command(*args, **kwargs):
+                calls.append(args)
+                self.assertIn(provision.PROJECT / "compose.yaml", args)
+                self.assertIn(args[-1], ("json", "-q"))
+                if args[0] == "docker" and not plugin_works:
+                    raise RuntimeError("unusable plugin")
+
+            with self.subTest(plugin_works=plugin_works), patch.dict(os.environ), \
+                    patch.object(provision, "COMPOSE_CLI", ()), patch.object(provision, "event"), \
+                    patch.object(provision.shutil, "which", return_value="/usr/bin/tool"), \
+                    patch.object(provision, "command", side_effect=command):
+                provision.use_installed_compose()
+                expected = ("docker", "compose") if plugin_works else ("docker-compose",)
+                self.assertEqual(provision.COMPOSE_CLI, expected)
+                self.assertEqual([cmd[-1] for cmd in calls], (["json"] if not plugin_works else []) + ["json", "-q"])
+
+    def test_working_compose_with_no_release_metadata_needs_no_replacement_package(self):
+        def command(*args, **kwargs):
+            if args[:2] == ("docker", "version"):
+                return "29.0.0"
+            if args[:3] == ("docker", "compose", "version"):
+                raise RuntimeError("no release metadata")
+            return 0
+
+        with patch.dict(os.environ), patch.object(provision, "event"), \
+                patch.object(provision.shutil, "which", side_effect=lambda name: name if name == "docker" else None), \
+                patch.object(provision, "command", side_effect=command), \
+                patch.object(provision, "apt_candidate", side_effect=AssertionError("unexpected package lookup")), \
+                patch.object(provision, "installed", return_value=False):
+            packages, _, _ = provision.select_docker_packages("debian", "trixie", "amd64", "services: {}",
+                                                              start_service=False)
+            self.assertEqual(packages, [])
+
     def test_client_only_preflight_plans_missing_engine_compose_and_buildx(self):
         parsed = []
 

@@ -44,7 +44,8 @@ class DuplicateClientEmail(PanelRejected):
 
 
 class Panel:
-    def __init__(self, endpoint, username, passwd):
+    def __init__(self, endpoint, username, passwd, *, version=None):
+        self.version = version
         self.url = endpoint.rstrip("/") + "/"
         self.cookies = http.cookiejar.CookieJar()
         self.http = build_opener(ProxyHandler({}), HTTPCookieProcessor(self.cookies))

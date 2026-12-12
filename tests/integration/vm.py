@@ -1,0 +1,149 @@
+"""Boot an isolated SSH-only guest. Only use on disposable, trusted Linux runners."""
+
+import argparse
+import hashlib
+import json
+import os
+import pwd
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+# Dated upstream cloud images and their published checksums.
+IMAGES = {
+    "debian": (
+        "https://cloud.debian.org/images/cloud/bookworm/20261209-2687/debian-12-generic-amd64-20261209-2687.qcow2",
+        "8798aa4d5fcda63ffe818fd6bc3b8ee5d8837fe2a7346bebc3bf21fc7ee39350"
+        "94417e649bb08a5678fb9303b30b2bf18d147da56c2447563f2a21471c5a6adf",
+    ),
+    "ubuntu": (
+        "https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img",
+        "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+    ),
+}
+
+# A root recovery terminal on an emulated serial line. Only the controller
+# can reach its Unix socket inside the private temporary directory.
+CONSOLE = """[Unit]
+Description=Disposable guest recovery console
+[Service]
+ExecStart=/bin/bash --noprofile --norc
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS1
+Restart=always
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def prepare(home, distro):
+    url, digest = IMAGES[distro]
+    disk = home / "disk"
+    subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "2", "--max-time", "240",
+                    "-o", disk, url], check=True, timeout=500)
+    with disk.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha512" if distro == "debian" else "sha256").hexdigest() != digest:
+            raise RuntimeError("Cloud image checksum mismatch")
+    subprocess.run(["qemu-img", "resize", "-q", "-f", "qcow2", disk, "12G"], check=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", home / "provider"], check=True)
+    seed = {
+        "users": [{"name": distro, "shell": "/bin/bash", "sudo": "ALL=(ALL) NOPASSWD:ALL",
+                   "ssh_authorized_keys": [(home / "provider.pub").read_text().strip()]}],
+        "write_files": [{"path": "/etc/systemd/system/recovery.service", "content": CONSOLE}],
+        "runcmd": ["systemctl daemon-reload", "systemctl enable --now recovery.service"],
+    }
+    source = home / "user-data"
+    source.write_text("#cloud-config\n" + json.dumps(seed))
+    subprocess.run(["cloud-localds", home / "seed", source], check=True)
+
+
+def environment(home):
+    # OpenSSH expands ~ from getpwuid, independent of HOME. Give it a
+    # process-local passwd entry and bypass all host SSH configuration.
+    user = pwd.getpwuid(os.getuid())
+    passwd = home / "passwd"
+    passwd.write_text(f"{user.pw_name}:x:{user.pw_uid}:{user.pw_gid}::{home}:/bin/sh\n")
+    (home / ".ssh").mkdir(mode=0o700)
+    (home / ".ssh/config").touch(mode=0o600)
+    ssh = home / "ssh"
+    ssh.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$HOME/.ssh/config" -o GlobalKnownHostsFile=none "$@"\n')
+    ssh.chmod(0o700)
+    return dict(HOME=str(home), PATH=f"{home}:/usr/bin:/bin", LC_ALL="C.UTF-8",
+                XDG_RUNTIME_DIR=str(home), GNOME_KEYRING_CONTROL=str(home / "keyring"),
+                NSS_WRAPPER_PASSWD=str(passwd), NSS_WRAPPER_GROUP="/etc/group",
+                LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libnss_wrapper.so")
+
+
+@contextmanager
+def process(command, **options):
+    child = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL, **options)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+def cancel(*_):
+    raise SystemExit(143)
+
+
+def exercise(home, distro, cancellation):
+    prepare(home, distro)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    command = [
+        "qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", "3072",
+        "-display", "none", "-serial", "null", "-serial", "unix:console,server=on,wait=off",
+        "-monitor", "unix:monitor,server=on,wait=off",
+        "-drive", "file=disk,format=qcow2,if=virtio", "-drive", "file=seed,format=raw,if=virtio,readonly=on",
+        "-netdev", f"user,id=lan,hostfwd=tcp:127.0.0.1:{port}-:22", "-device", "virtio-net-pci,netdev=lan",
+    ]
+    with process(command, cwd=home) as guest:
+        deadline = time.monotonic() + 15
+        while not (home / "console").is_socket():
+            if guest.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("QEMU failed to start")
+            time.sleep(0.1)
+        if cancellation:
+            time.sleep(2)
+            if guest.poll() is not None:
+                raise RuntimeError("No VM to cancel")
+            os.kill(os.getpid(), signal.SIGTERM)
+        session = """set -eu
+head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+exec "$@" """
+        with process(["dbus-run-session", "--", "sh", "-ec", session, "sh", sys.executable, "-B", "-m",
+                      "tests.integration.vm_controller", distro, port], env=environment(home)) as controller:
+            if controller.wait(timeout=1200) or guest.poll() is not None:
+                raise RuntimeError("Guest verification failed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("guest", choices=IMAGES)
+    parser.add_argument("--cancel", action="store_true", help="Exercise SIGTERM cleanup with a live VM")
+    args = parser.parse_args()
+    if os.getuid() == 0:
+        parser.error("Use an unprivileged user with KVM access")
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, cancel)
+    with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
+        exercise(Path(directory), args.guest, args.cancel)
+
+
+if __name__ == "__main__":
+    main()

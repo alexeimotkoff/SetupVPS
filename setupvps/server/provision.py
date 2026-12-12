@@ -727,7 +727,7 @@ def check_tool_requirements(system_root):
         ) + "\n".join(issues))
 
 
-def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
+def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, observed=None):
     if set(assets) != set(TOOL_FILES):
         raise ValueError(tr(
             "Неполный или неизвестный комплект утилит SetupVPS",
@@ -753,6 +753,8 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
     active_sources = {}
     if active:
         current_dir = lib / active.decode("ascii").strip()
+        if current_dir.is_symlink():
+            raise ValueError(tr("Недопустимый каталог утилит", "Invalid tool directory"))
         active_sources = {name: read_tool(current_dir / name) for name in TOOL_FILES}
     entries = {name: read_tool(lib / name) for name in TOOL_FILES}
     before = dict(entries)
@@ -765,11 +767,30 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
                 ))
             before[name] = active_sources[name]
 
+    commands = {name: read_tool(sbin / name) for name in TOOL_COMMANDS}
+    if observed is not None:
+        # Compare the same files the desktop saw, now under install.lock. A hash is not a version.
+        actual = tool_hashes({**before, **commands})
+        fingerprint = hashlib.sha256(json.dumps(actual, sort_keys=True).encode("ascii")).hexdigest()
+        # A newly created socket has not proved its identity to this connection.
+        socket_appeared = desktop_access is not None and os.path.lexists(system_root / DESKTOP_SOCKET.lstrip("/"))
+        if fingerprint != observed or socket_appeared:
+            raise ValueError(tr(
+                "Утилиты или сокет управления изменились во время подключения. Подключитесь снова.",
+                "The tools or management socket changed during connection. Reconnect to the VPS.",
+            ))
+        directories = [lib, current_dir] if active else [lib]
+        if any(path.name not in TOOL_FILES for folder in directories for path in folder.glob("*.py")):
+            raise ValueError(tr(
+                "На VPS есть дополнительные модули SetupVPS. Файлы сохранены. Обновите приложение на ПК.",
+                "The VPS has additional SetupVPS modules. Files were preserved. Update the desktop app.",
+            ))
+
     wrappers = {}
     new_wrappers = {}
     for command_name, module in TOOL_COMMANDS.items():
         path = sbin / command_name
-        body = read_tool(path)
+        body = commands[command_name]
         wrapper = tool_wrapper(module)
         if body is not None and body != wrapper:
             # The first installer delivered vps-port as a standalone Python script.
@@ -795,6 +816,18 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
     if before != wanted or wrappers or new_wrappers:
         lib.mkdir(parents=True, exist_ok=True, mode=0o755)
         next_release = stage_tools(lib, wanted)
+        # Test imports on the VPS interpreter before changing the active entry points.
+        try:
+            subprocess.run(
+                [sys.executable, "-IB", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import vps_desktop",
+                 str(lib / next_release.decode("ascii").strip())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError(tr(
+                "Новые утилиты не загрузились на VPS. Действующий комплект сохранён.",
+                "The VPS could not load the new tools. The active bundle was preserved.",
+            )) from None
         # An interrupted migration still resolves every existing command to its old source.
         if not active or before != active_sources:
             atomic(pointer, stage_tools(lib, before), 0o644)
@@ -849,7 +882,8 @@ def update_server_tools(request, *, system_root=Path("/")):
             key = request["desktop_access_key"]
             validate_desktop_key(key)
             access = (request["username"], key)
-        update_tool_files(request["tools"], system_root=system_root, desktop_access=access)
+        update_tool_files(request["tools"], system_root=system_root, desktop_access=access,
+                          observed=request.get("observed"))
 
 
 def compose_project(cli, folder, name):
@@ -1494,47 +1528,32 @@ def major_version(version):
     return int(match.group(1)) if match else 0
 
 
-def compose_probe(cli, template, *, check_engine=True):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        (root / "src").mkdir()
-        atomic(root / "compose.yaml", template)
-        atomic(root / ".env", "POSTGRES_PASSWORD=probe\nPANEL_PORT=32001\nXRAY_PORT=32002\n")
-        prefix = compose_project(cli, root, "setup-vps-preflight")
-        # vps-port reads normalized publications in Compose JSON.
-        command(*prefix, "config", "--format", "json", quiet=True)
-        if check_engine:
-            command(*prefix, "ps", "-q", quiet=True)
-
-
 def find_compose(template=None, *, check_engine=True):
-    for cli in (("docker", "compose"), ("docker-compose",)):
-        if shutil.which(cli[0]):
+    # Probe the actual operations first, even for an unversioned or vendor-supplied CLI.
+    with contextlib.ExitStack() as cleanup:
+        root, project = PROJECT, "3x-ui"
+        if template is not None:
+            root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            project = "setup-vps-preflight"
+            (root / "src").mkdir()
+            atomic(root / "compose.yaml", template)
+            atomic(root / ".env", "POSTGRES_PASSWORD=probe\nPANEL_PORT=32001\nXRAY_PORT=32002\n")
+        for cli in (("docker", "compose"), ("docker-compose",)):
+            if not shutil.which(cli[0]):
+                continue
+            prefix = compose_project(cli, root, project)
             try:
-                version = command(*cli, "version", "--short", capture=True, quiet=True)
-            except RuntimeError:
+                command(*prefix, "config", "--format", "json", quiet=True, timeout=20)
+                if check_engine:
+                    command(*prefix, "ps", "-q", quiet=True, timeout=20)
+            except (OSError, RuntimeError):
+                # The installed project's diagnostics may include values from .env.
+                event(info=tr(
+                    "{command} не удалось проверить проект Compose.",
+                    "{command} could not check the Compose project.",
+                ).format(command=" ".join(cli)))
                 continue
-            if major_version(version) < 2:
-                if major_version(version) == 1:
-                    event(
-                        info=tr(
-                            "Обнаружен {command} {version}. Для проекта нужен Compose 2 или новее.",
-                            "Found {command} {version}. This project requires Compose 2 or later.",
-                        ).format(command=' '.join(cli), version=version)
-                    )
-                continue
-            if template is not None:
-                try:
-                    compose_probe(cli, template, check_engine=check_engine)
-                except RuntimeError as exc:
-                    event(
-                        info=tr(
-                            "{command} {version}: проверка совместимости не прошла. {exc}",
-                            "{command} {version}: compatibility check failed. {exc}",
-                        ).format(command=' '.join(cli), version=version, exc=exc)
-                    )
-                    continue
-            return cli, version
+            return cli
     return None
 
 
@@ -2729,18 +2748,17 @@ def packages(distro, suite, arch, template, *, speedtest=False, base_only=False,
     if not verified:
         raise RuntimeError(
             tr(
-                "После установки не найдена рабочая команда docker compose или docker-compose версии 2+",
-                "No working docker compose or docker-compose version 2 or later was found after "
-                "installation",
+                "После установки не найдена рабочая команда docker compose или docker-compose",
+                "No working docker compose or docker-compose command was found after installation",
             )
         )
-    COMPOSE_CLI, version = verified
+    COMPOSE_CLI = verified
     command("docker", "buildx", "version", quiet=True)
     event(
         info=tr(
-            "Docker Engine {engine}, Compose {version}. Команда: {command} --profile postgres up -d",
-            "Docker Engine {engine}, Compose {version}. Command: {command} --profile postgres up -d",
-        ).format(engine=engine, version=version, command=' '.join(COMPOSE_CLI))
+            "Docker Engine {engine}. Для запуска используется {command} --profile postgres up -d",
+            "Docker Engine {engine}. The stack starts with {command} --profile postgres up -d",
+        ).format(engine=engine, command=' '.join(COMPOSE_CLI))
     )
     # A failed optional .deb must not leave dpkg blocking a required installation.
     if speedtest:
@@ -2759,7 +2777,7 @@ def use_installed_compose(detected=None):
         detected = detected or find_compose()
         if not detected:
             raise RuntimeError(tr("Не найдена рабочая команда Docker Compose.", "Docker Compose is unavailable."))
-        COMPOSE_CLI = detected[0]
+        COMPOSE_CLI = detected
 
 
 def account(request):

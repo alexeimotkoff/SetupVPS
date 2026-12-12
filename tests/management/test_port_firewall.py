@@ -8,6 +8,55 @@ from unittest.mock import patch
 from setupvps.server import vps_ports
 
 
+class ComposeCompatibilityTests(unittest.TestCase):
+    def test_panel_version_is_optional_and_has_a_short_deadline(self):
+        stack = vps_ports.Stack.__new__(vps_ports.Stack)
+        calls = []
+
+        def compose(*args, **kwargs):
+            calls.append((args, kwargs))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        stack.compose = compose
+        for result in ("3.3.1", RuntimeError("unavailable"), TimeoutError(), OSError()):
+            with self.subTest(result=result):
+                self.assertEqual(stack.panel_version(), result if isinstance(result, str) else None)
+                self.assertEqual(calls[-1], (("exec", "-T", "3xui", "/app/x-ui", "-v"), {"timeout": 3}))
+        self.assertEqual(len(calls), 4)
+
+    def test_selects_by_project_support_even_without_a_version_string(self):
+        model = '{"services":{"3xui":{},"postgres":{}}}'
+        for plugin, expected in ((model, ("docker", "compose")), ("not json", ("docker-compose",)),
+                                 ('{"services":{}}', ("docker-compose",)), (None, ("docker-compose",))):
+            def run(args, **kwargs):
+                if args[-3:] == ["config", "--format", "json"]:
+                    if args[0] == "docker-compose":
+                        return model
+                    if plugin is None:
+                        raise RuntimeError("no plugin")
+                    return plugin
+                if args[-3:] == ["ps", "-q", "postgres"]:
+                    return "a" * 64
+                raise AssertionError(args)
+
+            with self.subTest(plugin=plugin):
+                stack = vps_ports.Stack(Path("project"), runner=run)
+                self.assertEqual(stack.cli, expected)
+
+    def test_unusable_compose_stops_after_read_only_checks(self):
+        def run(args, **kwargs):
+            if args[-3:] == ["config", "--format", "json"]:
+                return '{"services":{"3xui":{},"postgres":{}}}'
+            if args[-3:] == ["ps", "-q", "postgres"]:
+                raise RuntimeError("engine unavailable")
+            raise AssertionError(args)
+
+        with self.assertRaises(RuntimeError):
+            vps_ports.Stack(Path("project"), runner=run)
+
+
 class StackFixture(vps_ports.Stack):
     """Docker recreation and the firewall run in other processes on a real VPS."""
 
@@ -59,6 +108,9 @@ class StackFixture(vps_ports.Stack):
 
     def settings(self, roles, require_private=True):
         return "/"
+
+    def panel_version(self):
+        return "3.11.0"
 
     def health(self, port, path, entries):
         assert self.active == {f"{p}/{proto}" for p, proto in entries}
