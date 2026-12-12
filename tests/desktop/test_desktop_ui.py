@@ -257,6 +257,46 @@ class DesktopUiTests(DesktopUiCase):
                     self.until(lambda: window.closed and not window.busy)
                     delete_widget(window)
 
+    def test_panel_access_cancel_and_verify_without_inventory(self):
+        calls = []
+
+        def update(state, password, path):
+            calls.append((state["alias"], password, path))
+            self.backend.release.wait(3)
+            self.backend.states[state["alias"]].update(panel_password=password, panel_path=path)
+
+        self.backend.update_panel_access = update
+        self.backend.failure = ValueError("inventory unavailable")
+        self.load_snapshot()
+        page = self.window.page
+        self.assertIsNone(page.snapshot)
+        page.tabs.setCurrentWidget(page.credentials_page)
+        self.window.resize(self.window.minimumSize())
+        for cancel in (True, False):
+            self.button(page, "updatePanelAccess")
+            dialog = self.app.activeModalWidget()
+            self.assertFalse(dialog.submit.isEnabled())
+            self.assertEqual(dialog.password.echoMode(), QLineEdit.EchoMode.Password)
+            self.assertEqual(dialog.path.echoMode(), QLineEdit.EchoMode.Password)
+            dialog.password.setText("fixture-password")
+            self.assertTrue(dialog.submit.isEnabled())
+            dialog.path.setText("/fixture/")
+            if cancel:
+                self.button(dialog, "cancel")
+                self.assertEqual(calls, [])
+            else:
+                self.backend.release.clear()
+                self.button(dialog, "submit")
+        self.until(lambda: bool(calls))
+        self.assertTrue(self.window.busy)
+        self.backend.release.set()
+        self.until(lambda: not self.window.busy)
+        self.assertEqual(calls, [("demo", "fixture-password", "/fixture/")])
+        self.assertEqual(self.window.page.state["panel_path"], "/fixture/")
+        self.assertIs(self.window.page.tabs.currentWidget(), self.window.page.credentials_page)
+        self.assertNotIn("fixture", self.window.message.text())
+        self.assertEqual(self.backend.network, [("demo", "snapshot", {})])
+
     def test_header_icons_group_refresh_disconnect_and_delete_in_both_connection_states(self):
         page = self.window.page
         remove = page.findChild(QPushButton, "deleteProfile")

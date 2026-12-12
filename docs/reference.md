@@ -149,6 +149,16 @@ For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the des
 
 For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stays blank while the tunnel is active. Press **Ctrl+C** to close it.
 
+<a name="panel-access"></a>
+
+### Reconnect after changing the 3x-ui password or path
+
+If you already changed the administrator password or base path in 3x-ui, open **Login details → Update 3x-ui connection details** on the saved VPS. This works over SSH even when the inventory fails. Enter the current password, the path after the port (for example `/team/desk/`), or both. Leave an unchanged field empty. **Cancel** discards your input.
+
+**Verify and save** checks the pinned SSH host, user and installation, compares the path with the panel database, and signs in with a new session. Success updates the protected profile and any existing SetupVPS settings digest. It closes the old desktop session. Click **Connect** again. The OS account, panel settings, client data and network configuration stay unchanged.
+
+A failed check keeps the original profile. If the connection or save fails, retry with the same details to finish an interrupted digest update. Refresh the profile list if another process edited the profile. A rejected login can also mean the panel requires a second factor. This dialog supports the saved username and password sign-in only.
+
 <a name="server-tools"></a>
 
 ## Update the server tools

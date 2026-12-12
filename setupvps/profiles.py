@@ -252,6 +252,10 @@ def _profile_json(raw):
 
 
 def save_state(path, data):
+    atomic(path, protected_state(path, data))
+
+
+def protected_state(path, data):
     raw = json.dumps(data).encode()
     if "panel_password" in data and "username" in data:
         raw = SPLIT_PROFILE + raw
@@ -269,7 +273,7 @@ def save_state(path, data):
                 _profile_json(previous)
             key_id, cipher = _profile_cipher(None)
         raw = LINUX_PROFILE_HEADER + key_id.encode("ascii") + b"\n" + cipher.encrypt(raw)
-    atomic(path, raw)
+    return raw
 
 
 def read_state(path, *, protect_legacy=False, expected_installation=None, expected_host=None):

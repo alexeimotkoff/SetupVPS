@@ -21,7 +21,7 @@ from .install import InstallRequest, KeyUnlockRequired, install_phases, install_
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    inbound_title, label, line,
+    PanelAccessDialog, inbound_title, label, line, panel_access_title,
 )
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
 from ..server.setup_i18n import get_language, set_language, system_language, tr
@@ -469,7 +469,11 @@ class ProfilePage(QWidget):
         ))
         heading.addWidget(copy)
         body.addLayout(heading)
-        body.addWidget(label(tr("Сохранены на этом ПК", "Saved on this PC"), "muted"))
+        saved = QHBoxLayout()
+        saved.addWidget(label(tr("Сохранены на этом ПК", "Saved on this PC"), "muted"), 1)
+        if self.ready and self.has_panel:
+            saved.addWidget(button(panel_access_title(), "updatePanelAccess", self.owner.update_panel_access))
+        body.addLayout(saved)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         body.addWidget(scroll, 1)
@@ -1427,6 +1431,29 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"),
                       lambda _: self.backend.open_console(alias, expected_installation=installation),
                       lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_state=state)
+
+    def update_panel_access(self):
+        if self.busy:
+            return
+        state = self.page.state
+        form = PanelAccessDialog(self, state["alias"])
+
+        def saved(_):
+            def refreshed():
+                if isinstance(self.page, ProfilePage) and self.page.state.get("installation") == state.get("installation"):
+                    self.page.tabs.setCurrentWidget(self.page.credentials_page)
+                    self.notice(tr("Данные 3x-ui сохранены. Подключитесь заново.",
+                                   "3x-ui details saved. Reconnect to the VPS."))
+
+            self.reload_profiles(preferred=state["alias"], after=refreshed)
+
+        def verify():
+            password, path = form.password.text(), form.path.text()
+            self.run_task(tr("Проверка входа в 3x-ui", "Verifying 3x-ui sign-in"),
+                          lambda _: self.backend.update_panel_access(state, password, path),
+                          saved, unlock_state=state)
+
+        self.dialog(form, verify)
 
     def open_panel(self):
         if not self.page.connected:

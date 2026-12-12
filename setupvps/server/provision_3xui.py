@@ -26,6 +26,10 @@ def panel_password(state):
     return state.get("panel_password", state.get("user_password"))
 
 
+def panel_digest(state, path):
+    return hashlib.sha256(json.dumps([state["db"], path, panel_password(state)]).encode()).hexdigest()
+
+
 def initialize_admin(compose, username, password, port, path):
     # The pinned panel's setting command initializes the schema, but takes
     # passwords only via argv. Hash locally with Debian/Ubuntu's libxcrypt.
@@ -64,8 +68,7 @@ class Application:
         if not isinstance(password, str) or not re.fullmatch(r"[a-zA-Z0-9]{16,128}", password):
             raise ValueError(host.tr("Некорректный пароль базы данных 3x-ui.",
                                      "Invalid 3x-ui database password."))
-        settings = [password, host.saved_panel_path(self.state), panel_password(self.state)]
-        return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+        return panel_digest(self.state, host.saved_panel_path(self.state))
 
     def preflight_dependency(self, dependency, *, adding):
         options = {"app_only": True} if adding else {}

@@ -232,6 +232,20 @@ def exercise_speedtest(scenario, state):
         report("Real package source failure left SSH available and the package manager clean")
 
     panel = panel_snapshot(state, seed=True) if scenario == "panel" else None
+    if scenario == "panel":
+        from setupvps.desktop.backend import DesktopBackend
+
+        # Simulate the PC missing a successful save, then verify over pinned SSH.
+        stale = dict(state, panel_path="/stale/", panel_password=secrets.token_hex(18))
+        profiles.save_state(STATE, stale)
+        backend = DesktopBackend()
+        try:
+            backend.update_panel_access(backend.profile("guest"), state["panel_password"], state["panel_path"])
+            require(profiles.read_state(STATE) == state, "repair only the stale panel credentials")
+            require(panel_snapshot(state) == panel, "panel unchanged by access recovery")
+            report("Recovered panel details over SSH without changing the stack or client")
+        finally:
+            backend.close()
     before = listeners()
     if scenario in ("panel", "retry"):
         state = add(["speedtest"])
