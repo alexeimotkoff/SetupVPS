@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from setupvps.server import health
+from setupvps.server.standalone import health
 
 
 class HealthTests(unittest.TestCase):

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import applications
-from ..server.health import DISKS, ERRORS
+from ..server.standalone.health import DISKS, ERRORS
 from ..server.setup_i18n import tr
 from .forms import FormDialog, button, label, wrap_name
 

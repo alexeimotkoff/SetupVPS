@@ -178,7 +178,15 @@ def dpapi(data, encrypt):
 # Inside the encrypted envelope. Older clients must fail before treating the OS
 # password as a panel credential or resuming an interrupted addition.
 SPLIT_PROFILE = b"SETUPVPS-2\n"
+PENDING_PROFILE = b"SETUPVPS-PASSWORD-CHANGE\n"
 LINUX_PROFILE_HEADER = b"SETUPVPS-FERNET-1\n"
+
+
+def pending_password_error():
+    return ValueError(tr(
+        "Завершите смену пароля в разделе «Данные для входа».",
+        "Finish the password change under Login details.",
+    ))
 
 
 def _secret_tool(key_id, key=None):
@@ -259,6 +267,8 @@ def protected_state(path, data):
     raw = json.dumps(data).encode()
     if "panel_password" in data and "username" in data:
         raw = SPLIT_PROFILE + raw
+    if "password_change" in data and "username" in data:
+        raw = PENDING_PROFILE + raw
     if os.name == "nt":
         raw = b"DPAPI\n" + dpapi(raw, True)
     elif sys.platform == "linux":
@@ -276,7 +286,7 @@ def protected_state(path, data):
     return raw
 
 
-def read_state(path, *, protect_legacy=False, expected_installation=None, expected_host=None):
+def read_state(path, *, protect_legacy=False, expected_installation=None, expected_host=None, allow_pending=False):
     """Callers migrating plaintext must hold the alias lock for the entire read and save."""
     raw = path.read_bytes()
     legacy_linux = False
@@ -292,6 +302,11 @@ def read_state(path, *, protect_legacy=False, expected_installation=None, expect
             _, _, raw = _open_linux_profile(raw)
         else:
             legacy_linux = True
+    pending = raw.startswith(PENDING_PROFILE)
+    if pending:
+        if not allow_pending:
+            raise pending_password_error()
+        raw = raw[len(PENDING_PROFILE):]
     split = raw.startswith(SPLIT_PROFILE)
     state = _profile_json(raw[len(SPLIT_PROFILE):] if split else raw)
     if split and (not isinstance(state.get("panel_password"), str) or not state["panel_password"]):
@@ -329,6 +344,13 @@ def read_state(path, *, protect_legacy=False, expected_installation=None, expect
             ))
         state["username"] = names[0]
         state["user_password"] = state.pop(names[0])
+    if pending != ("password_change" in state):
+        raise _damaged_profile()
+    if pending:
+        change = state["password_change"]
+        if (not isinstance(change, dict) or change.get("target") not in ("root", "user_password", "panel_password")
+                or not isinstance(change.get("password"), str) or not change["password"]):
+            raise _damaged_profile()
     if "username" in state:
         validate_username(state["username"])
     if expected_installation is not None and state.get("installation") != expected_installation:

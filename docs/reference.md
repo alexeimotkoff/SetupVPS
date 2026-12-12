@@ -149,6 +149,18 @@ For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the des
 
 For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stays blank while the tunnel is active. Press **Ctrl+C** to close it.
 
+<a name="password-change"></a>
+
+### Change a password on the VPS
+
+1. On the PC with the current profile, select a configured VPS and open **Login details → Change password on VPS**. The app needs the saved SSH key and working root access through `su -`. For 3x-ui it also needs the current panel password and path. If you already changed either in the panel, [update the saved details](#panel-access) first.
+2. Select the OS user, root, or the 3x-ui administrator if installed. Enter a unique password twice or click **Generate password** for 36 random characters. Custom passwords use 12 to 64 printable ASCII characters without spaces or colons.
+3. Click **Change on VPS**. The desktop closes its connection, verifies the new login and saves the result under **Login details**. Reconnect and use the new password. Update any other copies of the profile securely before using them.
+
+The OS action changes one Linux account with `chpasswd` and verifies it through PAM. Changing root also updates the existing SetupVPS management key. Changing the OS user on an older shared-password installation preserves the old panel password. The 3x-ui action uses the local authenticated panel API and verifies a fresh session. The SSH login stays key-based. The SSH key, usernames, database password, ports, clients and routing stay unchanged.
+
+Before applying the change, the desktop protects both values in the profile. If the result is uncertain after a disconnect or a save failure, reopen the same profile and choose **Finish password change → Verify and finish**. The app checks whether the new password already works before applying the pending change. The new value remains available in a masked field. Keep this profile until verification succeeds. Other operations and older clients cannot use the pending profile.
+
 <a name="panel-access"></a>
 
 ### Reconnect after changing the 3x-ui password or path

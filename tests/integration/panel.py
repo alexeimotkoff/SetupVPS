@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from setupvps.server import provision, provision_3xui, vps_client, vps_desktop, vps_ports, vps_trojan
-from setupvps.server.panel_api import Panel, PanelRejected, check_panel_token, verify_login
+from setupvps.server.panel_api import Panel, PanelRejected, change_admin_password, check_panel_token, verify_login
 
 
 def check(condition, message):
@@ -167,6 +167,21 @@ def contract(stack, panel):
         raise AssertionError("Missing assignment went undetected")
 
 
+def rotate_access(stack):
+    port = int(stack.compose("port", "3xui", "2053").split(":")[1])
+    session = verify_login(port, "/test/", "operator", stack.password)
+    password = secrets.token_hex(18)
+    change_admin_password(session, "operator", stack.password, password)
+    panel, _ = verify_login(port, "/test/", "operator", password)
+    try:
+        verify_login(port, "/test/", "operator", stack.password)
+    except PanelRejected:
+        stack.password = password
+        print("Administrator password rotated, fresh login verified, old password rejected.")
+        return panel
+    raise AssertionError("Previous administrator password still accepted")
+
+
 def changed_access(stack, panel):
     # Simulate the operator changing both settings on the disposable panel.
     password = secrets.token_hex(24)
@@ -205,6 +220,7 @@ def run_contract(version, revision):
     try:
         panel = stack.start()
         contract(stack, panel)
+        panel = rotate_access(stack)
         if version == provision.VERSION:
             changed_access(stack, panel)
     finally:

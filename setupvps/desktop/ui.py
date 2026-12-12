@@ -21,7 +21,7 @@ from .install import InstallRequest, KeyUnlockRequired, install_phases, install_
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, inbound_title, label, line, panel_access_title, wrap_name,
+    PanelAccessDialog, PasswordDialog, inbound_title, label, line, panel_access_title, password_title, wrap_name,
 )
 from . import health
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
@@ -385,6 +385,8 @@ class ProfilePage(QWidget):
         self.credentials_page = QWidget()
         self.tabs.addTab(self.credentials_page, tr("Данные для входа", "Login details"))
         self.create_credentials()
+        if "password_change" in self.state:
+            self.tabs.setCurrentWidget(self.credentials_page)
         self.tabs.currentChanged.connect(self.tab_changed)
         actions = QHBoxLayout()
         log = button(tr("Журнал установки", "Installation log"), "openLog", lambda: owner.open_log(alias))
@@ -475,11 +477,16 @@ class ProfilePage(QWidget):
             "Скопировать вывод мастера с паролями и командами подключения.",
             "Copy the setup output, including passwords and connection commands."
         ))
-        heading.addWidget(copy)
+        if self.ready:
+            heading.addWidget(button(password_title(self.state), "changePassword", self.owner.change_password))
+        if "password_change" not in self.state:
+            heading.addWidget(copy)
         body.addLayout(heading)
         saved = QHBoxLayout()
         saved.addWidget(label(tr("Сохранены на этом ПК", "Saved on this PC"), "muted"), 1)
-        if self.ready and self.has_panel:
+        if "password_change" in self.state:
+            saved.addWidget(label(tr("Смена пароля не подтверждена.", "Password change unconfirmed."), "error"))
+        elif self.ready and self.has_panel:
             saved.addWidget(button(panel_access_title(), "updatePanelAccess", self.owner.update_panel_access))
         body.addLayout(saved)
         scroll = QScrollArea()
@@ -1487,6 +1494,34 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(closed)
         dialog.show()
         dialog.check()
+
+    def change_password(self):
+        if self.busy:
+            return
+        if self.health_dialog:
+            self.health_dialog.reject()
+        state = self.page.state
+        form = PasswordDialog(self, state)
+
+        def finished(error=None):
+            def refreshed():
+                if isinstance(self.page, ProfilePage) and self.page.state.get("installation") == state.get("installation"):
+                    self.page.tabs.setCurrentWidget(self.page.credentials_page)
+                    if error:
+                        self.notice(str(error), True)
+                    else:
+                        self.notice(tr("Пароль на VPS изменён и сохранён. Подключитесь заново.",
+                                       "Password changed on the VPS and saved. Reconnect to the VPS."))
+
+            self.reload_profiles(preferred=state["alias"], after=refreshed)
+
+        def change():
+            target, password = form.values()
+            self.run_task(tr("Смена пароля на VPS", "Changing password on VPS"),
+                          lambda _: self.backend.change_password(state, target, password),
+                          finished, finished, unlock_state=state)
+
+        self.dialog(form, change)
 
     def update_panel_access(self):
         if self.busy:

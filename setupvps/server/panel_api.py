@@ -1,4 +1,4 @@
-"""3x-ui sessions and read-only checks sent over SSH during setup and recovery."""
+"""3x-ui sessions, access recovery and explicit administrator password changes."""
 
 import http.client
 import http.cookiejar
@@ -172,17 +172,53 @@ def verify_login(port, path, username, password):
     # A fresh cookie jar and an authenticated read are both required.
     panel = Panel(f"http://127.0.0.1:{port}{path}", username, password)
     try:
-        settings = panel.request("panel/api/setting/all", {})
+        route = "panel/api/setting/"
+        settings = panel.request(route + "all", {})
     except HTTPError as error:
         # The older read-only settings route predates the /api move.
         if error.code != 404:
             raise
-        settings = panel.request("panel/setting/all", {})
+        route = "panel/setting/"
+        settings = panel.request(route + "all", {})
     if not isinstance(settings, dict) or settings.get("webBasePath", "").strip("/") != path.strip("/"):
         raise ValueError
+    return panel, route
 
 
-def recover_access(data, username, stream, reply):
+def change_admin_password(session, username, old, new):
+    # The authenticated read determines the supported endpoint before any write.
+    panel, route = session
+    with panel.connection() as send:
+        send(route + "all", {})
+        send(route + "updateUser", {
+            "oldUsername": username, "newUsername": username, "oldPassword": old, "newPassword": new,
+        })
+
+
+def rotate_admin(port, path, username, stream, reply):
+    current, pending = json.loads(stream.readline())
+    session = None
+    if pending is not None:
+        # A previous POST may have succeeded even if its response was lost.
+        try:
+            verify_login(port, path, username, pending)
+        except PanelRejected:
+            pending = None
+    if pending is None:
+        session = verify_login(port, path, username, current)
+    reply("ready")
+    password = json.loads(stream.readline())
+    if session is not None:
+        try:
+            change_admin_password(session, username, current, password)
+        except PanelRejected:
+            return "declined"
+        verify_login(port, path, username, password)
+    elif pending != password:
+        return "conflict"
+
+
+def recover_access(data, username, stream, reply, *, rotate=False):
     import fcntl
 
     with (data / "install.lock").open("rb") as lock:
@@ -208,16 +244,22 @@ def recover_access(data, username, stream, reply):
                 return "path"
             check_panel_token(port, path)
             reply("password")
-            verify_login(port, path, username, json.loads(stream.readline()))
+            if rotate:
+                error = rotate_admin(port, path, username, stream, reply)
+                if error:
+                    return error
+            else:
+                verify_login(port, path, username, json.loads(stream.readline()))
         except PanelRejected:
             return "rejected"
         except HTTPError:
             return "unknown"
         except (OSError, subprocess.SubprocessError):
             return "unavailable"
-        reply("verified")
-        if stream.readline() != b"save\n":
-            return "cancelled"
+        if not rotate:
+            reply("verified")
+            if stream.readline() != b"save\n":
+                return "cancelled"
         # Older installations have no digest. A retry after a lost reply may
         # already have the new digest. Leave both cases untouched.
         if saved is not None and saved != new:
@@ -281,12 +323,13 @@ def check_server_port(port):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--recover":
+    if sys.argv[1] in ("--recover", "--change-password"):
         def reply(code):
             print(code, flush=True)
 
         try:
-            reply(recover_access(Path("/var/lib/setup-vps"), sys.argv[2], sys.stdin.buffer, reply))
+            reply(recover_access(Path("/var/lib/setup-vps"), sys.argv[2], sys.stdin.buffer, reply,
+                                 rotate=sys.argv[1] == "--change-password"))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, http.client.HTTPException):
             reply("unknown")
         sys.exit(0)
