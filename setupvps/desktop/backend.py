@@ -97,6 +97,13 @@ def _identity_check(state):
     return f'test "$(/usr/bin/id -un)" = {shlex.quote(login)} && test "$(/bin/cat /etc/setup-vps-install-id)" = {installation}'
 
 
+def _connection_check(state):
+    # Report a fixed marker over the existing SSH session, without invoking su or changing the profile.
+    return (_identity_check(state) + " && { if ( " + installer.SPEEDTEST_PROBE + " ) | /usr/bin/grep -Eq "
+            + shlex.quote(installer.SPEEDTEST_VERSION)
+            + "; then echo SETUPVPS-SPEEDTEST verified; else echo SETUPVPS-SPEEDTEST missing; fi; }")
+
+
 class _ConnectionLost(ValueError):
     pass
 
@@ -237,6 +244,7 @@ class _Session:
 
     def __init__(self, state, cancel_event=None):
         self.state = state
+        self.speedtest = None
         self.cancel_event = cancel_event
         self.lock = threading.RLock()
         self.request_lock = threading.Lock()
@@ -248,6 +256,14 @@ class _Session:
         self.channel = None
         self.port = None
         self.panel_port = None
+
+    def handshake(self, stream, marker):
+        for line in stream:
+            if line.startswith(marker):
+                return line.strip()
+            if line.strip() in (b"SETUPVPS-SPEEDTEST verified", b"SETUPVPS-SPEEDTEST missing"):
+                self.speedtest = line.strip().endswith(b"verified")
+        return b""
 
     def check(self):
         if self.closed or (self.cancel_event is not None and self.cancel_event.is_set()):
@@ -464,7 +480,7 @@ class DesktopBackend:
                 raise
 
     def install(self, settings, progress, *, on_phase=None):
-        run_install(settings, progress, on_phase=on_phase)
+        return run_install(settings, progress, on_phase=on_phase)
 
     def add_applications(self, state, selected, settings, progress, *, on_phase):
         alias = state["alias"]
@@ -533,6 +549,16 @@ class DesktopBackend:
                     and session.state["installation"] == installation
                     and (app_ids is None or applications.installed_apps(session.state) == app_ids))
 
+    def connected_apps(self, state):
+        installed = applications.installed_apps(state)
+        with self._lock:
+            session = self._sessions.get(state["alias"].casefold())
+            if (session is None or session.state["installation"] != state["installation"]
+                    or not session.connected() or session.speedtest is None):
+                return installed
+            return tuple(app for app in applications.APPLICATIONS
+                         if (session.speedtest if app == applications.SPEEDTEST_APP else app in installed))
+
     def _active_session(self, alias):
         with self._lock:
             session = self._sessions.get(alias.casefold())
@@ -588,11 +614,11 @@ class DesktopBackend:
             else:
                 progress(tr("Проверка SSH-доступа к VPS…", "Checking SSH access to the VPS…"))
                 marker = "SETUPVPS-SSH " + installation
-                command = _identity_check(state) + " && echo " + shlex.quote(marker) + " && exec /bin/cat >/dev/null"
+                command = _connection_check(state) + " && echo " + shlex.quote(marker) + " && exec /bin/cat >/dev/null"
                 proc = session.spawn("management", [*ssh, command], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW)
                 with openssh.ssh_deadline(proc, 35, keep_alive=True):
-                    if not any(line.strip() == marker.encode("ascii") for line in proc.stdout):
+                    if session.handshake(proc.stdout, b"SETUPVPS-SSH ") != marker.encode("ascii"):
                         raise ValueError(tr("VPS не подтвердил пользователя и установку.",
                                             "The VPS could not verify the user and installation."))
                 snapshot = None
@@ -611,12 +637,12 @@ class DesktopBackend:
             "Connecting over SSH and checking server tools…"
         ))
         assets = server.read_assets(TOOL_FILES)
-        command = (_identity_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
+        command = (_connection_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
                    + " && exec /bin/cat >/dev/null")
         session.port = _available_port(0)
         proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
         with openssh.ssh_deadline(proc, 35, keep_alive=True):
-            status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
+            status = session.handshake(proc.stdout, b"SETUPVPS-DESKTOP").split()
         if (len(status) != 5 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
                 or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")
                 or not re.fullmatch(rb"[0-9a-f]{64}", status[4])):

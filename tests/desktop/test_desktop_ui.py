@@ -110,6 +110,10 @@ class OfflineBackend:
     def is_connected(self, alias, installation=None, *, app_ids=None):
         return alias in self.sessions
 
+    def connected_apps(self, state):
+        from setupvps import applications
+        return applications.installed_apps(state)
+
     def install(self, settings, progress, *, on_phase=None):
         self.installed = dict(settings)
         if on_phase is not None:
@@ -1241,13 +1245,15 @@ class DesktopUiTests(DesktopUiCase):
         self.button(wizard, "nextStep")
         wizard.username.setText("labuser")
         wizard.key_phrase.setText("different phrase")
-        self.assertFalse(wizard.speedtest.isChecked())
+        self.assertFalse(any("Speedtest" in check.text() for check in wizard.steps.currentWidget().findChildren(QCheckBox)))
         self.assertFalse(any("зеркал" in box.text().lower() for box in wizard.findChildren(QCheckBox)))
-        wizard.speedtest.setChecked(True)
         for word in ("провайдера", "ключа", "профил", "root", "приложений"):
             self.assertIn(word, wizard.remember.toolTip())
         self.button(wizard, "nextStep")
         self.assertIn("Приложения", wizard.caption.text())
+        speedtest = wizard.findChild(QCheckBox, "choose-speedtest")
+        self.assertFalse(speedtest.isChecked())
+        speedtest.click()
         check = wizard.findChild(QCheckBox, "choose-3x-ui")
         self.assertFalse(check.isChecked())
         path = wizard.findChild(QLineEdit, "setting-3x-ui-panel_path")
@@ -1270,7 +1276,7 @@ class DesktopUiTests(DesktopUiCase):
         self.assertEqual((settings["vpn_port"], settings["panel_path"], settings["remember"]),
                          (26001, "/manual/", False))
         self.assertFalse(settings["resume"])
-        self.assertIs(settings["speedtest"], True)
+        self.assertEqual(settings["apps"], ["3x-ui", "speedtest"])
         percentages = []
         self.window.page.indicator.valueChanged.connect(percentages.append)
         self.assertLess(self.window.page.indicator.value(), 100)
@@ -1447,6 +1453,77 @@ class DesktopUiTests(DesktopUiCase):
         dialog = next(d for d in self.window.findChildren(QDialog) if d.isVisible())
         self.assertFalse(dialog.submit.isEnabled())
         self.assertFalse(dialog.findChild(QCheckBox, "choose-3x-ui").isEnabled())
+
+    def test_speedtest_once_in_both_languages_and_independent_of_panel_settings(self):
+        from setupvps.desktop.forms import AddApplicationsDialog, InstallForm
+        from setupvps.desktop.install import install_phases
+
+        for language in ("ru", "en"):
+            with self.subTest(language=language), patch.dict(os.environ, SETUPVPS_LANGUAGE=language):
+                wizard = InstallForm()
+                self.addCleanup(delete_widget, wizard)
+                wizard.resize(620, 550)
+                wizard.show()
+                wizard.set_step(2)
+                self.app.processEvents()
+                checks = [c for c in wizard.findChildren(QCheckBox) if "Speedtest" in c.text()]
+                self.assertEqual(len(checks), 1)
+                speed = checks[0]
+                self.assertTrue(speed.isVisible())
+                self.assertEqual(speed.text(), "Ookla Speedtest CLI")
+                self.assertGreaterEqual(speed.width(), speed.sizeHint().width())
+                panel = wizard.applications.checks["3x-ui"]
+                path = wizard.findChild(QLineEdit, "setting-3x-ui-panel_path")
+                for choice in ([], ["speedtest"], ["3x-ui", "speedtest"], ["3x-ui"]):
+                    self.assertEqual(wizard.applications.selected(), choice)
+                    self.assertEqual(path.isVisible(), "3x-ui" in choice)
+                    wizard.back.click()
+                    wizard.set_step(2)
+                    self.assertEqual(wizard.applications.selected(), choice)
+                    (panel if speed.isChecked() != panel.isChecked() else speed).click()
+                state = {"apps": ["speedtest"], "ports": {"ssh": 22001}, "verified": True}
+                for status in ("pending", "failed", "verified"):
+                    state["app_status"] = {"speedtest": status}
+                    dialog = AddApplicationsDialog(self.window, state)
+                    check = dialog.applications.checks["speedtest"]
+                    self.assertEqual(check.isEnabled(), status != "verified")
+                    if check.isEnabled():
+                        if not check.isChecked():
+                            check.click()
+                        dialog.validate()
+                        self.assertEqual(dialog.requested, ["speedtest"])
+                    else:
+                        self.assertTrue(check.isChecked())
+                        self.assertIn("installed" if language == "en" else "установлено", check.text())
+                        self.assertFalse(dialog.submit.isEnabled())
+        phases = install_phases(["speedtest"])
+        self.assertIn("speedtest", phases)
+        self.assertFalse(set(phases) & {"build", "panel", "database", "tunnel"})
+        self.assertNotIn("Docker", str(phases))
+
+    def test_speedtest_failure_keeps_window_responsive_and_warns_even_when_closing(self):
+        state = self.backend.states["demo"]
+        entered = threading.Event()
+
+        def install(profile, selected, options, progress, *, on_phase):
+            on_phase("speedtest", "speedtest")
+            entered.set()
+            self.backend.release.wait(5)
+            return dict(profile, speedtest_status="failed")
+
+        self.backend.release.clear()
+        with self.notification_area() as send, patch.dict(os.environ, SETUPVPS_LANGUAGE="en"), \
+                patch.object(self.backend, "add_applications", side_effect=install):
+            self.window.add_applications(state, ["speedtest"], {})
+            self.until(lambda: entered.is_set() and self.window.page.indicator.value() > 0)
+            self.window.close()
+            self.assertFalse(self.window.closed)
+            self.backend.release.set()
+            self.until(lambda: self.window.closed)
+            send.assert_called_once()
+            title, text = send.call_args.args[:2]
+            self.assertNotIn("Applications installed", title)
+            self.assertIn("Speedtest", text)
 
     def test_both_application_pickers_support_independent_and_combined_selections(self):
         from setupvps import applications
@@ -1770,9 +1847,10 @@ class DesktopUiTests(DesktopUiCase):
         self.assertEqual(wizard.initial_port.value(), 2222)
         self.button(wizard, "nextStep")
         self.assertEqual(wizard.username.text(), "lab_user")
-        self.assertTrue(wizard.speedtest.isChecked())
-        wizard.speedtest.setChecked(False)
         self.button(wizard, "nextStep")
+        speedtest = wizard.findChild(QCheckBox, "choose-speedtest")
+        self.assertTrue(speedtest.isChecked())
+        speedtest.click()
         self.assertEqual(wizard.findChild(QLineEdit, "setting-3x-ui-panel_path").text(), "/former/")
         self.assertFalse(wizard.findChild(QCheckBox, "choose-3x-ui").isEnabled())
         self.backend.failure = RuntimeError("Проверка SSH прервана")
@@ -1780,7 +1858,7 @@ class DesktopUiTests(DesktopUiCase):
         self.until(lambda: self.window.job is None)
         self.assertTrue(self.backend.installed["resume"])
         self.assertEqual(self.backend.installed["expected_installation"], "fixture-installation")
-        self.assertIs(self.backend.installed["speedtest"], False)
+        self.assertEqual(self.backend.installed["apps"], ["3x-ui"])
         self.assertNotIn("apt_security_mirror", self.backend.installed)
         self.assertEqual(self.backend.installed["vpn_port"], 21000)
         self.assertIn("Проверка SSH прервана", self.window.page.history.toPlainText())

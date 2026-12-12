@@ -75,13 +75,15 @@ class ConsoleLanguageTests(unittest.TestCase):
             setup_vps.main()
         self.assertEqual(done.exception.code, 0)
 
-    def test_speedtest_accepts_english_answers_and_keeps_the_displayed_default(self):
+    def test_english_catalog_numbers_retry_and_skip_without_a_separate_question(self):
         os.environ["SETUPVPS_LANGUAGE"] = "en"
-        for answers, expected in ((["invalid", "YES"], True), (["n"], False), ([""], True)):
+        for answers, expected in ((["invalid", "2"], ["speedtest"]), ([""], []), (["2,1"], ["3x-ui", "speedtest"])):
             with patch("builtins.input", side_effect=answers) as prompts, \
-                    contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(installer.ask_speedtest(True), expected)
-            self.assertIn("yes", prompts.call_args.args[0])
+                    contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(setup_vps.prompt_applications(tuple(setup_vps.APPLICATIONS)), expected)
+            self.assertIn("1. 3x-ui", output.getvalue())
+            self.assertEqual(output.getvalue().count("2. Ookla Speedtest CLI"), 1)
+            self.assertEqual(prompts.call_count, len(answers))
             self.assertNotRegex(prompts.call_args.args[0] + errors.getvalue(), r"[А-Яа-яЁё]")
 
     def test_help_and_noninteractive_credentials_use_explicit_language_in_any_position(self):
@@ -267,43 +269,33 @@ class OptionalSpeedtestTests(unittest.TestCase):
                 patch.object(openssh, "public_key", side_effect=ValueError("fixture stop")), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             profile = Path(tmp) / ".ssh/vps-setup/example.state"
-            for answers, expected in (([""], False), (["ошибка", "ДА"], True), ([""], True), (["нет"], False)):
-                choices = iter(answers)
-                prompts = []
-
-                def answer(prompt):
-                    if "Speedtest" in prompt:
-                        prompts.append(prompt)
-                        return next(choices)
-                    if prompt.startswith("IP"):
-                        return "192.0.2.24"
-                    if "алиас" in prompt:
-                        return "example"
-                    if "пользователя ОС" in prompt:
-                        return "operator"
-                    return ""
-
-                with self.subTest(answers=answers), patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru"]), \
-                        patch("builtins.input", side_effect=answer):
-                    self.assertEqual(setup_vps.main(), 1)
-                    self.assertEqual(len(prompts), len(answers))
-                    self.assertIn("«да», чтобы установить", prompts[-1])
-                    self.assertIn("«нет», чтобы пропустить", prompts[-1])
-                    self.assertIs(profiles.read_state(profile)["speedtest"], expected)
+            with patch.object(sys, "argv", ["setup_vps.py", "--lang", "ru"]), \
+                    patch("builtins.input", side_effect=["192.0.2.24", "example", "", "", "ошибка", "2",
+                                                        "operator", ""]) as prompts:
+                self.assertEqual(setup_vps.main(), 1)
+                self.assertFalse(any("Speedtest" in call.args[0] for call in prompts.call_args_list))
+            state = profiles.read_state(profile)
+            self.assertEqual(state["apps"], ["speedtest"])
+            self.assertEqual(state["speedtest_status"], "pending")
+            self.assertNotIn("panel_path", state)
+            self.assertNotIn("db", state)
+            self.assertNotIn("vpn_port", state)
 
             for flags, expected in ((["--speedtest"], True), ([], True), (["--no-speedtest"], False)):
                 args = ["setup_vps.py", "--lang", "ru", "192.0.2.24", "--alias", "example", *flags]
                 with self.subTest(flags=flags), patch.object(sys, "argv", args), \
                         patch("builtins.input", side_effect=AssertionError("unexpected console prompt")):
                     self.assertEqual(setup_vps.main(), 1)
-                    self.assertIs(profiles.read_state(profile)["speedtest"], expected)
+                    saved = profiles.read_state(profile)
+                    self.assertIs(saved["speedtest"], expected)
+                    self.assertEqual(saved["apps"], ["speedtest"] if expected else [])
 
     def test_disabled_preflight_still_checks_panel_and_xray(self):
         with patch.object(provision, "installed", side_effect=lambda pkg: pkg != "speedtest"), \
                 patch.object(provision, "event"), patch.object(provision, "panel_source") as panel, \
                 patch.object(provision, "speedtest_package") as package, \
                 patch.object(provision, "urlopen", return_value=io.BytesIO(b"PK")) as fetch:
-            provision.preflight_external_sources("amd64", speedtest=False)
+            provision.preflight_external_sources("amd64")
             package.assert_not_called()
             panel.assert_called_once()
             self.assertIn("XTLS/Xray-core", fetch.call_args.args[0].full_url)
@@ -335,7 +327,8 @@ class OptionalSpeedtestTests(unittest.TestCase):
                 patch.object(provision, "find_compose", return_value=("docker", "compose")), \
                 patch.object(provision, "event") as events, \
                 patch.object(provision, "install_speedtest", side_effect=RuntimeError("apt failed")):
-            provision.packages("debian", "trixie", "amd64", "services: {}", speedtest=True)
+            provision.packages("debian", "trixie", "amd64", "services: {}")
+            provision.Speedtest("amd64").install(locked=True)
             required.assert_called_once()
             docker.assert_called_once()
             self.assertIn("Docker Engine 28.0.0", events.call_args_list[0].kwargs["info"])
@@ -377,7 +370,8 @@ class OptionalSpeedtestTests(unittest.TestCase):
             for installed, reason in ((False, "package lock unavailable"), (True, "version timed out")):
                 with self.subTest(reason=reason), patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
                         patch.object(provision, "boot_id", return_value=new), patch.object(provision, "event") as events, \
-                        patch.object(provision, "installed", return_value=installed), \
+                        patch.object(provision, "package_status", return_value="installed" if installed else ""), \
+                        patch.object(provision, "speedtest_binary", return_value="/usr/bin/speedtest" if installed else None), \
                         patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \
                         patch.object(provision, "apt_daily_session", side_effect=OSError(reason)), \
                         patch.object(provision, "speedtest_version", side_effect=RuntimeError(reason)), \

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-from setupvps import installer, openssh, profiles
+from setupvps import applications, installer, openssh, profiles
 from setupvps.log import RunLog
 
 HOME = Path.home()
@@ -95,7 +95,7 @@ def mode(label):
 
 def login(*args):
     return subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                           "-o", "ControlPath=none", "-o", "ConnectTimeout=12", *args],
+                           "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=12", *args],
                           capture_output=True, check=True, timeout=30, text=True).stdout.splitlines()
 
 
@@ -105,30 +105,160 @@ def identity(state):
             state["ports"], key.read_bytes(), key.with_name("known_hosts").read_bytes())
 
 
-def verify(state, original, host_key, boot):
+def verify(state, original, host_key, boot, selected):
     require(state["verified"] and state["base_verified"] and state["ssh_secured"], "verified base")
     require(identity(state) == original, "preserved identity, credentials and ports")
     mode("After reboot")
     require(console(f"cat {HOST_KEY}").split()[:2] == host_key.split()[:2], "guest host key")
     require(console(f"{FIREWALL} && test ! -e {PENDING} && echo OK") == "OK", "persistent firewall")
     effective = openssh.ssh_config("guest")
-    require(not any(effective.get(kind + "forward") for kind in ("local", "remote", "dynamic")), "no forwards")
+    panel = "3x-ui" in selected
+    require(len(effective.get("localforward", [])) == int(panel) and not effective.get("remoteforward")
+            and not effective.get("dynamicforward"), "only requested forwards")
     require(effective.get("stricthostkeychecking") in (["true"], ["yes"]), "strict alias")
     require(login("guest", f"id -un && cat /etc/setup-vps-install-id {BOOT}") ==
             [state["username"], state["installation"], state["os_update_boot"]], "fresh alias login")
     require(UUID(state["os_update_boot"]) != boot, "changed boot ID")
     report("Fresh alias login after reboot passed with the same installation and host key, changed boot ID")
     record = json.loads(console("cat /var/lib/setup-vps/applications.json"))
-    require(record["base_verified"] and record["apps"] == state["apps"] == [] and not record["app_status"]
-            and state["ports"].keys() == {"ssh"} and console("test ! -e /root/3x-ui && echo OK") == "OK",
-            "empty application plan")
-    report("No panel or SSH forwarding")
+    require(record["base_verified"] and record["apps"] == state["apps"] == selected
+            and record["app_status"] == state["app_status"] == dict.fromkeys(selected, "verified"),
+            "verified initial applications")
+    if not panel:
+        require(state["ports"].keys() == {"ssh"} and console("test ! -e /root/3x-ui && echo OK") == "OK"
+                and "db" not in state and "panel_path" not in state, "no panel or panel credentials")
+        report("No panel or SSH forwarding")
 
 
-def smoke(distro, port):
+def panel_snapshot(state, *, seed=False):
+    """Keep the synthetic client's actual credentials and routing in memory only."""
+    from setupvps.server import provision, vps_client, vps_trojan
+    from setupvps.server.panel_api import Panel
+
+    endpoint = f"http://127.0.0.1:{state['ports']['local']}" + state["panel_path"]
+    with subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                           "guest", "echo READY && cat >/dev/null"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc, openssh.ssh_deadline(proc, 150):
+        require(proc.stdout.readline().strip() == b"READY", "panel tunnel")
+        panel = Panel(endpoint, state["username"], state["user_password"], version=provision.VERSION)
+        if seed:
+            panel.request("panel/api/inbounds/add", {
+                "protocol": "trojan", "tag": "fixture", "enable": True, "port": 29101, "listen": "127.0.0.1",
+                "remark": "fixture", "settings": {"clients": [], "fallbacks": []},
+                "streamSettings": {"network": "tcp", "security": "none"}, "sniffing": {"enabled": False},
+            })
+            rows, _ = vps_client.inventory(panel)
+            vps_client.add_client(panel, rows, "fixture", set(), notify=lambda _: None)
+        record = panel.request(vps_client.CLIENTS + "get/fixture")
+        require(record["inboundIds"] and record["client"]["email"] == "fixture", "client and assignment")
+        stack = console("docker inspect -f '{{.Id}}' 3xui_app 3xui_postgres && "
+                        "sha256sum /root/3x-ui/compose.yaml /root/3x-ui/.env")
+        require(len(stack.splitlines()) == 4, "container identities and configuration digests")
+        return (vps_client.saved_credentials(record["client"]), record["inboundIds"],
+                vps_trojan.panel_template(panel).get("routing"), state["panel_path"], state["db"], stack)
+
+
+def verify_speedtest(state, *, failed=False):
+    record = json.loads(console("cat /var/lib/setup-vps/applications.json"))
+    require(state["verified"] and state["base_verified"] and record["base_verified"], "base still verified")
+    require(record["app_status"] == state["app_status"] and record["apps"] == state["apps"]
+            and state["app_status"]["speedtest"] == ("failed" if failed else "verified"),
+            "matching application states")
+    require(("speedtest" in applications.installed_apps(state)) != failed, "effective Speedtest status")
+    require(console("dpkg --audit && echo OK") == "OK", "clean dpkg audit")
+    require(login("guest", "cat /etc/setup-vps-install-id") == [state["installation"]], "fresh SSH login")
+    if failed:
+        require(state.get("speedtest_status") == "failed" and console("test ! -e /usr/bin/speedtest && echo OK")
+                == "OK", "recoverable Speedtest failure")
+        return
+    version = login("guest", "/usr/bin/speedtest --version")
+    require(version and version[0].startswith("Speedtest by Ookla 1.2.0.84 ") and "speedtest_status" not in state,
+            "Ookla CLI version")
+    require(console("dpkg-query -W -f='${db:Status-Status}' speedtest") == "installed", "package installed")
+    binary = console("stat -c '%i %Y %Z' /usr/bin/speedtest")
+    require(len(binary.split()) == 3, "Speedtest binary identity")
+    return binary
+
+
+def exercise_speedtest(scenario, state):
+    def add(ids):
+        with RunLog(HOME, "guest") as log:
+            installer.add_applications("guest", ids, log, expected_installation=state["installation"])
+        return profiles.read_state(STATE)
+
+    def listeners():
+        endpoints = console("ss -Hlnt | awk '{print $4}' | sort -u")
+        require(any(item.endswith(":" + str(state["ports"]["ssh"])) for item in endpoints.splitlines()),
+                "managed SSH listener")
+        return endpoints
+
+    original = identity(state)
+    if scenario == "retry":
+        # Fail only the package request inside this throwaway VM. No changes to the host resolver.
+        require(console("cp /etc/hosts /run/original-hosts && "
+                        "echo '127.0.0.1 packagecloud.io' >>/etc/hosts && echo OK") == "OK", "isolate source")
+        try:
+            failed = add(["speedtest"])
+            verify_speedtest(failed, failed=True)
+            require(identity(failed) == original, "identity after failed addition")
+        finally:
+            require(console("cp /run/original-hosts /etc/hosts && echo OK") == "OK", "restore source")
+        report("Real package source failure left SSH available and the package manager clean")
+
+    panel = panel_snapshot(state, seed=True) if scenario == "panel" else None
+    before = listeners()
+    if scenario in ("panel", "retry"):
+        state = add(["speedtest"])
+        require(identity(state) == original and listeners() == before, "unchanged SSH identity and listeners")
+    elif scenario in ("add-panel", "add-both"):
+        binary = verify_speedtest(state) if scenario == "add-panel" else None
+        state = add(["3x-ui"] if binary else ["speedtest", "3x-ui"])
+        if binary:
+            require(verify_speedtest(state) == binary, "panel addition did not replace Speedtest")
+        updated = identity(state)
+        require(updated[:5] == original[:5] and updated[6:] == original[6:]
+                and updated[5]["ssh"] == original[5]["ssh"], "unchanged base after adding panel")
+        original = updated
+        before = listeners()
+    if "3x-ui" in state["apps"]:
+        if panel:
+            require(panel_snapshot(state) == panel, "panel preserved on addition")
+        else:
+            panel = panel_snapshot(state, seed=True)
+    else:
+        require(console("test ! -d /root/3x-ui && ! command -v docker && echo OK") == "OK", "no panel or Docker")
+    binary = verify_speedtest(state)
+    state = add(["speedtest", "speedtest"])
+    require(binary and verify_speedtest(state) == binary and identity(state) == original
+            and listeners() == before, "repeat keeps binary, identity and listeners")
+    if panel:
+        require(panel_snapshot(state) == panel, "panel preserved on repeat")
+    report("Verified Ookla package, retry, ports and credentials, rebooting guest")
+    require(console("systemctl reboot --no-block && echo OK") == "OK", "schedule second reboot")
+    deadline = time.monotonic() + 180
+    while True:
+        try:
+            boot = login("guest", f"cat {BOOT}")
+            if boot and UUID(boot[0]) != UUID(state["os_update_boot"]):
+                break
+        except (OSError, subprocess.SubprocessError):
+            pass
+        require(time.monotonic() < deadline, "second boot and SSH")
+        time.sleep(3)
+    require(verify_speedtest(state) == binary and console(f"{FIREWALL} && echo OK") == "OK",
+            "persistent package and firewall")
+    if panel:
+        with RunLog(HOME, "guest") as log:
+            installer.verify_panel_access("guest", HOST, state["ports"], state["panel_path"], log, retry=True)
+        require(panel_snapshot(state) == panel, "panel, container IDs, client and routes survived reboot")
+    require(listeners() == before, "no additional listeners after reboot")
+    report("Post-install reboot passed with intact SSH, application state and listeners")
+
+
+def smoke(distro, port, scenario):
     require(HOME.name.startswith("setupvps-vm-") and pwd.getpwuid(os.getuid()).pw_dir == str(HOME)
             and (HOME / "monitor").is_socket() and not STATE.exists(), "isolated controller")
-    release = {"debian": "debian 12", "ubuntu": "ubuntu 24.04"}[distro]
+    release = {"debian": "debian 12", "debian13": "debian 13", "ubuntu": "ubuntu 24.04"}[distro]
     require(console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"',
                     timeout=180) == release, "guest release and systemd")
     report(release + " systemd recovery console ready")
@@ -139,11 +269,15 @@ def smoke(distro, port):
     provider = ["-i", str(HOME / "provider"), "-p", str(port), "-o", f"UserKnownHostsFile={HOME}/known_hosts",
                 "-o", "IdentitiesOnly=yes", f"{distro}@{HOST}", "id -un"]
     require(login(*provider) == [distro], "provider login")
+    selected = list(applications.parse_app_ids({
+        "ssh": "none", "speedtest": "speedtest", "retry": "none", "both": "speedtest,3x-ui",
+        "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest",
+    }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
-                           bootstrap_key=HOME / "provider", username="vpsuser", apps=[], speedtest=False)
+                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
-    interrupt = distro == "debian"
+    interrupt = distro == "debian" and scenario == "ssh"
     proved = False
 
     def prepare_key(path, *params, **options):
@@ -177,7 +311,8 @@ def smoke(distro, port):
         return ok
 
     def phase(name, checkpoint):
-        if name in {"profile", "preflight", "ssh", "firewall", "packages", "reboot", "alias"}:
+        if name in {"profile", "preflight", "ssh", "firewall", "packages", "reboot", "alias", "speedtest",
+                    "build", "database", "panel", "tunnel"}:
             report("Installer phase " + name)
 
     with patch.object(openssh, "public_key", prepare_key), patch.object(openssh, "check_key", check):
@@ -200,17 +335,20 @@ def smoke(distro, port):
         with RunLog(HOME, "guest", on_phase=phase) as log:
             installer.install(args, log)
     require(proved, "post-firewall proof")
-    verify(profiles.read_state(STATE), original, host_key, boot)
+    state = profiles.read_state(STATE)
+    verify(state, original, host_key, boot, selected)
+    if scenario != "ssh":
+        exercise_speedtest(scenario, state)
 
 
 if __name__ == "__main__":
     # Receipts and unfiltered guest output must never reach the Actions log.
     with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         try:
-            smoke(sys.argv[1], int(sys.argv[2]))
+            smoke(sys.argv[1], int(sys.argv[2]), sys.argv[3])
         except Exception as error:
             report("Failed with " + type(error).__name__)
-            for path in (HOME / "logs").glob("guest-*.log"):
+            for path in STATE.parent.glob("logs/guest-*.log"):
                 for line in path.read_text(errors="replace").splitlines():
                     location = re.search(r"\] provision\.py:(\d{1,5}) ", line)
                     if location:

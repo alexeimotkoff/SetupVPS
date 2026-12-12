@@ -1567,23 +1567,33 @@ def pick_package(names, minimum=1):
     return next((name for name in names if major_version(apt_candidate(name)) >= minimum), None)
 
 
-def installed(name):
-    value = command(
+def package_status(name):
+    return command(
         "dpkg-query", "-W", "-f=${db:Status-Status}", name, capture=True, quiet=True, check=False
     )
-    return value == "installed"
+
+
+def installed(name):
+    return package_status(name) == "installed"
 
 
 def boot_id():
     return str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
 
 
+SPEEDTEST_VERSION = r"^Speedtest by Ookla [0-9]+([.][0-9]+)+( |$)"
+
+
+def speedtest_binary():
+    return next((path for path in ("/usr/bin/speedtest", "/usr/local/bin/speedtest") if Path(path).is_file()), None)
+
+
 def speedtest_version():
-    version = command("/usr/bin/speedtest", "--version", capture=True, timeout=5).splitlines()
-    if not version or "Speedtest by Ookla" not in version[0]:
+    version = command(speedtest_binary() or "/usr/bin/speedtest", "--version", capture=True, timeout=5).splitlines()
+    if not version or not re.match(SPEEDTEST_VERSION, version[0]):
         raise RuntimeError(tr(
-            "Команда /usr/bin/speedtest не подтвердила версию Ookla CLI",
-            "/usr/bin/speedtest did not report the Ookla CLI version",
+            "Команда speedtest не подтвердила версию Ookla CLI",
+            "speedtest did not report the Ookla CLI version",
         ))
     return version[0]
 
@@ -1717,6 +1727,8 @@ for archive in sys.stdin:
 
 
 def speedtest_package(arch):
+    if arch not in SPEEDTEST_HASH:
+        raise ValueError(tr("Нет пакета Ookla Speedtest для {}.", "No Ookla Speedtest package for {}.").format(arch))
     filename = f"speedtest_1.2.0.84-1.ea6b6773cf_{arch}.deb"
     cache = DATA / filename
     limit = 4 * 1024 * 1024 + 1
@@ -1740,8 +1752,7 @@ def speedtest_package(arch):
 
 
 def install_speedtest(arch):
-    if installed("speedtest"):
-        return
+    reinstall = installed("speedtest")
     if not installed("ca-certificates"):
         change_packages("-y", "--no-remove", "install", "ca-certificates")
     cache, package = speedtest_package(arch)
@@ -1751,7 +1762,14 @@ def install_speedtest(arch):
         deb = folder / cache.name
         deb.write_bytes(package)
         deb.chmod(0o644)
-        change_packages("-y", "--no-remove", "install", local_deb=deb)
+        options = ("--reinstall",) if reinstall else ()
+        try:
+            change_packages("-y", "--no-remove", *options, "install", local_deb=deb)
+        except RuntimeError:
+            # Never run a global repair or remove a pre-existing package. Only finish our interrupted unpack.
+            if package_status("speedtest") in ("unpacked", "half-configured"):
+                command("dpkg", "--configure", "speedtest")
+            raise
     cache.unlink()
 
 
@@ -1763,14 +1781,39 @@ def optional_speedtest():
         event(speedtest={"error": str(exc) or type(exc).__name__})
 
 
-def install_optional_speedtest(arch):
-    event(progress=tr(
-        "Установка и проверка Ookla Speedtest CLI",
-        "Installing and verifying the Ookla Speedtest CLI",
-    ))
-    with optional_speedtest():
-        install_speedtest(arch)
-        event(speedtest={"version": speedtest_version()})
+class Speedtest:
+    """Built-in package shared with the standalone OS update path."""
+
+    dependencies = ()
+
+    def __init__(self, arch):
+        self.arch = arch
+
+    def preflight_sources(self):
+        with optional_speedtest():
+            if not speedtest_binary():
+                speedtest_package(self.arch)
+
+    def install(self, *, locked=False):
+        event(phase="speedtest", progress=tr(
+            "Установка и проверка Ookla Speedtest CLI",
+            "Installing and verifying the Ookla Speedtest CLI",
+        ))
+        # Package lock acquisition is optional. Failure to restore the firewall guard is fatal.
+        with contextlib.ExitStack() as locks, optional_speedtest():
+            binary = speedtest_binary()
+            repair = binary and package_status("speedtest") in ("unpacked", "half-configured")
+            if not binary or repair:
+                if not locked:
+                    locks.enter_context(protect_package_firewall())
+                    locks.enter_context(apt_daily_session())
+                if repair:
+                    command("dpkg", "--configure", "speedtest")
+                else:
+                    install_speedtest(self.arch)
+            event(speedtest={"version": speedtest_version()})
+            return "verified"
+        return "failed"
 
 
 def wait_for_apt_lists(path):
@@ -2353,17 +2396,7 @@ def prepare_system(installation, arch, *, speedtest=True):
             ))
         before = str(uuid.UUID(record[1]))
         if speedtest:
-            # Lock acquisition is optional here. Restoring the firewall guard must still succeed.
-            with contextlib.ExitStack() as locks, optional_speedtest():
-                if not installed("speedtest"):
-                    event(progress=tr(
-                        "Установка и проверка Ookla Speedtest CLI",
-                        "Installing and verifying the Ookla Speedtest CLI",
-                    ))
-                    locks.enter_context(protect_package_firewall())
-                    locks.enter_context(apt_daily_session())
-                    install_speedtest(arch)
-                event(speedtest={"version": speedtest_version()})
+            Speedtest(arch).install()
         if before != current:
             event(system_ready=current)
             return None
@@ -2384,7 +2417,7 @@ def prepare_system(installation, arch, *, speedtest=True):
             *OS_UPGRADE,
         )
         if speedtest:
-            install_optional_speedtest(arch)
+            Speedtest(arch).install(locked=True)
     atomic(SYSTEM_UPDATE_RECORD, f"{installation}\n{current}\n", 0o644)
     return current
 
@@ -2713,7 +2746,7 @@ def preflight_os_packages(distro, suite, arch=None, template=None, *, base_only=
             return major_version(apt_candidate(package)) >= 29
 
 
-def packages(distro, suite, arch, template, *, speedtest=False, base_only=False, app_only=False):
+def packages(distro, suite, arch, template, *, base_only=False, app_only=False):
     global COMPOSE_CLI
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     update_apt_indexes("-q")
@@ -2724,8 +2757,6 @@ def packages(distro, suite, arch, template, *, speedtest=False, base_only=False,
         change_packages("-yq", "--no-remove", "-o", "Dpkg::Options::=--force-confold",
                         "install", *host_packages)
     if base_only:
-        if speedtest:
-            install_optional_speedtest(arch)
         return
     selected, engine, cli = select_docker_packages(distro, suite, arch, template, start_service=True)
     install_docker_packages(selected, engine)
@@ -2760,9 +2791,6 @@ def packages(distro, suite, arch, template, *, speedtest=False, base_only=False,
             "Docker Engine {engine}. The stack starts with {command} --profile postgres up -d",
         ).format(engine=engine, command=' '.join(COMPOSE_CLI))
     )
-    # A failed optional .deb must not leave dpkg blocking a required installation.
-    if speedtest:
-        install_optional_speedtest(arch)
 
 
 BRIDGE_OPTION = "com.docker.network.bridge.name"
@@ -3592,7 +3620,9 @@ def application_plan(req, platform, *, adding=False):
         record = json.loads(path.read_bytes())
         saved = registry.parse_app_ids(record["apps"])
         if (set(record["app_status"]) != set(saved) or
-                any(value not in ("pending", "installed", "verified") for value in record["app_status"].values())):
+                any(value not in ("pending", "installed", "verified")
+                    and not (key == registry.SPEEDTEST_APP and value == "failed")
+                    for key, value in record["app_status"].items())):
             raise ValueError(tr("Повреждено состояние приложений на VPS.", "Invalid application state on the VPS."))
     else:
         # Profiles predating app selection always installed the panel. Recheck its running
@@ -3610,11 +3640,21 @@ def application_plan(req, platform, *, adding=False):
         if not set(expected) <= set(planned):
             raise ValueError(tr("План приложений не совпадает с сохранённым на VPS.",
                                 "The application plan differs from the plan on the VPS."))
-    elif path.exists() and tuple(planned) != tuple(saved):
+    elif path.exists() and (set(planned) ^ set(saved)) - {registry.SPEEDTEST_APP}:
         raise ValueError(tr("На VPS уже сохранён другой план приложений.",
                             "A different application plan was saved on the VPS."))
+    # Before the catalog migration this optional choice could change across a reboot.
+    if not adding and registry.SPEEDTEST_APP not in planned:
+        record["app_status"].pop(registry.SPEEDTEST_APP, None)
     handlers = {}
     for app_id in selected:
+        record["app_status"].setdefault(app_id, "pending")
+        if app_id == registry.SPEEDTEST_APP:
+            if req.get("speedtest", True):
+                handlers[app_id] = Speedtest(platform[2])
+            else:  # Preflight already reported a failure in this run.
+                record["app_status"][app_id] = "failed"
+            continue
         name = registry.APPLICATIONS[app_id].server_module
         source = req.get("app_modules", {}).get(app_id)
         module = payload_module(name, source)
@@ -3628,7 +3668,6 @@ def application_plan(req, platform, *, adding=False):
             if existing != digest:
                 raise ValueError(tr("Настройки приложения отличаются от сохранённых.",
                                     "Application settings differ from the saved settings."))
-        record["app_status"].setdefault(app_id, "pending")
         handlers[app_id] = handler
     record["apps"] = list(expected if adding else planned)
     record.setdefault("base_verified", adding)
@@ -3644,9 +3683,13 @@ def confirm_ports(ports, *, apps=None):
         raise RuntimeError(tr("ПК не подтвердил сохранение портов", "The workstation did not save and confirm the ports"))
 
 
-def apply_applications(handlers, record, ports, *, adding, speedtest=False):
+def apply_applications(handlers, record, ports, *, adding):
     prepared = set()
     for app_id, handler in handlers.items():
+        if isinstance(handler, Speedtest):
+            record["app_status"][app_id] = handler.install()
+            atomic(DATA / "applications.json", json.dumps(record))
+            continue
         state = record["app_status"][app_id]
         if not handler.configured():
             if state != "pending":
@@ -3662,8 +3705,8 @@ def apply_applications(handlers, record, ports, *, adding, speedtest=False):
                         handler.install_dependency(dependency)
                 prepared.add(dependency)
             if adding:
-                handler.preflight_sources(False)
-            handler.install(ports, adding=adding, speedtest=speedtest)
+                handler.preflight_sources()
+            handler.install(ports, adding=adding)
         if state != "verified":
             record["app_status"][app_id] = "installed"
             atomic(DATA / "applications.json", json.dumps(record))
@@ -3753,7 +3796,8 @@ def deploy(req):
             "{distro} {version}: APT and a running systemd are required",
         ).format(distro=distro, version=version))
     arch = command("dpkg", "--print-architecture", capture=True)
-    if arch not in ("amd64", "arm64"):
+    if arch not in ("amd64", "arm64") and not (
+            req.get("operation") == "add_apps" and set(req["app_ids"]) == {"speedtest"}):
         raise RuntimeError(
             tr(
                 "{distro} {version}: архитектура {arch}. Сборка поддерживает amd64 и arm64.",
@@ -3837,7 +3881,6 @@ def deploy(req):
         atomic(DATA / "applications.json", json.dumps(record))
         atomic(DATA / "ports.json", json.dumps(ports))
         confirm_ports(ports)
-        speedtest = req.get("speedtest", bool(handlers))
         os.environ["DEBIAN_FRONTEND"] = "noninteractive"
         ensure_resolved()
         missing_firewall = {
@@ -3873,11 +3916,7 @@ def deploy(req):
                         ) + ", ".join(missing))
         if not req.get("resume"):
             for handler in handlers.values():
-                handler.preflight_sources(speedtest)
-            if not handlers and speedtest:
-                with optional_speedtest():
-                    if not installed("speedtest"):
-                        speedtest_package(arch)
+                handler.preflight_sources()
         if not prepare_ssh(req, ports, provider_accounts):
             return
         event(phase="firewall", progress=tr(
@@ -3902,7 +3941,7 @@ def deploy(req):
             return
         event(phase="packages", progress=tr("Установка базовых служб VPS", "Installing base VPS services"))
         with protect_package_firewall(), apt_daily_session():
-            packages(distro, suite, arch, None, speedtest=speedtest, base_only=True)
+            packages(distro, suite, arch, None, base_only=True)
         event(progress=tr("Проверка защиты SSH с Fail2ban", "Checking SSH protection with Fail2ban"))
         configure_fail2ban(ports)
         if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
@@ -3910,9 +3949,8 @@ def deploy(req):
         validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
         record["base_verified"] = True
         atomic(DATA / "applications.json", json.dumps(record))
-        if handlers:
-            apply_applications(handlers, record, ports, adding=False, speedtest=speedtest)
-        else:
+        apply_applications(handlers, record, ports, adding=False)
+        if "panel" not in ports:
             report_ingress(ports, containers=False)
         atomic(Path("/etc/setup-vps-install-id"), st["installation"] + "\n", 0o644)
         event(applied=True)

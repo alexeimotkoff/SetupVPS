@@ -85,6 +85,13 @@ class ApplicationChoices(QFrame):
                 name = tr("{} · установлено", "{} · installed").format(name)
             check = QCheckBox(name)
             check.setObjectName("choose-" + app_id)
+            if app_id == applications.SPEEDTEST_APP:
+                check.setToolTip(tr(
+                    "Команда speedtest на VPS. Мастер проверит версию без измерения скорости. "
+                    "При ошибке можно повторить установку позже.",
+                    "Adds the speedtest command on the VPS. Setup checks the version without running a speed test. "
+                    "You can retry a failed installation later.",
+                ))
             check.setChecked(app_id in selected or app_id in self.installed)
             check.setEnabled(app_id not in self.installed and app_id not in locked)
             layout.addWidget(check)
@@ -161,7 +168,7 @@ class InstallForm(QWidget):
         self.cutover = bool(self.profile.get("cutover") or self.profile.get("verified"))
         options = dict(draft or {})
         options.update(self.profile.get("desktop") or {})
-        for key in ("host", "alias", "description", "username", "panel_path", "vpn_port", "speedtest"):
+        for key in ("host", "alias", "description", "username", "panel_path", "vpn_port"):
             if self.profile.get(key) is not None:
                 options[key] = self.profile[key]
         ports = self.profile.get("ports") or {}
@@ -269,17 +276,6 @@ class InstallForm(QWidget):
         phrase_title = (tr("Фраза SSH-ключа VPS", "VPS SSH key passphrase") if self.resume
                         else tr("Фраза нового SSH-ключа", "New SSH key passphrase"))
         account.addRow(phrase_title, self.key_phrase)
-        self.speedtest = QCheckBox(tr("Установить Ookla Speedtest на VPS", "Install Ookla Speedtest on the VPS"))
-        self.speedtest.setToolTip(
-            tr(
-                "Добавляет команду speedtest для проверки скорости соединения с самого VPS. Если установка "
-                "Speedtest не удастся, мастер продолжит настройку VPS.",
-                "Adds the speedtest command to measure the connection speed from the VPS. Setup will "
-                "continue if Speedtest cannot be installed."
-            )
-        )
-        self.speedtest.setChecked(bool(options.get("speedtest")))
-        second.addWidget(self.speedtest)
         self.remember = QCheckBox(tr(
             "Запомнить пароли и кодовые фразы на этом ПК",
             "Remember passwords and passphrases on this PC"
@@ -319,8 +315,9 @@ class InstallForm(QWidget):
         second.addWidget(label(tr("* Обязательное поле", "* Required field"), "muted"))
         second.addStretch()
         self.steps.addWidget(settings)
-        selected = applications.planned_apps(self.profile) if self.resume else options.get("apps", ())
-        self.applications = ApplicationChoices(selected=selected, locked=applications.APPLICATIONS if self.resume else (),
+        selected = options.get("apps", applications.planned_apps(self.profile) if self.resume else ())
+        locked = set(applications.APPLICATIONS) - {applications.SPEEDTEST_APP} if self.resume else ()
+        self.applications = ApplicationChoices(selected=selected, locked=locked,
                                                values=saved_app_settings({**options, **self.profile}))
         self.applications.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         scroll = QScrollArea()
@@ -348,7 +345,6 @@ class InstallForm(QWidget):
             target.setCursorPosition(source.cursorPosition())
         form.auth.setCurrentIndex(self.auth.currentIndex())
         form.initial_port.setValue(self.initial_port.value())
-        form.speedtest.setChecked(self.speedtest.isChecked())
         form.remember.setChecked(self.remember.isChecked())
         step = self.steps.currentIndex()
         form.set_step(step)
@@ -468,7 +464,7 @@ class InstallForm(QWidget):
             "bootstrap_password": self.password.text() if auth == "password" and include_secret else "",
             "bootstrap_key_passphrase": self.provider_phrase.text() if provider_key and include_secret else "",
             "key_passphrase": self.key_phrase.text(), "apps": selected, "app_settings": options,
-            **options.get("3x-ui", {}), "speedtest": self.speedtest.isChecked(),
+            **options.get("3x-ui", {}),
             "remember": self.remember.isChecked(), "resume": self.resume,
             "expected_installation": self.profile.get("installation"),
         })
@@ -495,10 +491,12 @@ class FormDialog(QDialog):
 
 
 class AddApplicationsDialog(FormDialog):
-    def __init__(self, parent, state):
+    def __init__(self, parent, state, *, installed=None):
         super().__init__(parent, tr("Добавить приложения", "Add applications"))
-        installed = applications.installed_apps(state)
-        pending = [app for app in applications.planned_apps(state) if app not in installed]
+        if installed is None:
+            installed = applications.installed_apps(state)
+        pending = [app for app in applications.planned_apps(state)
+                   if app not in installed and app != applications.SPEEDTEST_APP]
         settings = saved_app_settings(state)
         self.applications = ApplicationChoices(selected=pending, installed=installed, locked=pending, values=settings)
         self.body.addWidget(self.applications)

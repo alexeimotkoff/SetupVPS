@@ -996,7 +996,7 @@ class MainWindow(QMainWindow):
             # Windows notification availability is independent of the installation result.
             return
 
-    def report_install_result(self, profile, success, *, added_apps=None):
+    def report_install_result(self, profile, success, result=None, *, added_apps=None):
         name = alias = profile["alias"]
         description = profile.get("description")
         if description and description != alias:
@@ -1008,6 +1008,10 @@ class MainWindow(QMainWindow):
                      else tr("Установка приложений прервана", "Application installation interrupted"))
             text = tr("Сервер {name}. Подробности в журнале установки.",
                       "Server {name}. See the installation log for details.").format(name=name)
+        elif result and result.get("speedtest_status") == "failed" and (
+                added_apps is None or applications.SPEEDTEST_APP in added_apps):
+            title = tr("Установка завершена с предупреждением", "Installation finished with a warning")
+            text = f"{name} · {speedtest_warning()}"
         elif added_apps is None:
             title = tr("Настройка VPS завершена", "VPS setup complete")
             text = tr("Сервер {name} готов к подключению.", "Server {name} is ready to connect.").format(name=name)
@@ -1204,7 +1208,7 @@ class MainWindow(QMainWindow):
                 self.ask_unlock(job.unlock_state, job.title, job.work, job.success, job.failure, job.report_result)
                 return
             if job.report_result is not None and not job.cancelled:
-                job.report_result(job.error is None)
+                job.report_result(job.error is None, job.value)
             if self.closing_after_job and not self.closing_backend:
                 self.close()
                 return
@@ -1251,9 +1255,9 @@ class MainWindow(QMainWindow):
         def unlock():
             secret = phrase.text()
 
-            def report_unlock_failure(unlocked):
+            def report_unlock_failure(unlocked, _result):
                 if not unlocked and report_result is not None:
-                    report_result(False)
+                    report_result(False, None)
 
             self.run_task(tr(
                 "Разблокировка SSH-ключа",
@@ -1312,10 +1316,10 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Подготовка установки", "Preparing installation"),
                       lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
                       completed, failed,
-                      report_result=lambda success: self.report_install_result(settings, success))
+                      report_result=lambda success, result: self.report_install_result(settings, success, result))
 
     def choose_applications(self, state):
-        dialog = AddApplicationsDialog(self, state)
+        dialog = AddApplicationsDialog(self, state, installed=self.backend.connected_apps(state))
         self.dialog(dialog, lambda: self.add_applications(state, dialog.requested, dialog.options))
 
     def add_applications(self, state, requested, options):
@@ -1331,11 +1335,11 @@ class MainWindow(QMainWindow):
                                description=state.get("description"), adding=True, on_retry=retry)
         self.replace(page)
 
-        def completed(_):
+        def completed(result):
             page.complete()
-            self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
-                "Приложения установлены.", "Applications installed."
-            )))
+            warning = applications.SPEEDTEST_APP in requested and result and result.get("speedtest_status") == "failed"
+            message = speedtest_warning() if warning else tr("Приложения установлены.", "Applications installed.")
+            self.reload_profiles(preferred=alias, after=lambda: self.notice(message, bool(warning)))
 
         def failed(error):
             page.interrupt(error)
@@ -1346,7 +1350,7 @@ class MainWindow(QMainWindow):
                       lambda progress: self.backend.add_applications(state, requested, options, progress,
                                                                      on_phase=page.phase_changed.emit),
                       completed, failed, unlock_state=state,
-                      report_result=lambda success: self.report_install_result(state, success, added_apps=requested))
+                      report_result=lambda success, result: self.report_install_result(state, success, result, added_apps=requested))
 
     def retry_install(self, alias, draft):
         def resume():

@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -273,6 +274,172 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertIn({"applied": True}, self.events)
         self.assertFalse(any("docker" in cmd for cmd in self.commands))
 
+    def speedtest_host(self, *, adding=True, panel=False):
+        req = self.fixture_host() if adding else self.base_resume_request()
+        if adding:
+            (self.root / "etc/setup-vps-install-id").write_text("example")
+            req.update(operation="add_apps", app_ids=["speedtest", "speedtest"])
+        apps = ["3x-ui"] if panel else []
+        if panel:
+            ports = {"ssh": 22001, "panel": 22002, "inbound": 443}
+            (self.data / "ports.json").write_text(json.dumps(ports))
+            req["state"].update(ports=ports, db="a" * 52, panel_path="/fixture/")
+        (self.data / "applications.json").write_text(json.dumps({
+            "apps": apps, "app_status": dict.fromkeys(apps, "verified"), "base_verified": adding}))
+        req["state"]["apps"] = [*apps, "speedtest"]
+        req["speedtest"] = True
+        self.p(provision.sys, "stdin", new=SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n" * 5)))
+        self.package = b"synthetic authenticated package"
+        self.stack.enter_context(patch.dict(provision.SPEEDTEST_HASH, amd64=hashlib.sha256(self.package).hexdigest()))
+        self.download = self.p(provision, "urlopen", side_effect=lambda *a, **k: io.BytesIO(self.package))
+        self.versions = []
+        self.version = "Speedtest by Ookla 1.2.0.84 (ea6b6773cf) Linux/x86_64-linux-musl"
+        self.debs = []
+        self.apt_error = None
+        self.deb_status = ""
+        self.deb_arch = "amd64"
+        self.p(provision, "Path", side_effect=lambda path: Path(path) if str(path).startswith(tempfile.gettempdir())
+               else self.root / str(path).lstrip("/"))
+        self.binary = self.root / "usr/bin/speedtest"
+        self.binary.parent.mkdir(parents=True)
+        self.p(provision.time, "sleep")
+
+        def command(*args, **kw):
+            self.commands.append(args)
+            if args[:2] == ("dpkg", "--print-architecture"):
+                return self.deb_arch
+            if args[0] == "dpkg-query":
+                return self.deb_status if args[-1] == "speedtest" else "installed"
+            if str(args[0]).endswith("/speedtest"):
+                self.versions.append(args)
+                if not self.binary.exists():
+                    raise FileNotFoundError("missing command")
+                return self.version
+            if args[0] == "apt-get" and str(args[-1]).endswith(".deb") and "--download-only" not in args:
+                self.debs.append(Path(args[-1]).read_bytes())
+                if self.apt_error:
+                    self.deb_status = "half-configured"
+                    raise RuntimeError(self.apt_error)
+                self.deb_status = "installed"
+                if self.version is not None:
+                    self.binary.touch()
+            if args == ("dpkg", "--configure", "speedtest"):
+                self.deb_status = "installed"
+            if args == ("dpkg", "--remove", "speedtest"):
+                self.deb_status = ""
+            return "" if kw.get("capture") else 0
+        self.p(provision, "command", side_effect=command)
+        return req
+
+    def app_status(self):
+        return json.loads((self.data / "applications.json").read_text())["app_status"]
+
+    def test_initial_speedtest_after_reboot_migrates_empty_plan_without_panel(self):
+        req = self.speedtest_host(adding=False)
+        with patch.object(hashlib, "sha256", wraps=hashlib.sha256) as digest:
+            provision.Speedtest("amd64").preflight_sources()
+            provision.deploy(req)
+        self.assertEqual(sum(call.args == (self.package,) for call in digest.call_args_list), 2)
+        self.assertEqual(self.app_status(), {"speedtest": "verified"})
+        self.assertEqual(self.download.call_count, 1)
+        self.assertEqual(self.debs, [self.package])
+        self.assertEqual(self.versions, [("/usr/bin/speedtest", "--version")])
+        self.assertFalse(any("docker" in command for command in self.commands))
+        self.assertFalse(self.project.exists())
+        self.assertIn({"ports": {"ssh": 22001}}, self.events)
+
+    def test_optional_failure_and_retry_after_lost_reply_preserve_configured_panel(self):
+        req = self.speedtest_host(panel=True)
+        self.download.side_effect = OSError("source unavailable")
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"3x-ui": "verified", "speedtest": "failed"})
+        self.assertIn({"applied": True}, self.events)
+        self.assertFalse(self.debs)
+        self.download.side_effect = lambda *a, **k: io.BytesIO(self.package)
+        provision.deploy(req)
+        provision.deploy(req)  # The successful reply never reached the workstation.
+        self.assertEqual(self.app_status(), {"3x-ui": "verified", "speedtest": "verified"})
+        self.assertEqual(self.debs, [self.package])
+        self.assertEqual(len(self.versions), 2)
+        self.assertEqual(self.download.call_count, 2)
+        self.assertEqual(json.loads((self.data / "ports.json").read_text()), req["state"]["ports"])
+        self.assertFalse(any(c[0] in ("docker", "ufw", "nft", "systemctl") for c in self.commands))
+
+    def test_joint_request_installs_once_and_rejects_corrupted_cache(self):
+        req = self.speedtest_host(panel=True)
+        req["app_ids"] = ["speedtest", "3x-ui", "speedtest"]
+        (self.data / "panel-configured").write_text("fixture")
+        self.configured_panel()
+        provision.Speedtest("amd64").preflight_sources()
+        cache, = self.data.glob("*.deb")
+        cache.write_bytes(b"corrupted")
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"3x-ui": "verified", "speedtest": "verified"})
+        self.assertEqual(self.debs, [self.package])
+        self.assertEqual(len(self.versions), 1)
+        self.assertEqual(self.download.call_count, 2)
+        self.assertFalse(cache.exists())
+
+    def test_unfinished_package_with_existing_binary_is_repaired_before_verification(self):
+        req = self.speedtest_host()
+        self.binary.touch()
+        self.deb_status = "unpacked"
+        provision.deploy(req)
+        self.assertEqual(self.deb_status, "installed")
+        self.assertEqual(self.app_status(), {"speedtest": "verified"})
+        self.assertEqual((self.download.call_count, self.debs), (0, []))
+
+    def test_manual_install_is_verified_even_without_package_metadata(self):
+        req = self.speedtest_host()
+        self.binary.touch()
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"speedtest": "verified"})
+        self.assertEqual(self.versions, [("/usr/bin/speedtest", "--version")])
+        self.assertEqual((self.download.call_count, self.debs), (0, []))
+        self.binary.unlink()  # A saved success must not hide a missing binary.
+        provision.deploy(req)
+        self.assertEqual(self.debs, [self.package])
+        self.assertEqual(self.app_status(), {"speedtest": "verified"})
+
+    def test_invalid_or_missing_ookla_version_never_marks_installed(self):
+        req = self.speedtest_host()
+        for version in (None, "speedtest-cli 2.1.3", "Not Speedtest by Ookla 1.2", "Speedtest by Ookla"):
+            with self.subTest(version=version):
+                self.version = version
+                self.binary.unlink(missing_ok=True)
+                self.deb_status = ""
+                provision.deploy(req)
+                self.assertEqual(self.app_status(), {"speedtest": "failed"})
+                self.assertEqual(self.events[-1], {"applied": True})
+        self.assertEqual(len(self.debs), 4)
+        self.assertEqual(len(self.versions), 4)
+
+    def test_optional_apt_interruption_repairs_only_the_package_and_allows_retry(self):
+        req = self.speedtest_host()
+        self.apt_error = "dpkg interrupted"
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"speedtest": "failed"})
+        self.assertNotEqual(self.deb_status, "half-configured")
+        self.assertNotIn(("dpkg", "--configure", "-a"), self.commands)
+        self.assertEqual(self.events[-1], {"applied": True})
+        self.apt_error = None
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"speedtest": "verified"})
+        self.assertEqual(self.download.call_count, 1)
+
+    def test_unsupported_speedtest_architecture_and_package_lock_are_optional(self):
+        req = self.speedtest_host()
+        self.deb_arch = "riscv64"
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"speedtest": "failed"})
+        self.assertEqual(self.download.call_count, 0)
+        self.deb_arch = "amd64"
+        self.p(provision, "apt_daily_session", side_effect=BlockingIOError("locked"))
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"speedtest": "failed"})
+        self.assertEqual(self.events[-1], {"applied": True})
+        self.assertFalse(self.debs)
+
     def test_unavailable_ssh_jail_stops_base_verification_with_the_client_error(self):
         req = self.base_resume_request()
         self.ssh_jail_status.side_effect = RuntimeError("Jail 'sshd' does not exist")
@@ -317,6 +484,12 @@ class ApplicationProvisionTests(unittest.TestCase):
         req["state"].update(apps=["3x-ui"], db="a" * 52, panel_path="/panel/")
         for name in ("prepare_system", "prepare_ssh", "secure_ingress", "packages", "build_stack"):
             self.p(provision, name, side_effect=AssertionError("unexpected reinstall"))
+        verify = self.configured_panel()
+        provision.deploy(req)
+        self.assertTrue(verify.called)
+        self.assertIn({"applied": True}, self.events)
+
+    def configured_panel(self):
         self.project.mkdir(parents=True)
         (self.project / ".env").write_text("POSTGRES_PASSWORD=" + "a" * 52 + "\nPANEL_PORT=22002\nXRAY_PORT=443\n")
         self.p(provision, "find_compose", return_value=("docker", "compose"))
@@ -325,10 +498,7 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.p(provision, "check_database")
         self.p(provision, "check_publications")
         self.p(provision, "verify_security")
-        verify = self.p(provision, "report_ingress")
-        provision.deploy(req)
-        self.assertTrue(verify.called)
-        self.assertIn({"applied": True}, self.events)
+        return self.p(provision, "report_ingress")
 
     def test_busy_explicit_port_releases_uncommitted_addition(self):
         req = self.fixture_host()
@@ -366,8 +536,8 @@ class Application:
     def dependency_ready(self, dependency): return (self.host.DATA / 'dependency').exists()
     def install_dependency(self, dependency):
         with (self.host.DATA / 'dependency').open('a') as f: f.write(dependency + '\\n')
-    def preflight_sources(self, speedtest): pass
-    def install(self, ports, *, adding, speedtest):
+    def preflight_sources(self): pass
+    def install(self, ports, *, adding):
         self.host.atomic(self.host.DATA / NAME, str(ports[NAME]))
         if NAME == 'alpha': raise OSError('transport lost')
     def verify(self, ports):

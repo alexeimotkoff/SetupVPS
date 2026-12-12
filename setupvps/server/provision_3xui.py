@@ -71,9 +71,9 @@ class Application:
                                                      "Installing Docker and Docker Compose"))
         host.packages(*self.platform, self.template, app_only=True)
 
-    def preflight_sources(self, speedtest):
+    def preflight_sources(self):
         self.host.preflight_build_resources(self.snapshotter)
-        self.host.preflight_external_sources(self.arch, speedtest=speedtest)
+        self.host.preflight_external_sources(self.arch)
 
     def check_destination(self):
         if self.host.PROJECT.exists():
@@ -91,7 +91,7 @@ class Application:
         # Switch the bridge policy on before Docker starts. New VPN ports are still denied.
         host.command("/usr/bin/python3", "-IB", host.INGRESS, "--sync")
 
-    def install(self, ports, *, adding, speedtest):
+    def install(self, ports, *, adding):
         host = self.host
         host.check_stack_ports(ports)
         host.command("systemctl", "start", "setup-vps-xray-logrotate.service")
@@ -309,19 +309,11 @@ class Stack:
             verify(src, resume=True)
         return src
 
-    def preflight_external_sources(self, arch, *, speedtest=True):
+    def preflight_external_sources(self, arch):
         missing = [name for name in ("ca-certificates", "git") if not self.installed(name)]
         if missing:
             with self.apt_daily_session():
                 self.install_before_ssh(*missing)
-        if speedtest:
-            with self.optional_speedtest():
-                if not self.installed("speedtest"):
-                    self.event(progress=self.tr(
-                        "Загрузка и проверка SHA-256 пакета Ookla Speedtest до изменения SSH",
-                        "Downloading and verifying the Ookla Speedtest package SHA-256 before changing SSH",
-                    ))
-                    self.speedtest_package(arch)
         self.event(progress=self.tr(
             "Загрузка и проверка исходников 3x-ui {tag} до изменения SSH",
             "Downloading and verifying the 3x-ui {tag} source before changing SSH",

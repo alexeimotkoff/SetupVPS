@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import setup_vps
 from tests.profile_store import use_test_keyring
-from setupvps import installer, openssh, profiles
+from setupvps import applications, installer, openssh, profiles
 from setupvps.server import provision
 from setupvps.server.vps_desktop import desktop_proof
 
@@ -26,6 +26,8 @@ SSH_FIXTURE = """
 import hashlib, json, pathlib, sys
 installation, status, mode, signal = sys.argv[1:5]
 remote = sys.argv[-1]
+if mode in ('manual', 'missing', 'base-manual'):
+    print('SETUPVPS-SPEEDTEST ' + ('missing' if mode == 'missing' else 'verified'), flush=True)
 if 'SETUPVPS-TOOLS-READY' in remote:
     print('SETUPVPS-SU ' + installation, flush=True)
     assert sys.stdin.buffer.readline() == b'root-demo\\n'
@@ -44,7 +46,7 @@ if 'SETUPVPS-TOOLS-READY' in remote:
         sys.exit(1)
     print('SETUPVPS ' + json.dumps({'tools_after': hashes}))
 elif 'SETUPVPS-SSH' in remote:
-    if mode == 'base':
+    if mode in ('base', 'base-manual'):
         print('SETUPVPS-SSH ' + installation, flush=True)
         sys.stdin.buffer.read()
     else:
@@ -245,6 +247,28 @@ class DesktopBackendTests(DesktopBackendFixture, unittest.TestCase):
         with self.transport(mode="wrong-install"):
             with self.assertRaises(ValueError):
                 self.backend.connect("demo", lambda _: None)
+
+    def test_connected_catalog_uses_version_only_and_does_not_change_legacy_preferences(self):
+        path = self.store / "demo.state"
+        for mode, fields, expected in (
+            ("base-manual", {"apps": [], "speedtest": False}, ("speedtest",)),
+            ("manual", {"speedtest": True, "speedtest_status": "failed"}, ("3x-ui", "speedtest")),
+            ("missing", {"speedtest": True, "app_status": {"speedtest": "verified"}}, ("3x-ui",)),
+        ):
+            with self.subTest(mode=mode):
+                profiles.save_state(path, dict(self.state, **fields))
+                before = path.read_bytes()
+                state = self.backend.profile("demo")
+                with self.transport(mode=mode) as (_, processes, commands, _):
+                    self.backend.connect("demo", lambda _: None)
+                    self.assertTrue(self.backend.is_connected("demo"))
+                    self.assertEqual(len(processes), 1)
+                    self.assertIn("--version", commands[0][-1])
+                    self.assertNotIn("apt-get", commands[0][-1])
+                    self.assertNotIn("accept-license", commands[0][-1])
+                    self.assertEqual(self.backend.connected_apps(state), expected)
+                    self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(self.backend.connected_apps(state), applications.installed_apps(state))
 
     def test_external_addition_reconnects_with_management_on_the_same_installation(self):
         path = self.store / "demo.state"
