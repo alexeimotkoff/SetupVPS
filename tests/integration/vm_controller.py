@@ -9,6 +9,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -135,6 +136,73 @@ def verify(state, original, host_key, boot, selected):
         report("No panel or SSH forwarding")
 
 
+def verify_health(selected):
+    from setupvps.desktop.backend import DesktopBackend
+
+    panel = "3x-ui" in selected
+    inspect = ("sha256sum /var/lib/setup-vps/{installation,username,applications.json,ports.json} "
+               "/etc/setup-vps-install-id")
+    if panel:
+        inspect += (" && sha256sum /root/3x-ui/{compose.yaml,.env} && "
+                    "docker inspect -f '{{.Id}} {{.State.StartedAt}}' 3xui_app 3xui_postgres")
+    before = console(inspect)
+    require(len(before.splitlines()) == (9 if panel else 5), "state before health checks")
+    backend = DesktopBackend()
+    try:
+        profile = backend.profile("guest")
+        for _ in range(2):
+            started = time.monotonic()
+            data, complete = backend.server_health(profile, threading.Event())
+            report(f"Health sample over SSH took {time.monotonic() - started:.2f} s")
+            require(complete and data["ssh"] == data["firewall"] == "running"
+                    and isinstance(data["cpu"], (int, float)) and isinstance(data["ram"], list)
+                    and isinstance(data["disk"], list), "health over pinned SSH")
+            require(("docker" in data) == panel and ("speedtest" in data) == ("speedtest" in selected),
+                    "health uses only the verified plan")
+            if panel:
+                require(data["docker"] == data["postgres"] == data["panel"] == "running"
+                        and data["isolation"] == "private" and data["tunnel"] == "closed", "stack health")
+            if "speedtest" in selected:
+                require(data["speedtest"] == "installed", "CLI presence")
+            require(console(inspect) == before, "unchanged installation, configuration and container generation")
+    finally:
+        backend.close()
+    report("Two passive SSH checks preserved the installed configuration and container generation")
+
+
+def verify_password_changes(panel=None):
+    """Use only the disposable guest and the installation created by this run."""
+    from setupvps.desktop.backend import DesktopBackend
+
+    backend = DesktopBackend()
+    try:
+        state = profiles.read_state(STATE)
+        identity_before = identity(state)
+        targets = ["user_password", "root"]
+        if panel:
+            targets.append("panel_password")
+        for target in targets:
+            password = profiles.password()
+            backend.change_password(backend.profile("guest"), target, password)
+            expected = dict(state, **{target: password})
+            state = profiles.read_state(STATE)
+            require(state == expected, "only the selected credential changed")
+            if target == "root":
+                values, complete = backend.server_health(backend.profile("guest"), threading.Event())
+                require(complete and values["ssh"] == "running", "fresh root login with new password")
+            if panel:
+                require(panel_snapshot(state) == panel, "unchanged client, routes, ports, database and containers")
+            report("Verified password change for " + target)
+        require(identity(state)[4:] == identity_before[4:], "same SSH key, ports and pinned host")
+        if panel:
+            snapshot = backend.connect("guest", lambda _: None)
+            require(snapshot["clients"], "signed inventory after root and panel password changes")
+            report("Signed desktop inventory passed with the rotated credentials")
+        return state
+    finally:
+        backend.close()
+
+
 def panel_snapshot(state, *, seed=False):
     """Keep the synthetic client's actual credentials and routing in memory only."""
     from setupvps.server import provision, vps_client, vps_trojan
@@ -246,6 +314,8 @@ def exercise_speedtest(scenario, state):
             report("Recovered panel details over SSH without changing the stack or client")
         finally:
             backend.close()
+        state = verify_password_changes(panel)
+        original = identity(state)
     before = listeners()
     if scenario in ("panel", "retry"):
         state = add(["speedtest"])
@@ -411,7 +481,10 @@ def smoke(distro, port, scenario):
     require(proved, "post-firewall proof")
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
-    if scenario != "ssh":
+    verify_health(selected)
+    if scenario == "ssh":
+        verify_password_changes()
+    else:
         exercise_speedtest(scenario, state)
 
 

@@ -149,6 +149,18 @@ For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the des
 
 For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stays blank while the tunnel is active. Press **Ctrl+C** to close it.
 
+<a name="password-change"></a>
+
+### Change a password on the VPS
+
+1. On the PC with the current profile, select a configured VPS and open **Login details → Change password on VPS**. The app needs the saved SSH key and working root access through `su -`. For 3x-ui it also needs the current panel password and path. If you already changed either in the panel, [update the saved details](#panel-access) first.
+2. Select the OS user, root, or the 3x-ui administrator if installed. Enter a unique password twice or click **Generate password** for 36 random characters. Custom passwords use 12 to 64 printable ASCII characters without spaces or colons.
+3. Click **Change on VPS**. The desktop closes its connection, verifies the new login and saves the result under **Login details**. Reconnect and use the new password. Update any other copies of the profile securely before using them.
+
+The OS action changes one Linux account with `chpasswd` and verifies it through PAM. Changing root also updates the existing SetupVPS management key. Changing the OS user on an older shared-password installation preserves the old panel password. The 3x-ui action uses the local authenticated panel API and verifies a fresh session. The SSH login stays key-based. The SSH key, usernames, database password, ports, clients and routing stay unchanged.
+
+Before applying the change, the desktop protects both values in the profile. If the result is uncertain after a disconnect or a save failure, reopen the same profile and choose **Finish password change → Verify and finish**. The app checks whether the new password already works before applying the pending change. The new value remains available in a masked field. Keep this profile until verification succeeds. Other operations and older clients cannot use the pending profile.
+
 <a name="panel-access"></a>
 
 ### Reconnect after changing the 3x-ui password or path
@@ -158,6 +170,25 @@ If you already changed the administrator password or base path in 3x-ui, open **
 **Verify and save** checks the pinned SSH host, user and installation, compares the path with the panel database, and signs in with a new session. Success updates the protected profile and any existing SetupVPS settings digest. It closes the old desktop session. Click **Connect** again. The OS account, panel settings, client data and network configuration stay unchanged.
 
 A failed check keeps the original profile. If the connection or save fails, retry with the same details to finish an interrupted digest update. Refresh the profile list if another process edited the profile. A rejected login can also mean the panel requires a second factor. This dialog supports the saved username and password sign-in only.
+
+<a name="server-health"></a>
+
+## Check server health
+
+Select **Server health** on a configured VPS. Each check opens a separate SSH session using the saved key, host key, user, installation ID and root access. You can check a server with no panel or a failed inventory. **Refresh** starts a new check. **Cancel** stops it. Closing the window or choosing another profile discards late replies.
+
+While the window is visible, the app requests fresh readings every 5 seconds by default. Choose 5, 10, 30 or 60 seconds, or **Manual**. The app remembers your choice on this PC. It skips ticks while another task is running or a modal dialog is open. Slow SSH connections can extend the time between readings. Cancellation or a failed check pauses the timer for this window. Select an interval to resume.
+
+| Reading | What it means |
+| --- | --- |
+| System | Debian or Ubuntu release, CPU architecture, running kernel and uptime. The check time uses your PC clock. |
+| Resources | CPU activity over one second excludes idle and I/O wait. RAM shows total minus available memory. Swap shows used and total space or no swap. Disk usage is used space divided by used plus available space. Separate filesystems for the panel project and Docker appear when detected. |
+| Services | SSH confirms this login. UFW reports its current status. Fail2ban and Docker report systemd unit state. These checks cannot prove external reachability or protection against a particular attack. |
+| Applications | Only verified applications are probed. Docker reports its server version. 3x-ui and Xray show processes. PostgreSQL uses the existing container health check. Image tags identify the selected images. Exact binary versions, including Xray, can be unavailable. Speedtest shows the executable and package version without running the CLI. |
+| Panel | The binding comes from Docker. Loopback means the expected port is published on 127.0.0.1. The tunnel indicator covers only the panel SSH process owned by this app on this PC. Neither check tests panel login or external connectivity. |
+| Operations | Reboot checks the OS marker and the setup boot record. Access, installation and management check saved statuses and pending journals. A missing marker alone cannot rule out a required reboot or an interrupted operation. |
+
+The probe runs in memory. It never uses **Connect** or the management inventory, updates tools, repairs pending work or starts services. Each external probe has two seconds, the remote collector has 30 seconds and the SSH process has 40 seconds. Local key unlocking takes place separately. A slow or unsupported check can leave other results available. **Unknown** and **Unavailable** do not confirm a healthy component. A failed or cancelled refresh marks earlier data as stale. Close the window to discard it.
 
 <a name="server-tools"></a>
 

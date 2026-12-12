@@ -384,8 +384,9 @@ def pinned_connection(host, identity, pinfile, state, *, forwarding=False, termi
 
 
 @contextlib.contextmanager
-def ssh_deadline(proc, timeout, *, keep_alive=False):
+def ssh_deadline(proc, timeout, *, keep_alive=False, cancel_event=None):
     expired = threading.Event()
+    done = threading.Event()
 
     def expire():
         if proc.poll() is None:
@@ -393,12 +394,21 @@ def ssh_deadline(proc, timeout, *, keep_alive=False):
             with contextlib.suppress(OSError):
                 proc.kill()
 
-    deadline = threading.Timer(timeout, expire)
+    def watch():
+        end = time.monotonic() + timeout
+        while not cancel_event.is_set() and time.monotonic() < end:
+            if done.wait(0.1):
+                return
+        expire()
+
+    deadline = threading.Timer(timeout, expire) if cancel_event is None else threading.Thread(target=watch)
     deadline.start()
     try:
         yield
     finally:
-        deadline.cancel()
+        done.set()
+        if cancel_event is None:
+            deadline.cancel()
         deadline.join()
         if not keep_alive or expired.is_set():
             if proc.poll() is None:

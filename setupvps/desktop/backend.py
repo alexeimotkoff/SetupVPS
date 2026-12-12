@@ -16,8 +16,10 @@ import webbrowser
 from pathlib import Path
 
 from .. import applications, installer, openssh, profiles, server
+from . import passwords
 from .install import KeyUnlockRequired, run_install, unlock_profile
 from ..rollback import rollback_local
+from ..server.standalone import health
 from ..server.panel_api import check_panel_token
 from ..server.provision_3xui import panel_digest
 from ..server.provision import (
@@ -105,8 +107,12 @@ def _connection_check(state):
             + "; then echo SETUPVPS-SPEEDTEST verified; else echo SETUPVPS-SPEEDTEST missing; fi; }")
 
 
+class _RootAccessFailed(ValueError):
+    """The pinned SSH user was verified but su did not reach the installation."""
+
+
 @contextlib.contextmanager
-def _verified_channel(ssh, state, script, mode, timeout):
+def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None):
     """Stream a one-shot helper through the pinned SSH process. No local TCP listener."""
     login, installation = state["username"], str(uuid.UUID(state["installation"]))
     loader = "import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), 'probe', 'exec'))"
@@ -120,15 +126,17 @@ def _verified_channel(ssh, state, script, mode, timeout):
     try:
         with subprocess.Popen([*ssh, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW) as proc, \
-                openssh.ssh_deadline(proc, timeout):
+                openssh.ssh_deadline(proc, timeout, cancel_event=cancel_event):
             for marker, payload in ((b"SETUPVPS-SU", state["root"].encode("ascii") + b"\n"),
                                     (b"SETUPVPS-READY", installer.wire_script((server.DIRECTORY / script).read_bytes()))):
                 expected = marker + b" " + installation.encode("ascii")
                 if not any(line.strip() == expected for line in proc.stdout):
-                    if proc.wait() == 255:
+                    status = proc.wait()
+                    if status == 255:
                         raise ConnectionError
-                    raise ValueError(tr("Не удалось подтвердить пользователя и установку VPS.",
-                                        "Could not verify the VPS user and installation."))
+                    error = _RootAccessFailed if marker == b"SETUPVPS-READY" and status == 1 else ValueError
+                    raise error(tr("Не удалось подтвердить пользователя и установку VPS.",
+                                   "Could not verify the VPS user and installation."))
                 proc.stdin.write(payload)
                 proc.stdin.flush()
             yield proc
@@ -148,6 +156,8 @@ def _panel_reply(proc, expected):
                           "Sign-in rejected. Check your 3x-ui password and sign-in settings."),
             b"unavailable": ("Панель 3x-ui недоступна.", "The 3x-ui panel is unavailable."),
             b"identity": ("Не удалось подтвердить установку 3x-ui.", "Could not verify the 3x-ui installation."),
+            b"unconfirmed": ("Не удалось подтвердить доступ в ОС или ключ управления.",
+                             "Could not confirm OS access or the management key."),
             b"conflict": ("Параметры установки изменились. Проверьте профиль.",
                           "The installation settings have changed. Check the profile."),
         }
@@ -435,7 +445,8 @@ class DesktopBackend:
                     "No saved installation data for {alias}."
                 ).format(alias=alias))
             profiles.plain_path(path)
-            state = profiles.read_state(path, protect_legacy=protect_legacy, expected_installation=expected_installation)
+            state = profiles.read_state(path, protect_legacy=protect_legacy,
+                                        expected_installation=expected_installation, allow_pending=True)
         if not isinstance(state, dict) or not state.get("username"):
             raise ValueError(tr(
                 "Не удалось прочитать сохранённый профиль VPS.",
@@ -475,6 +486,9 @@ class DesktopBackend:
             (tr("Пароль ОС", "OS password"), state.get("user_password"), True),
             (tr("Пароль root для su -", "Root password for su -"), state.get("root"), True),
         ]
+        if "password_change" in state:
+            rows.append((tr("Новый пароль (не подтверждён)", "New password (unconfirmed)"),
+                         state["password_change"]["password"], True))
         if has_panel:
             rows.extend([
                 (tr("Логин 3x-ui", "3x-ui username"), state["username"], False),
@@ -551,8 +565,10 @@ class DesktopBackend:
                     raise
                 raise ValueError(log.clean(str(error))) from None
 
-    def _configured(self, alias, *, protect_legacy=False, expected_installation=None):
+    def _configured(self, alias, *, protect_legacy=False, expected_installation=None, allow_pending=False):
         state = self.profile(alias, protect_legacy=protect_legacy, expected_installation=expected_installation)
+        if "password_change" in state and not allow_pending:
+            raise profiles.pending_password_error()
         if state.get("verified") is not True:
             raise ValueError(tr("Сначала завершите установку VPS.", "Complete the VPS installation first."))
         if profiles.backup_directory(self.store, state["alias"], state).exists():
@@ -569,7 +585,7 @@ class DesktopBackend:
         )
 
     def unlock(self, alias, passphrase, *, expected_installation=None):
-        state = self._configured(alias, expected_installation=expected_installation)
+        state = self._configured(alias, expected_installation=expected_installation, allow_pending=True)
         identity, _ = self._identity(state)
         unlock_profile(state, identity, passphrase=passphrase)
 
@@ -781,6 +797,91 @@ class DesktopBackend:
             subprocess.Popen(["x-terminal-emulator", "-e", *ssh], start_new_session=True)
         else:
             subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+    def server_health(self, selected, cancel):
+        alias, installation = selected["alias"], selected["installation"]
+        changed = tr("Профиль изменился. Обновите список VPS.", "The profile changed. Refresh the VPS list.")
+        state = self._configured(alias, expected_installation=installation)
+        if state != selected:
+            raise ValueError(changed)
+        installed = applications.installed_apps(state)
+        plan = {name: "verified" if name in installed else "pending" for name in applications.planned_apps(state)}
+        if cancel.is_set():
+            raise ValueError(tr("Проверка отменена.", "Check cancelled."))
+        if state.get("speedtest_status") == "failed":
+            plan["speedtest"] = "failed"
+        ssh = self._connection(state)
+        values = {}
+        complete = True
+        try:
+            with _verified_channel(ssh, state, "standalone/health.py", "--health", 40, cancel) as proc:
+                proc.stdin.write(json.dumps(plan).encode() + b"\n")
+                proc.stdin.flush()
+                for line in iter(lambda: proc.stdout.readline(1024), b""):
+                    try:
+                        pair = json.loads(line)
+                        if not isinstance(pair, list):
+                            raise ValueError
+                        key, value = pair
+                        values[key] = health.checked(key, value)
+                    except (ValueError, TypeError, RecursionError):
+                        complete = False
+                complete = proc.wait() == 0 and complete
+        except ValueError:
+            if not values:
+                raise
+            complete = False
+        if cancel.is_set():
+            raise ValueError(tr("Проверка отменена.", "Check cancelled."))
+        if not values:
+            raise ValueError(tr("Не удалось получить данные VPS.", "Could not read server health."))
+        if self._configured(alias, expected_installation=installation) != state:
+            raise ValueError(changed)
+        if applications.PANEL_APP in installed:
+            with self._lock:
+                session = self._sessions.get(alias.casefold())
+            values["tunnel"] = "closed"
+            if session is not None and session.state["installation"] == installation:
+                with session.lock:
+                    tunnel = session.processes.get("panel")
+                    if not session.closed and session.panel_port and tunnel and tunnel.poll() is None:
+                        values["tunnel"] = "open"
+        return values, complete
+
+    def change_password(self, selected, target, password):
+        alias = selected["alias"]
+        changed = tr("Профиль изменился. Обновите список VPS.", "The profile changed. Refresh the VPS list.")
+        if not profiles.SAFE_ALIAS.fullmatch(alias):
+            raise ValueError(changed)
+        with profiles.alias_lock(self.store, alias):
+            file = profiles.active_statepath(self.store, alias)
+            profiles.plain_path(file)
+            before = file.read_bytes()
+            state = self._configured(alias, expected_installation=selected["installation"], allow_pending=True)
+            if state != selected:
+                raise ValueError(changed)
+            updated, script, request = passwords.prepare(state, target, password)
+            ssh = self._connection(state)
+            resuming = "password_change" in state
+            with contextlib.ExitStack() as stack:
+                def start(profile):
+                    return stack.enter_context(_verified_channel(ssh, profile, script, "--change-password", 90))
+
+                if resuming and target == "root":
+                    # Only an explicit resume can reconcile the two saved root credentials.
+                    try:
+                        proc = start(updated)
+                    except _RootAccessFailed:
+                        proc = start(state)
+                else:
+                    proc = start(state)
+                passwords.send(proc, request)
+                if target == "panel_password":
+                    _panel_reply(proc, b"password")
+                    passwords.send(proc, [installer.panel_password(state), password if resuming else None])
+                _panel_reply(proc, b"ready")
+                self.disconnect(alias, state["installation"])
+                passwords.commit(proc, file, before, state, updated, target, password)
 
     def update_panel_access(self, selected, password, path):
         alias = selected["alias"]

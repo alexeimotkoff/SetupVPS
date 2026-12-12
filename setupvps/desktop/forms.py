@@ -3,6 +3,7 @@
 import base64
 import binascii
 import ipaddress
+import re
 import sys
 from pathlib import Path
 
@@ -14,7 +15,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .. import applications, installer
+from .. import applications, installer, profiles
+from . import passwords
 from ..server import vps_trojan
 from ..server.setup_i18n import tr
 from ..profiles import LOGIN, MAX_DESCRIPTION_LENGTH, SAFE_ALIAS, normalize_description, validate_username
@@ -27,6 +29,11 @@ def label(text="", role=None):
     if role:
         widget.setProperty("role", role)
     return widget
+
+
+def wrap_name(text):
+    # Plain Qt labels wrap at spaces only. Keep the actual alias untouched.
+    return re.sub(r"[\w.-]{11,}", lambda token: "\u200b".join(token[0]), text)
 
 
 def button(text, name, action=None, primary=False):
@@ -490,6 +497,95 @@ class FormDialog(QDialog):
         self.submit.setDefault(True)
         row.addWidget(self.submit)
         self.body.addLayout(row)
+
+
+def password_title(state):
+    if "password_change" in state:
+        return tr("Завершить смену пароля", "Finish password change")
+    return tr("Сменить пароль на VPS", "Change password on VPS")
+
+
+class PasswordDialog(FormDialog):
+    def __init__(self, parent, state):
+        super().__init__(parent, password_title(state))
+        self.state = state
+        pending = state.get("password_change")
+        self.body.addWidget(label(tr(
+            "Пароль выбранной учётной записи изменится на сервере {}. После проверки входа приложение "
+            "сохранит его на этом ПК. Остальные пароли и SSH-ключ останутся прежними.",
+            "This changes the selected account password on {}. After verifying sign-in, the app saves "
+            "the password on this PC. Other passwords and the SSH key stay the same."
+        ).format(wrap_name(state["alias"]))))
+        rows = fields()
+        self.account = QComboBox()
+        self.account.setObjectName("passwordAccount")
+        self.account.addItem(tr("Пользователь ОС", "OS user") + " · " + state["username"], "user_password")
+        self.account.addItem(tr("Администратор ОС · root", "OS administrator · root"), "root")
+        if applications.PANEL_APP in applications.installed_apps(state):
+            self.account.addItem("3x-ui · " + state["username"], "panel_password")
+        rows.addRow(tr("Учётная запись", "Account"), self.account)
+        self.body.addLayout(rows)
+        if pending:
+            self.account.setCurrentIndex(self.account.findData(pending["target"]))
+            self.account.setEnabled(False)
+            self.body.addWidget(label(tr(
+                "Смена пароля прервалась. Приложение проверит сохранённый новый пароль и при необходимости "
+                "завершит смену на сервере.",
+                "The change was interrupted. The app will check the saved new password and complete the "
+                "change on the server if needed."
+            ), "hint"))
+            self.add_buttons(tr("Проверить и завершить", "Verify and finish"))
+        else:
+            self.password = line(secret=True)
+            self.repeat = line(secret=True)
+            for title, field in ((tr("Новый пароль", "New password"), self.password),
+                                 (tr("Повторите пароль", "Repeat password"), self.repeat)):
+                field.setAccessibleName(title)
+                rows.addRow(title, field)
+                field.textChanged.connect(self.update_submit)
+            self.body.addWidget(label(tr(
+                "От 12 до 64 печатных символов ASCII без пробелов и двоеточия.",
+                "Use 12 to 64 printable ASCII characters without spaces or colons."
+            ), "muted"))
+            self.body.addWidget(button(tr("Сгенерировать пароль", "Generate password"), "generatePassword",
+                                       self.generate))
+            self.error = label("", "error")
+            self.error.hide()
+            self.body.addWidget(self.error)
+            self.add_buttons(tr("Сменить на VPS", "Change on VPS"), self.validate)
+            self.account.currentIndexChanged.connect(self.reset_password)
+            self.update_submit()
+        self.resize(510, self.body.totalHeightForWidth(510) + 16)
+
+    def values(self):
+        if "password_change" in self.state:
+            change = self.state["password_change"]
+            return change["target"], change["password"]
+        return self.account.currentData(), self.password.text()
+
+    def reset_password(self):
+        self.password.clear()
+        self.repeat.clear()
+
+    def generate(self):
+        value = profiles.password()
+        self.password.setText(value)
+        self.repeat.setText(value)
+
+    def update_submit(self):
+        self.error.hide()
+        self.submit.setEnabled(bool(self.password.text() and self.repeat.text()))
+
+    def validate(self):
+        try:
+            if self.password.text() != self.repeat.text():
+                raise ValueError(tr("Пароли не совпадают.", "Passwords do not match."))
+            passwords.validate(self.state, self.account.currentData(), self.password.text())
+        except ValueError as error:
+            self.error.setText(str(error))
+            self.error.show()
+            return
+        self.accept()
 
 
 def panel_access_title():

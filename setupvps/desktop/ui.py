@@ -21,8 +21,9 @@ from .install import InstallRequest, KeyUnlockRequired, install_phases, install_
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, inbound_title, label, line, panel_access_title,
+    PanelAccessDialog, PasswordDialog, inbound_title, label, line, panel_access_title, password_title, wrap_name,
 )
+from . import health
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
 from ..server.setup_i18n import get_language, set_language, system_language, tr
 from ..installer import speedtest_warning
@@ -239,13 +240,16 @@ def profile_heading(alias, description, *, compact=False, prefix=""):
     block = QVBoxLayout()
     block.setContentsMargins(0, 0, 0, 0)
     block.setSpacing(1)
-    title = label(prefix + (description or alias), "profileName" if compact else "title")
+    name = description or alias
+    role = "profileName" if compact else "section" if len(name) > 24 else "title"
+    title = label(prefix + wrap_name(name), role)
+    title.setAccessibleName(prefix + name)
     title.setObjectName("profileTitle")
     block.addWidget(title)
     if description:
-        subtitle = label(alias, "alias")
+        subtitle = label(wrap_name(alias), "alias")
+        subtitle.setAccessibleName(alias)
         subtitle.setObjectName("profileAlias")
-        subtitle.setWordWrap(False)
         block.addWidget(subtitle)
     return block
 
@@ -308,6 +312,10 @@ class ProfilePage(QWidget):
         self.header_buttons.append(remove)
         heading.addWidget(remove)
         heading.addStretch(1)
+        if self.ready:
+            check = button(health.title(), "serverHealth", owner.show_health)
+            self.header_buttons.append(check)
+            heading.addWidget(check)
         layers.addLayout(heading, 0, 0)
         self.content = QWidget()
         self.profile_busy = ProfileBusyOverlay()
@@ -377,6 +385,8 @@ class ProfilePage(QWidget):
         self.credentials_page = QWidget()
         self.tabs.addTab(self.credentials_page, tr("Данные для входа", "Login details"))
         self.create_credentials()
+        if "password_change" in self.state:
+            self.tabs.setCurrentWidget(self.credentials_page)
         self.tabs.currentChanged.connect(self.tab_changed)
         actions = QHBoxLayout()
         log = button(tr("Журнал установки", "Installation log"), "openLog", lambda: owner.open_log(alias))
@@ -467,11 +477,16 @@ class ProfilePage(QWidget):
             "Скопировать вывод мастера с паролями и командами подключения.",
             "Copy the setup output, including passwords and connection commands."
         ))
-        heading.addWidget(copy)
+        if self.ready:
+            heading.addWidget(button(password_title(self.state), "changePassword", self.owner.change_password))
+        if "password_change" not in self.state:
+            heading.addWidget(copy)
         body.addLayout(heading)
         saved = QHBoxLayout()
         saved.addWidget(label(tr("Сохранены на этом ПК", "Saved on this PC"), "muted"), 1)
-        if self.ready and self.has_panel:
+        if "password_change" in self.state:
+            saved.addWidget(label(tr("Смена пароля не подтверждена.", "Password change unconfirmed."), "error"))
+        elif self.ready and self.has_panel:
             saved.addWidget(button(panel_access_title(), "updatePanelAccess", self.owner.update_panel_access))
         body.addLayout(saved)
         scroll = QScrollArea()
@@ -810,6 +825,8 @@ class MainWindow(QMainWindow):
         self.notification_clicked.connect(self.open_from_notification, Qt.ConnectionType.QueuedConnection)
         self.job = None
         self.disconnect_job = None
+        self.health_dialog = None
+        self.switching_profile = False
         self.snapshot_cancel = None
         self.closing_after_job = False
         self.closing_backend = False
@@ -879,11 +896,11 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.profiles, 1)
         self.reload = button("", "reloadProfiles", self.reload_profiles)
         nav.addWidget(self.reload)
-        main = QVBoxLayout()
-        main.setContentsMargins(24, 22, 24, 16)
+        main = self.main_layout = QVBoxLayout()
         main.setSpacing(10)
         shell.addLayout(main, 1)
         self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidgetResizable(True)
         main.addWidget(self.scroll, 1)
         self.message = label("", "notice")
@@ -903,6 +920,12 @@ class MainWindow(QMainWindow):
         self.connection_timer.setInterval(1500)
         self.connection_timer.timeout.connect(self.check_connection)
         self.connection_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Keep the card actions inside the viewport with larger desktop fonts.
+        inset = 12 if event.size().width() < 800 else 24
+        self.main_layout.setContentsMargins(inset, 22, inset, 16)
 
     @property
     def busy(self):
@@ -1067,6 +1090,8 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def replace(self, widget):
+        if self.health_dialog:
+            self.health_dialog.reject()
         old = self.scroll.takeWidget()
         if old is not None:
             if isinstance(old, InstallProgress):
@@ -1136,6 +1161,10 @@ class MainWindow(QMainWindow):
                       lambda _: self.backend.profile_snapshot(), loaded, failed)
 
     def select_profile(self, item):
+        if self.job and self.health_dialog and self.health_dialog.checking:
+            # The worker may have finished already, with its callback still queued.
+            self.switching_profile = True
+            self.health_dialog.reject()
         if item is None or self.busy:
             return
         summary = item.data(Qt.ItemDataRole.UserRole)
@@ -1210,6 +1239,11 @@ class MainWindow(QMainWindow):
     def set_busy(self, busy):
         for control in (self.language_button, self.new, self.profiles, self.reload):
             control.setEnabled(not busy)
+        if self.health_dialog:
+            if self.health_dialog.checking:
+                self.profiles.setEnabled(not self.closing_after_job)
+            else:
+                self.health_dialog.setEnabled(not busy)
         if isinstance(self.page, (ProfilePage, InstallProgress)):
             self.page.set_busy(busy)
         elif isinstance(self.page, InstallForm):
@@ -1221,7 +1255,8 @@ class MainWindow(QMainWindow):
         job = Operation(self, title, work, success, failure, unlock_state, report_result)
         self.job = job
         self.set_busy(True)
-        self.notice(title + "…")
+        if title:
+            self.notice(title + "…")
         job.progress.connect(self.progress, Qt.ConnectionType.QueuedConnection)
         job.finished.connect(self.finished, Qt.ConnectionType.QueuedConnection)
         job.start()
@@ -1242,8 +1277,9 @@ class MainWindow(QMainWindow):
             return
         self.job = None
         try:
+            cancelled = self.health_dialog and self.health_dialog.cancelled
             if (job.unlock_state and isinstance(job.error, KeyUnlockRequired)
-                    and not self.closing_after_job and not job.cancelled):
+                    and not self.closing_after_job and not job.cancelled and not cancelled):
                 self.ask_unlock(job.unlock_state, job.title, job.work, job.success, job.failure, job.report_result)
                 return
             if job.report_result is not None and not job.cancelled:
@@ -1252,9 +1288,13 @@ class MainWindow(QMainWindow):
                 self.close()
                 return
             if job.cancelled:
+                if self.switching_profile:
+                    self.switching_profile = False
+                    self.select_profile(self.profiles.currentItem())
                 return
             if job.error is None:
-                self.notice()
+                if job.title:
+                    self.notice()
                 if job.success is not None:
                     job.success(job.value)
             elif job.failure is not None:
@@ -1306,6 +1346,10 @@ class MainWindow(QMainWindow):
                           failure, state, report_result=report_unlock_failure)
 
         def cancelled():
+            if self.health_dialog and self.health_dialog.checking:
+                self.health_dialog.stop_check()
+                failure(ValueError(tr("Разблокировка ключа отменена.", "Key unlock cancelled.")))
+                return
             if self.snapshot_cancel is not None and isinstance(self.page, ProfilePage):
                 self.snapshot_cancel.set()
                 self.snapshot_cancel = None
@@ -1431,6 +1475,53 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Открытие SSH-консоли", "Opening SSH console"),
                       lambda _: self.backend.open_console(alias, expected_installation=installation),
                       lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_state=state)
+
+    def show_health(self):
+        if self.health_dialog:
+            self.health_dialog.raise_()
+            return
+        dialog = self.health_dialog = health.HealthDialog(self, self.page.state)
+
+        def closed():
+            if dialog.checking:
+                dialog.stop_check()
+                if self.job:
+                    self.job.cancelled = True
+                    self.profiles.setEnabled(False)
+                self.notice()
+            self.health_dialog = None
+
+        dialog.finished.connect(closed)
+        dialog.show()
+        dialog.check()
+
+    def change_password(self):
+        if self.busy:
+            return
+        if self.health_dialog:
+            self.health_dialog.reject()
+        state = self.page.state
+        form = PasswordDialog(self, state)
+
+        def finished(error=None):
+            def refreshed():
+                if isinstance(self.page, ProfilePage) and self.page.state.get("installation") == state.get("installation"):
+                    self.page.tabs.setCurrentWidget(self.page.credentials_page)
+                    if error:
+                        self.notice(str(error), True)
+                    else:
+                        self.notice(tr("Пароль на VPS изменён и сохранён. Подключитесь заново.",
+                                       "Password changed on the VPS and saved. Reconnect to the VPS."))
+
+            self.reload_profiles(preferred=state["alias"], after=refreshed)
+
+        def change():
+            target, password = form.values()
+            self.run_task(tr("Смена пароля на VPS", "Changing password on VPS"),
+                          lambda _: self.backend.change_password(state, target, password),
+                          finished, finished, unlock_state=state)
+
+        self.dialog(form, change)
 
     def update_panel_access(self):
         if self.busy:
@@ -1774,6 +1865,8 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.closing_after_job = True
+        if self.health_dialog:
+            self.health_dialog.reject()
         if isinstance(self.page, InstallProgress):
             self.page.request = None
             self.page.set_busy(True)
