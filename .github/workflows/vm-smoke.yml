@@ -26,24 +26,24 @@ jobs:
       - name: Prepare disposable KVM runner
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils \
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils cloud-image-utils \
             libnss-wrapper openssh-client python3-cryptography gnome-keyring libsecret-tools dbus-daemon
           test -c /dev/kvm
-          stat -c "%A %U %G" /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
       - name: Check cancellation cleanup with a live guest
         if: matrix.guest == 'debian'
         run: |
           export TMPDIR="$RUNNER_TEMP/guests"
           result=0
-          sudo -u "$USER" -g kvm -- env TMPDIR="$TMPDIR" \
-            /usr/bin/python3 -B -m tests.integration.vm debian --cancel || result=$?
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          /usr/bin/python3 -B -m tests.integration.vm debian --cancel || result=$?
           test "$result" = 143
           test -z "$(ls -A "$TMPDIR")"
           echo "SIGTERM stopped QEMU and removed the VM and credentials"
       - name: Provision and verify SSH access
         run: |
           export TMPDIR="$RUNNER_TEMP/guests"
-          sudo -u "$USER" -g kvm -- env TMPDIR="$TMPDIR" \
-            /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }}
+          # KVM may have recreated its device node since the cancellation test.
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }}
           test -z "$(ls -A "$TMPDIR")"
