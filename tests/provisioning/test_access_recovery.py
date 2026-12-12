@@ -176,6 +176,33 @@ class AccessRecoveryTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), "new ssh")
         self.assertTrue(self.marker.exists())
 
+    def test_lost_secured_reply_keeps_confirmed_access_and_rejects_another_installation(self):
+        token = self.stage_transition()
+        journal = self.pending.read_bytes()
+        with self.assertRaises(RuntimeError):
+            provision.secure_ingress(dict(self.request, state={"installation": "other"}), self.ports,
+                                     "host-key", install_assets=False)
+        self.assertEqual(self.pending.read_bytes(), journal)
+        proofs = []
+
+        def fresh(port, hostkey, final):
+            self.assertTrue(self.pending.exists())
+            proofs.append((port, hostkey, final))
+
+        def lost_reply(**event):
+            if event.get("secured"):
+                self.assertFalse(self.pending.exists())
+                raise BrokenPipeError
+
+        with patch.object(provision, "wait_key", side_effect=fresh), \
+                patch.object(provision, "event", side_effect=lost_reply), self.assertRaises(BrokenPipeError):
+            provision.secure_ingress(self.request, self.ports, "host-key", install_assets=False)
+        provision.restore_access(token)
+        self.assertEqual(proofs, [(22100, "host-key", True)])
+        self.assertEqual(self.config.read_text(), "new ssh")
+        self.assertEqual(self.marker.read_text(), "fixture")
+        self.assertFalse(any("--restore" in args for args in self.commands))
+
     def test_watchdog_recovers_while_firewall_change_is_stuck(self):
         token = self.stage_transition()
         guard = threading.Lock()
