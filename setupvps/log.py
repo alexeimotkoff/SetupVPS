@@ -54,6 +54,7 @@ class RunLog:
         self.on_phase = on_phase
         self.active_phase = None
         self.secrets = ()
+        self.ssh_denied = False
         self.disk_error = False
         self.stage = tr("Запуск", "Startup")
         self.apt_wait_started = None
@@ -189,6 +190,7 @@ class RunLog:
                 self._show(safe)
 
     def step(self, stage, *, phase=None, checkpoint=None):
+        self.ssh_denied = False
         self.stage = self.clean(stage)
         self.write(tr("ЭТАП", "STAGE"), self.stage, show=True)
         if self.on_phase is not None and isinstance(phase, str):
@@ -239,6 +241,8 @@ class RunLog:
                     return
                 message = line.decode("utf-8", errors="replace").strip()
                 if message:
+                    if "Permission denied (" in message:
+                        self.ssh_denied = True
                     if prompt:
                         with self.lock:
                             self._finish_apt_wait()

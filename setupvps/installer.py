@@ -713,7 +713,17 @@ def saved_install_checkpoint(state, needs_system_update):
     return "profile"
 
 
-def install(args, log):
+@contextlib.contextmanager
+def installation_profile(private, alias, guard):
+    """Keep the caller's identity checks and all profile writes under the same lock."""
+    with profiles.alias_lock(private, alias):
+        statepath = profiles.active_statepath(private, alias)
+        state = {}
+        with guard(statepath, state) if guard else contextlib.nullcontext():
+            yield statepath, state
+
+
+def install(args, log, *, guard=None):
     desktop = getattr(args, "desktop", None)
     log.step(tr(*INSTALL_CHECK), phase="profile")
     host = profiles.normalize_ip(args.host)
@@ -734,8 +744,7 @@ def install(args, log):
     private = sshdir / "vps-setup"
     private.mkdir(mode=0o700, exist_ok=True)
     config = sshdir / "config"
-    with profiles.alias_lock(private, alias):
-        statepath = profiles.active_statepath(private, alias)
+    with installation_profile(private, alias, guard) as (statepath, state):
         alias = args.alias = statepath.stem
         if desktop is not None:
             if args.resume and not statepath.is_file():
@@ -756,8 +765,8 @@ def install(args, log):
                 "SSH alias {} is already in use. Choose another name.",
             ).format(alias))
         if statepath.exists():
-            state = profiles.read_state(statepath, protect_legacy=True, expected_host=host,
-                                        expected_installation=getattr(args, "expected_installation", None))
+            state.update(profiles.read_state(statepath, protect_legacy=True, expected_host=host,
+                                             expected_installation=getattr(args, "expected_installation", None)))
             # A legacy Speedtest preference can change on resume. Other apps own fixed ports and credentials.
             if requested_apps is not None and (
                 set(requested_apps) ^ set(planned_apps(state))
@@ -813,7 +822,7 @@ def install(args, log):
                     "Укажите имя нового пользователя, отличное от логина провайдера.",
                     "Choose a new username different from the provider’s login.",
                 ))
-            state = {
+            state.update({
                 "host": host,
                 "description": "",
                 "root": profiles.password(),
@@ -824,7 +833,7 @@ def install(args, log):
                 "apps": list(app_ids),
                 "app_status": dict.fromkeys(app_ids, "pending"),
                 "base_verified": False,
-            }
+            })
             for app_id in app_ids:
                 prepare_app_credentials(state, app_id, settings.get(app_id, {}))
             state["strict_ssh"] = True
@@ -1846,7 +1855,7 @@ def check_saved_app_settings(state, app_id, settings):
 
 
 def add_applications(alias, requested, log, *, app_settings=None, unlock=None, expected_installation=None,
-                     apt_security_mirror=None):
+                     apt_security_mirror=None, guard=None, expected_host=None):
     """Extend a verified profile and finish any pending checks for the requested apps."""
     if not profiles.SAFE_ALIAS.fullmatch(alias):
         raise ValueError(tr("Недопустимый SSH-алиас", "Invalid SSH alias"))
@@ -1854,12 +1863,12 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
     sshdir = Path.home() / ".ssh"
     private = sshdir / "vps-setup"
     config = sshdir / "config"
-    with profiles.alias_lock(private, alias):
-        statepath = profiles.active_statepath(private, alias)
+    with installation_profile(private, alias, guard) as (statepath, state):
         if not statepath.is_file():
             raise ValueError(tr("Не найден профиль {}.", "No profile found for {}.").format(alias))
         alias = statepath.stem
-        state = profiles.read_state(statepath, protect_legacy=True, expected_installation=expected_installation)
+        state.update(profiles.read_state(statepath, protect_legacy=True, expected_installation=expected_installation,
+                                         expected_host=expected_host))
         if not state.get("verified"):
             raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
         if profiles.backup_directory(private, alias, state).exists():

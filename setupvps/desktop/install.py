@@ -4,6 +4,7 @@ import atexit
 import base64
 import contextlib
 import functools
+import hashlib
 import ipaddress
 import os
 import subprocess
@@ -76,6 +77,70 @@ class KeyUnlockRequired(ValueError):
 
 class _KeyPassphraseRejected(ValueError):
     """ssh-add could not decrypt the private key with the supplied passphrase."""
+
+
+def _digest(path):
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as source:
+            digest = hashlib.sha256()
+            for block in iter(lambda: source.read(65536), b""):
+                digest.update(block)
+            return digest.digest()
+    except FileNotFoundError:
+        return None
+
+
+class InstallRequest:
+    """One progress screen. Only the installer owns durable checkpoints."""
+
+    def __init__(self, profile, added_apps=None, options=None):
+        self.profile = (dict(profile) if added_apps is None else
+                        {k: profile[k] for k in ("alias", "host", "installation", "description") if k in profile})
+        self.added_apps = added_apps
+        self.options = options
+        self.files = {}
+
+    def run(self, backend, progress, on_phase):
+        if self.added_apps is not None:
+            return backend.add_applications(self.profile, self.added_apps, self.options, progress,
+                                            on_phase=on_phase, guard=self.guard)
+        if self.profile.get("bootstrap_key") and not self.files:
+            provider = Path(self.profile["bootstrap_key"]).expanduser().absolute()
+            self.files[provider] = _digest(provider)
+        return backend.install(self.profile, progress, on_phase=on_phase, guard=self.guard)
+
+    @contextlib.contextmanager
+    def guard(self, path, state):
+        # The installer holds the alias lock from this check through its last save.
+        # Never adopt a profile that first appeared in a later sidebar refresh.
+        profile = self.profile
+        adding = self.added_apps is not None
+        expected = profile.get("installation" if adding else "expected_installation")
+        resume = adding or profile["resume"]
+        profiles.plain_path(path)
+        if (path.stem != profile["alias"] or resume != path.is_file() or (resume and not expected)
+                or any(_digest(file) != saved for file, saved in self.files.items())):
+            raise ValueError(tr(
+                "Профиль или SSH-ключ изменился. Проверьте исходные файлы и вернитесь к параметрам.",
+                "The profile or SSH key changed. Check the original files and go back to settings.",
+            ))
+        try:
+            yield
+        except Exception:
+            if state and (path.is_file() or state.get("key")):
+                if not adding:
+                    profile.update(resume=True, expected_installation=state["installation"])
+                    if state.get("ssh_secured"):
+                        profile.pop("bootstrap_password", None)
+                        profile.pop("bootstrap_key_passphrase", None)
+                        self.files.clear()
+                key = profiles.identity_relative(path.stem, state)
+                pin = profiles.installed_known_hosts(profiles.trust_option(key, state))
+                for file in (path, path.parent.parent / key, pin):
+                    self.files[file] = _digest(file)
+            raise
 
 
 def compile_askpass(executable, *, show_output=False):
@@ -357,7 +422,7 @@ def _settings(values):
                 remember=values.get("remember") is True, resume=values.get("resume") is True)
 
 
-def run_install(settings, progress, *, on_phase=None):
+def run_install(settings, progress, *, on_phase=None, guard=None):
     if os.name != "nt" and sys.platform != "linux":
         raise ValueError(tr(
             "Для установки из приложения требуется Windows или Linux с OpenSSH.",
@@ -377,9 +442,14 @@ def run_install(settings, progress, *, on_phase=None):
                                                           "app_settings")},
                                expected_installation=settings.get("expected_installation"), desktop=desktop)
         try:
-            return installer.install(args, log)
+            return installer.install(args, log, guard=guard)
         except Exception as exc:
             log.failed(exc)
+            if log.ssh_denied and log.active_phase and log.active_phase[0] == "preflight":
+                raise ValueError(tr(
+                    "SSH отклонил вход. Проверьте логин провайдера, пароль или SSH-ключ и его кодовую фразу.",
+                    "SSH sign-in was rejected. Check the provider username, password or SSH key and passphrase.",
+                )) from None
             if isinstance(exc, KeyUnlockRequired):
                 raise
             raise ValueError(log.clean(str(exc))) from None
