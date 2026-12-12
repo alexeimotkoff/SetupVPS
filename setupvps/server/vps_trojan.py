@@ -24,14 +24,14 @@ if __package__:
     from .vps_ports import (
         DATA, PROJECT, PortInUse, Stack, installation_lock, manage, parse_port, recover_deletions, reserved,
     )
-    from .vps_state import OperatorError, atomic, finish, port_ranges
+    from .vps_state import OperatorError, atomic, finish, panel_rows, port_ranges
 else:
     from panel_api import DuplicateClientEmail, Panel, check_xray_config
     from setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
     from vps_ports import (
         DATA, PROJECT, PortInUse, Stack, installation_lock, manage, parse_port, recover_deletions, reserved,
     )
-    from vps_state import OperatorError, atomic, finish, port_ranges
+    from vps_state import OperatorError, atomic, finish, panel_rows, port_ranges
 
 NAME = "trojan-connection"
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
@@ -673,7 +673,7 @@ def add_named_inbound(panel, server, spec, owner):
 
 def create(port, owner, panel, server, publish, *, routes=RU_ROUTE.name, allow_resume=True, already_published=False):
     preset = route_preset(routes)
-    rows = panel.request("panel/api/inbounds/list/slim") or []
+    rows = panel_rows(panel.request("panel/api/inbounds/list/slim"))
     local = [r for r in rows if not r.get("nodeId")]
     collision = [r for r in local if r["port"] == port or r["tag"] == owner["tag"]]
     if collision and (
@@ -810,7 +810,7 @@ def random_trojan_port(stack, server, panel, roles, published):
     for target, protocol, public, _ in stack.config(PROJECT / "compose.yaml", roles, published):
         if protocol == "tcp":
             unavailable.update((target, public))
-    rows = panel.request("panel/api/inbounds/list/slim") or []
+    rows = panel_rows(panel.request("panel/api/inbounds/list/slim"))
     unavailable.update(row["port"] for row in rows if not row.get("nodeId"))
     for span in template_port_ranges(panel_template(panel)):
         unavailable.update(span)

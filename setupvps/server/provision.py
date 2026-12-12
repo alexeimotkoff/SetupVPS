@@ -727,7 +727,7 @@ def check_tool_requirements(system_root):
         ) + "\n".join(issues))
 
 
-def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, repair_only=False):
+def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, observed=None):
     if set(assets) != set(TOOL_FILES):
         raise ValueError(tr(
             "Неполный или неизвестный комплект утилит SetupVPS",
@@ -753,6 +753,8 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, rep
     active_sources = {}
     if active:
         current_dir = lib / active.decode("ascii").strip()
+        if current_dir.is_symlink():
+            raise ValueError(tr("Недопустимый каталог утилит", "Invalid tool directory"))
         active_sources = {name: read_tool(current_dir / name) for name in TOOL_FILES}
     entries = {name: read_tool(lib / name) for name in TOOL_FILES}
     before = dict(entries)
@@ -765,11 +767,30 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, rep
                 ))
             before[name] = active_sources[name]
 
+    commands = {name: read_tool(sbin / name) for name in TOOL_COMMANDS}
+    if observed is not None:
+        # Compare the same files the desktop saw, now under install.lock. A hash is not a version.
+        actual = tool_hashes({**before, **commands})
+        fingerprint = hashlib.sha256(json.dumps(actual, sort_keys=True).encode("ascii")).hexdigest()
+        # A newly created socket has not proved its identity to this connection.
+        socket_appeared = desktop_access is not None and os.path.lexists(system_root / DESKTOP_SOCKET.lstrip("/"))
+        if fingerprint != observed or socket_appeared:
+            raise ValueError(tr(
+                "Утилиты или сокет управления изменились во время подключения. Подключитесь снова.",
+                "The tools or management socket changed during connection. Reconnect to the VPS.",
+            ))
+        directories = [lib, current_dir] if active else [lib]
+        if any(path.name not in TOOL_FILES for folder in directories for path in folder.glob("*.py")):
+            raise ValueError(tr(
+                "На VPS есть дополнительные модули SetupVPS. Файлы сохранены. Обновите приложение на ПК.",
+                "The VPS has additional SetupVPS modules. Files were preserved. Update the desktop app.",
+            ))
+
     wrappers = {}
     new_wrappers = {}
     for command_name, module in TOOL_COMMANDS.items():
         path = sbin / command_name
-        body = read_tool(path)
+        body = commands[command_name]
         wrapper = tool_wrapper(module)
         if body is not None and body != wrapper:
             # The first installer delivered vps-port as a standalone Python script.
@@ -793,14 +814,20 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, rep
     check_tool_requirements(system_root)
     installed = before
     if before != wanted or wrappers or new_wrappers:
-        # Connect may repair a missing socket, but the bundle can change before we acquire install.lock.
-        if repair_only:
-            raise ValueError(tr(
-                "Утилиты VPS изменились. Проверьте версию перед запуском --update-tools.",
-                "VPS tools changed. Verify the release before running --update-tools.",
-            ))
         lib.mkdir(parents=True, exist_ok=True, mode=0o755)
         next_release = stage_tools(lib, wanted)
+        # Test imports on the VPS interpreter before changing the active entry points.
+        try:
+            subprocess.run(
+                [sys.executable, "-IB", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import vps_desktop",
+                 str(lib / next_release.decode("ascii").strip())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError(tr(
+                "Новые утилиты не загрузились на VPS. Действующий комплект сохранён.",
+                "The VPS could not load the new tools. The active bundle was preserved.",
+            )) from None
         # An interrupted migration still resolves every existing command to its old source.
         if not active or before != active_sources:
             atomic(pointer, stage_tools(lib, before), 0o644)
@@ -825,7 +852,7 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, rep
     event(tools_after=tool_hashes(installed))
 
 
-def update_server_tools(request, *, system_root=Path("/"), repair_only=False):
+def update_server_tools(request, *, system_root=Path("/")):
     import fcntl
 
     installation = str(uuid.UUID(request["installation"]))
@@ -855,7 +882,8 @@ def update_server_tools(request, *, system_root=Path("/"), repair_only=False):
             key = request["desktop_access_key"]
             validate_desktop_key(key)
             access = (request["username"], key)
-        update_tool_files(request["tools"], system_root=system_root, desktop_access=access, repair_only=repair_only)
+        update_tool_files(request["tools"], system_root=system_root, desktop_access=access,
+                          observed=request.get("observed"))
 
 
 def compose_project(cli, folder, name):

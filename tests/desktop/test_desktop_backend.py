@@ -36,8 +36,12 @@ if 'SETUPVPS-TOOLS-READY' in remote:
     r = sys.stdin.buffer
     r.read(int(r.readline()))
     request = json.loads(r.readline())
+    assert request['observed'] == 'ab' * 32
+    assert ('desktop_access_key' in request) == status.endswith('missing')
     hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in request['tools'].items()}
     print('SETUPVPS ' + json.dumps({'tools_before': dict.fromkeys(hashes)}))
+    if mode == 'unconfirmed-update':
+        sys.exit(1)
     print('SETUPVPS ' + json.dumps({'tools_after': hashes}))
 elif 'SETUPVPS-SSH' in remote:
     if mode == 'base':
@@ -55,7 +59,8 @@ else:
         sys.stdin.buffer.read()
     elif mode != 'no-login':
         marker = '331818cd-213a-412b-b55e-1dc401ef0601' if mode == 'wrong-install' else installation
-        print('SETUPVPS-DESKTOP ' + marker + ' ' + status, flush=True)
+        digest = 'invalid' if mode == 'bad-digest' else 'ab' * 32
+        print('SETUPVPS-DESKTOP ' + marker + ' ' + status + ' ' + digest, flush=True)
         sys.stdin.buffer.read()
 """
 
@@ -400,34 +405,33 @@ class DesktopBackendTests(DesktopBackendFixture, unittest.TestCase):
                 self.assertEqual([item["request"]["action"] for item in requests], ["snapshot", "snapshot"])
                 self.assertEqual(len(processes), 1)
 
-    def test_unordered_bundles_never_trigger_update_or_management(self):
-        for status in ("stale socket", "stale missing"):
-            for lang, word in (("ru", "верси"), ("en", "release")):
-                with self.subTest(status=status, lang=lang), self.transport(status) as fixture, \
-                        patch.dict(os.environ, SETUPVPS_LANGUAGE=lang), patch.object(installer, "send_tool_update") as update:
-                    with self.assertRaisesRegex(ValueError, "--update-tools") as error:
-                        self.backend.connect("demo", lambda _: None)
-                    self.assertIn(word, str(error.exception))
-                    self.assertFalse(self.backend.is_connected("demo"))
-                    with self.assertRaises(ValueError):
-                        self.backend.manage("demo", "client.add", name="fixture", inbound_ids=[1])
-                    self.assertEqual(update.call_count, 0)
-                    self.assertEqual(fixture[0], [])
-                    self.assertEqual(len(fixture[1]), 1)
+    def test_automatic_sync_or_socket_repair_finishes_once_before_inventory(self):
+        for status in ("stale socket", "stale missing", "current missing"):
+            with self.subTest(status=status), self.transport(status) as (requests, processes, _, _):
+                self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
+                self.assertEqual(len(processes), 2)
+                self.assertEqual(processes[1].poll(), 0)
+                self.assertIsNone(processes[0].poll())
+                self.assertEqual([e["request"]["action"] for e in requests], ["snapshot"])
+                self.assertTrue(self.backend.is_connected("demo"))
 
-    def test_only_matching_tools_can_repair_a_missing_socket_once_before_snapshot(self):
-        with self.transport("current missing") as (requests, processes, _, _):
+    def test_interrupted_sync_never_sends_management_commands_and_reconnect_can_retry(self):
+        with self.transport("stale socket", mode="unconfirmed-update") as (requests, processes, _, _):
+            with self.assertRaises(ValueError):
+                self.backend.connect("demo", lambda _: None)
+            self.assertEqual(len(processes), 2)
+            self.assertFalse(self.backend.is_connected("demo"))
+            self.assertFalse(requests)
+        with self.transport("stale socket") as (requests, processes, _, _):
             self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
             self.assertEqual(len(processes), 2)
-            self.assertIsNotNone(processes[1].poll())
-            self.assertIsNone(processes[0].poll())
             self.assertEqual([e["request"]["action"] for e in requests], ["snapshot"])
-            self.assertTrue(self.backend.is_connected("demo"))
 
     def test_unverified_ssh_or_challenge_never_updates_and_never_receives_secrets(self):
         cases = (("current socket", "no-login", True), ("stale missing", "no-login", True),
                  ("current socket", "", False), ("stale socket", "", False), ("invalid missing", "", True),
-                 ("stale socket", "lost-channel", True), ("stale missing", "wrong-install", True))
+                 ("stale socket", "lost-channel", True), ("stale missing", "wrong-install", True),
+                 ("stale socket", "bad-digest", True))
         for status, mode, valid in cases:
             with self.subTest(status=status, mode=mode), self.transport(status, mode=mode, challenge=valid) as fixture:
                 with self.assertRaises(ValueError):
@@ -589,7 +593,9 @@ class DesktopBackendTests(DesktopBackendFixture, unittest.TestCase):
         wanted = {name: assets[name] for name in provision.TOOL_FILES}
         def probe():
             args = self.module.tool_probe_args(self.state["installation"], wanted, system_root=str(root))
-            return subprocess.check_output([sys.executable, *args[1:]], text=True).strip()
+            status, digest = subprocess.check_output([sys.executable, *args[1:]], text=True).strip().rsplit(" ", 1)
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            return status
         prefix = "SETUPVPS-DESKTOP " + self.state["installation"] + " "
         self.assertEqual(probe(), prefix + "current missing")
         lib = root / "usr/local/libexec/setup-vps"

@@ -149,9 +149,13 @@ For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stay
 
 ## Update the server tools
 
-Connect can restore a missing management socket when the tools match. If the files differ, their hashes cannot tell which release is newer. Connect stops and leaves the tools in place. Check the release used on the VPS and update every desktop with administrative access. Older desktops carry their own updater and can still downgrade a server. Use the command below only from a release you have verified. It can replace newer files.
+When you connect to a VPS with 3x-ui, the desktop compares the SetupVPS tools with its bundled copy. It automatically installs that copy if the files differ. Matching files stay in place. The update leaves Docker, 3x-ui, Xray, PostgreSQL, OS packages and the panel configuration alone. The containers keep running. SSH-only profiles skip this step.
 
-On the same PC, open PowerShell in the folder for the desired SetupVPS version. Supply the alias of a completed installation.
+SetupVPS verifies the management socket if present and restores it if missing. It rechecks the files under the installation lock and tests the new tools on the VPS before switching. If another update intervenes, reconnect to check again. If the VPS has extra tool modules, SetupVPS preserves them and asks you to update the desktop.
+
+Keep all administrator PCs on the same current SetupVPS release. Each PC supplies its own copy. File hashes show differences only, so an older desktop can replace newer tools.
+
+For manual maintenance, open PowerShell on the same PC in the folder for the desired SetupVPS version. Supply the alias of a completed installation.
 
 ```powershell
 .\setup.cmd --update-tools --alias my-vps

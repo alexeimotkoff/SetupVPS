@@ -8,6 +8,38 @@ from unittest.mock import patch
 from setupvps.server import vps_ports
 
 
+class ComposeCompatibilityTests(unittest.TestCase):
+    def test_selects_by_project_support_even_without_a_version_string(self):
+        model = '{"services":{"3xui":{},"postgres":{}}}'
+        for plugin, expected in ((model, ("docker", "compose")), ("not json", ("docker-compose",)),
+                                 ('{"services":{}}', ("docker-compose",)), (None, ("docker-compose",))):
+            def run(args, **kwargs):
+                if args[-3:] == ["config", "--format", "json"]:
+                    if args[0] == "docker-compose":
+                        return model
+                    if plugin is None:
+                        raise RuntimeError("no plugin")
+                    return plugin
+                if args[-3:] == ["ps", "-q", "postgres"]:
+                    return "a" * 64
+                raise AssertionError(args)
+
+            with self.subTest(plugin=plugin):
+                stack = vps_ports.Stack(Path("project"), runner=run)
+                self.assertEqual(stack.cli, expected)
+
+    def test_unusable_compose_stops_after_read_only_checks(self):
+        def run(args, **kwargs):
+            if args[-3:] == ["config", "--format", "json"]:
+                return '{"services":{"3xui":{},"postgres":{}}}'
+            if args[-3:] == ["ps", "-q", "postgres"]:
+                raise RuntimeError("engine unavailable")
+            raise AssertionError(args)
+
+        with self.assertRaises(RuntimeError):
+            vps_ports.Stack(Path("project"), runner=run)
+
+
 class StackFixture(vps_ports.Stack):
     """Docker recreation and the firewall run in other processes on a real VPS."""
 

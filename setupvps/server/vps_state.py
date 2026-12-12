@@ -16,6 +16,13 @@ class OperatorError(ValueError):
     """A message safe to display to the operator, without secrets or subprocess output."""
 
 
+def panel_rows(rows):
+    """An unfamiliar panel reply cannot prove that a name or port is free."""
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise OperatorError(tr("Некорректный список записей 3x-ui.", "Invalid record list from 3x-ui."))
+    return rows
+
+
 def sync_directory(path):
     if os.name == "posix":
         fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)

@@ -48,6 +48,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 current = {path.name for path in lib.glob('*.py')} == set(modules)
+observed = {}
 release = None
 for name, expected in modules.items():
     value = digest(lib / name)
@@ -57,14 +58,18 @@ for name, expected in modules.items():
             if not re.fullmatch(r'\\.tools-[a-f0-9]{64}', pointer):
                 raise ValueError('Invalid tool release')
             release = lib / pointer
-            if release.is_symlink() or {p.name for p in release.glob('*.py')} != set(modules):
+            if release.is_symlink():
+                raise ValueError('Unexpected tool directory')
+            if {p.name for p in release.glob('*.py')} != set(modules):
                 current = False
         value = digest(release / name)
+    observed[name] = value
     if value != expected:
         current = False
 for name, expected in commands.items():
     path = root / 'usr/local/sbin' / name
-    if digest(path) != expected or not os.access(path, os.X_OK):
+    observed[name] = digest(path)
+    if observed[name] != expected or not os.access(path, os.X_OK):
         current = False
 try:
     mode = (root / sockname.lstrip('/')).lstat().st_mode
@@ -74,7 +79,8 @@ else:
     if not stat.S_ISSOCK(mode):
         raise ValueError('Unexpected management socket')
     socket_status = 'socket'
-print('SETUPVPS-DESKTOP', installation, 'current' if current else 'stale', socket_status, flush=True)
+fingerprint = hashlib.sha256(json.dumps(observed, sort_keys=True).encode('ascii')).hexdigest()
+print('SETUPVPS-DESKTOP', installation, 'current' if current else 'stale', socket_status, fingerprint, flush=True)
 """
 
 
@@ -611,23 +617,18 @@ class DesktopBackend:
         proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
         with openssh.ssh_deadline(proc, 35, keep_alive=True):
             status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
-        if (len(status) != 4 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
-                or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")):
+        if (len(status) != 5 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
+                or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")
+                or not re.fullmatch(rb"[0-9a-f]{64}", status[4])):
             raise ValueError(tr(
                 "VPS не подтвердил пользователя, установку и состояние серверных утилит.",
                 "The VPS could not verify the user, installation and server tool status."
             ))
-        if status[2] != b"current":
-            if status[3] == b"socket":
+        missing_socket = status[3] == b"missing"
+        if status[2] == b"stale" or missing_socket:
+            if not missing_socket:
                 session.request()  # Require proof without sending any management request.
-            raise ValueError(tr(
-                "Утилиты VPS отличаются. Определить старшинство версий нельзя. Файлы сохранены. "
-                "Проверьте нужную версию SetupVPS перед явным обновлением через --update-tools.",
-                "The VPS tools differ. Their release order is unknown. Files were left unchanged. "
-                "Verify the intended SetupVPS release before running --update-tools."
-            ))
-        if status[3] == b"missing":
-            self._update_tools(session, ssh, assets, progress)
+            self._update_tools(session, ssh, assets, progress, status[4].decode("ascii"), missing_socket)
         progress(tr("Получение подключений, клиентов и портов…", "Retrieving inbounds, clients and ports…"))
         try:
             snapshot = session.request("snapshot")
@@ -640,7 +641,7 @@ class DesktopBackend:
             snapshot = session.request("snapshot")
         return snapshot
 
-    def _update_tools(self, session, ssh, assets, progress):
+    def _update_tools(self, session, ssh, assets, progress, observed, missing_socket):
         state = session.state
         alias = state["alias"]
         with profiles.alias_lock(self.store, alias), RunLog(self.store, alias, progress=progress) as log:
@@ -658,7 +659,8 @@ class DesktopBackend:
                     "VPS · Updating server tools for {alias}"
                 ).format(alias=alias))
                 with log.ssh_stderr() as errors:
-                    installer.send_tool_update(ssh, state, assets, log, errors, repair_only=True,
+                    installer.send_tool_update(ssh, state, assets, log, errors,
+                                               observed=observed, install_socket=missing_socket,
                                                spawn=lambda *args, **kw: session.spawn("update", *args, **kw))
             except Exception as exc:
                 log.failed(exc)

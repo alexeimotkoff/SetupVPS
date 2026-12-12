@@ -102,6 +102,19 @@ class ClientCommands(unittest.TestCase):
         with redirect_stdout(self.output), patch("builtins.input", side_effect=answers):
             return cli.run(self.panel, "192.0.2.10", action, name, ports, pins=self.pins)
 
+    def test_unknown_panel_list_shape_cannot_be_taken_as_an_empty_inventory(self):
+        for endpoint in ("panel/api/inbounds/options", "panel/api/clients/list"):
+            for malformed in (None, {}, False):
+                native = self.panel.request
+
+                def request(path, body=None):
+                    return malformed if path == endpoint else native(path, body)
+
+                with self.subTest(endpoint=endpoint, body=malformed), patch.object(self.panel, "request", request):
+                    with self.assertRaises(cli.OperatorError):
+                        cli.inventory(self.panel)
+                    self.assertFalse(self.panel.posts)
+
     def test_add_selects_manual_mixed_inbounds_and_unique_name(self):
         self.panel.records["PHONE"] = ({"email": "PHONE", "id": 1, "enable": False}, [])
         self.panel.inbounds.extend(

@@ -323,26 +323,23 @@ class Stack:
     def __init__(self, project, runner=command):
         self.project = project
         self.run = runner
+        # Select a working frontend using read-only operations. Never replay a write on another CLI.
         for cli in (("docker", "compose"), ("docker-compose",)):
+            self.cli = cli
             try:
-                version = self.run([*cli, "version", "--short"])
-            except (OSError, RuntimeError):
-                continue
-            match = re.match(r"v?(\d+)(?:\.|$)", version)
-            if match and int(match[1]) >= 2:
-                self.cli = cli
-                try:
-                    self.compose("config", "--format", "json")
-                    self.compose("ps", "-q", "postgres")
-                except (OSError, RuntimeError):
+                model = json.loads(self.compose("config", "--format", "json"))
+                services = model.get("services") if isinstance(model, dict) else None
+                if not isinstance(services, dict) or not {"3xui", "postgres"} <= services.keys():
                     continue
-                break
+                self.compose("ps", "-q", "postgres")
+            except (OSError, RuntimeError, ValueError):
+                continue
+            break
         else:
             raise RuntimeError(
                 tr(
-                    "Ни один Docker Compose версии 2+ не прочитал проект и локальный Docker Engine",
-                    "No Docker Compose version 2 or later could read the project and access the local "
-                    "Docker Engine",
+                    "Docker Compose не смог прочитать проект 3x-ui и обратиться к локальному Docker Engine",
+                    "Docker Compose could not read the 3x-ui project and access the local Docker Engine",
                 )
             )
 

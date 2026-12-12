@@ -12,7 +12,7 @@ if __package__:
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
     from .vps_delete_journal import CLIENT, INBOUND, deletion_ports, owns_marker, reconcile, removed, validate
     from .vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from .vps_state import OperatorError, atomic
+    from .vps_state import OperatorError, atomic, panel_rows
 else:
     import vps_client
     import vps_ports
@@ -20,7 +20,7 @@ else:
     from setup_i18n import ArgumentParser, set_language, system_language, tr
     from vps_delete_journal import CLIENT, INBOUND, deletion_ports, owns_marker, reconcile, removed, validate
     from vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from vps_state import OperatorError, atomic
+    from vps_state import OperatorError, atomic, panel_rows
 
 
 FIELDS = {
@@ -48,11 +48,7 @@ def inbound_deletion_impact(node_id):
 
 
 def rows_for(send, action):
-    rows = send(OPTIONS if action == INBOUND else vps_client.CLIENTS + "list")
-    # Both pinned list endpoints return [] when empty. A malformed reply cannot prove removal.
-    if not isinstance(rows, list):
-        raise ValueError(tr("Некорректный список записей 3x-ui.", "Invalid record list from 3x-ui."))
-    return rows
+    return panel_rows(send(OPTIONS if action == INBOUND else vps_client.CLIENTS + "list"))
 
 
 def selected(send, action, target):

@@ -19,13 +19,13 @@ if __package__:
     from .panel_api import DuplicateClientEmail, Panel, PanelRejected
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
     from .vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from .vps_state import OperatorError, RecordDatabase, client_path
+    from .vps_state import OperatorError, RecordDatabase, client_path, panel_rows
     from .vps_trojan import available_name, display
 else:
     from panel_api import DuplicateClientEmail, Panel, PanelRejected
     from setup_i18n import ArgumentParser, set_language, system_language, tr
     from vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from vps_state import OperatorError, RecordDatabase, client_path
+    from vps_state import OperatorError, RecordDatabase, client_path, panel_rows
     from vps_trojan import available_name, display
 
 CLIENTS = "panel/api/clients/"
@@ -626,9 +626,9 @@ def attach_client(panel, record, targets, pins, notify=print):
 
 
 def inventory(panel):
-    options = panel.request("panel/api/inbounds/options") or []
+    options = panel_rows(panel.request("panel/api/inbounds/options"))
     rows = sorted(options, key=lambda row: (row["port"], row["id"]))
-    clients = panel.request(CLIENTS + "list") or []
+    clients = panel_rows(panel.request(CLIENTS + "list"))
     return rows, clients
 
 

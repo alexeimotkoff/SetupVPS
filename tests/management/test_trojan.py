@@ -517,6 +517,17 @@ class ConnectionTests(unittest.TestCase):
             self.assertEqual(create.call_args.args[0], 31567)
             self.assertTrue(create.call_args.kwargs["allow_resume"])
 
+    def test_unknown_inbound_list_shape_stops_before_port_selection_or_creation(self):
+        panel, server, stack = Mock(), Mock(), Mock()
+        stack.config.return_value = set()
+        panel.request.side_effect = lambda path, body=None: None if path.endswith("/list/slim") else {"xraySetting": {}}
+        server.listening.return_value = False
+        with self.assertRaises(trojan.OperatorError):
+            trojan.random_trojan_port(stack, server, panel, {"ssh": 22, "panel": 2053, "inbound": 443}, [])
+        with self.assertRaises(trojan.OperatorError):
+            trojan.create(32145, self.owner, panel, server, self.fail, routes="none")
+        self.assertFalse(server.mock_calls)
+
     def test_implicit_create_cannot_resume_if_an_owned_inbound_appears_after_preflight(self):
         panel, server, publish = Mock(), Mock(spec=trojan.Server), Mock()
         panel.request.return_value = [

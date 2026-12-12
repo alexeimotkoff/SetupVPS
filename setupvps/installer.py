@@ -1164,15 +1164,15 @@ def bootstrap_command(loader, apt_security_mirror):
     return remote_command("sh", "-c", unpack, "setup-vps", script, loader, mode)
 
 
-def send_tool_update(ssh, state, assets, log, errors, *, timeout=120, spawn=None, repair_only=False):
+def send_tool_update(ssh, state, assets, log, errors, *, timeout=120, spawn=None, observed=None, install_socket=True):
     installation = str(uuid.UUID(state["installation"]))
     username = profiles.validate_username(state["username"])
-    loader = f"""import json, sys
+    loader = """import json, sys
 r = sys.stdin.buffer
-ns = {{"__name__": "provision"}}
+ns = {"__name__": "provision"}
 exec(compile(r.read(int(r.readline())), "provision.py", "exec"), ns)
 try:
-    ns["update_server_tools"](json.loads(r.readline()), repair_only={bool(repair_only)})
+    ns["update_server_tools"](json.loads(r.readline()))
 except Exception as exc:
     ns["event"](error=str(exc))
     sys.exit(1)
@@ -1184,8 +1184,11 @@ except Exception as exc:
         f'test "$(/bin/cat /etc/setup-vps-install-id)" = {installation} && '
         f"printf '{authenticated}\\n' && exec /bin/su --login -c " + shlex.quote(run_as_root)
     )
-    request = {"installation": installation, "username": username, "tools": assets,
-               "desktop_access_key": desktop_access_key(state["root"], installation)}
+    request = {"installation": installation, "username": username, "tools": assets}
+    if observed is not None:
+        request["observed"] = observed
+    if install_socket:
+        request["desktop_access_key"] = desktop_access_key(state["root"], installation)
     upload = wire_script((server.DIRECTORY / "provision.py").read_bytes()) + json.dumps(request).encode() + b"\n"
     start = spawn or subprocess.Popen
     with start([*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
