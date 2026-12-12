@@ -139,7 +139,7 @@ def password():
     return "".join(chars)
 
 
-def atomic(path, data, mode=0o600):
+def atomic(path, data, mode=0o600, *, before_publish=None):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -148,6 +148,8 @@ def atomic(path, data, mode=0o600):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish(Path(tmp))
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)

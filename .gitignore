@@ -36,3 +36,5 @@ vps-setup/
 /setupvps/server/logs/
 /setupvps/server/fail2ban-db/
 /setupvps/server/security/ports/
+
+*.setupvps
