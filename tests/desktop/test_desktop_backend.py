@@ -282,6 +282,14 @@ class DesktopBackendTests(DesktopBackendFixture, unittest.TestCase):
             self.assertEqual(len(processes), 2)
             self.assertEqual([request["request"]["action"] for request in requests], ["snapshot"])
 
+    def test_signed_management_uses_separate_password_only_for_the_panel(self):
+        profiles.save_state(self.store / "demo.state", dict(self.state, panel_password="separate-fixture"))
+        with self.transport() as (requests, _, commands, _):
+            self.backend.connect("demo", lambda _: None)
+            self.assertEqual(requests[0]["request"]["panel_password"], "separate-fixture")
+            self.assertNotIn(self.state["user_password"], repr(requests))
+            self.assertNotIn("separate-fixture", repr(commands))
+
     def test_management_language_is_signed_per_request_and_does_not_reconnect(self):
         with self.transport() as (requests, processes, _, _):
             with patch.dict(os.environ, SETUPVPS_LANGUAGE="ru"):

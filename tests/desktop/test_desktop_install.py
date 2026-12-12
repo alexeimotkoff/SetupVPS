@@ -155,6 +155,11 @@ class DesktopInstallTests(unittest.TestCase):
         for target in (" ".join(command), repr(env), output, repr(proc.stdin.write.call_args_list)):
             self.assertNotIn(secret, target)
         first = profiles.read_state(self.state_path)
+        panel = first["panel_password"]
+        self.assertEqual(len(panel), 36)
+        self.assertNotIn(panel, (first["root"], first["user_password"], first["db"], secret))
+        for target in (" ".join(command), repr(env), output, self.state_path.read_bytes().decode(errors="ignore")):
+            self.assertNotIn(panel, target)
         self.assertEqual(first.get("description"), description)
         self.assertNotIn("description", first["desktop"])
         self.assertIs(first.get("speedtest"), True)
@@ -170,13 +175,15 @@ class DesktopInstallTests(unittest.TestCase):
         resumed = profiles.read_state(self.state_path)
         self.assertEqual(resumed.get("description"), description)
         self.assertIs(resumed.get("speedtest"), False)
-        for key in ("installation", "root", "user_password", "db", "key"):
+        for key in ("installation", "root", "user_password", "panel_password", "db", "key"):
             self.assertEqual(resumed[key], first[key])
         self.assertEqual(local_key.read_bytes(), original)
         self.assertNotIn("bootstrap_password", resumed["desktop"])
         upload = io.BytesIO(proc.stdin.write.call_args.args[0])
         upload.read(int(upload.readline()))
         request = json.loads(upload.readline())
+        self.assertEqual(request["state"]["panel_password"], panel)
+        self.assertEqual(request["state"]["user_password"], first["user_password"])
         self.assertIs(request["speedtest"], True)
         self.assertNotIn("description", request["state"])
         self.assertNotIn("description", request)

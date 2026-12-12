@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from setupvps.server import provision, provision_3xui, vps_client, vps_desktop, vps_ports, vps_trojan
-from setupvps.server.panel_api import Panel, check_panel_token
+from setupvps.server.panel_api import Panel, PanelRejected, check_panel_token
 
 
 def check(condition, message):
@@ -47,9 +47,17 @@ class TestStack(vps_ports.Stack):
         check(revision == self.revision, "Unexpected upstream image revision")
         self.compose("up", "--wait", "--wait-timeout", "65", "postgres", timeout=80)
         password = secrets.token_hex(24)
-        self.compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "/bin/sh", "3xui", "-c",
-                     'read -r pw && exec /app/x-ui setting -username operator -password "$pw" '
-                     '-port 2053 -webBasePath /test/ -listenIP 0.0.0.0', data=(password + "\n").encode())
+
+        def initialize(*args, quiet, data=None):
+            # Only the disposable 3.1.0 image seeds a default admin during schema creation.
+            if data and self.version == "3.1.0":
+                data = b"DELETE FROM users WHERE username = 'admin';\n" + data
+            self.compose(*args, data=data)
+
+        provision_3xui.initialize_admin(initialize, "operator", password, 2053, "/test/")
+        # Simulate a lost acknowledgement with an administrator already in the DB.
+        other = secrets.token_hex(24)
+        provision_3xui.initialize_admin(initialize, "operator", other, 2053, "/test/")
         self.compose("up", "-d", "3xui")
         detected = self.panel_version()
         check(detected == self.version, "Wrong 3x-ui version")
@@ -65,7 +73,13 @@ class TestStack(vps_ports.Stack):
                 time.sleep(1)
         else:
             raise TimeoutError("Panel startup")
-        return Panel("http://" + endpoint + "/test/", "operator", password, version=detected)
+        url = "http://" + endpoint + "/test/"
+        panel = Panel(url, "operator", password, version=detected)
+        try:
+            Panel(url, "operator", other)
+        except PanelRejected:
+            return panel
+        raise AssertionError("Unexpected second administrator password")
 
 
 def verify_assignments(ids, expected):
