@@ -47,7 +47,8 @@ def digest(path):
         raise ValueError('Unexpected tool file')
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-current = True
+current = {path.name for path in lib.glob('*.py')} == set(modules)
+observed = {}
 release = None
 for name, expected in modules.items():
     value = digest(lib / name)
@@ -57,12 +58,18 @@ for name, expected in modules.items():
             if not re.fullmatch(r'\\.tools-[a-f0-9]{64}', pointer):
                 raise ValueError('Invalid tool release')
             release = lib / pointer
+            if release.is_symlink():
+                raise ValueError('Unexpected tool directory')
+            if {p.name for p in release.glob('*.py')} != set(modules):
+                current = False
         value = digest(release / name)
+    observed[name] = value
     if value != expected:
         current = False
 for name, expected in commands.items():
     path = root / 'usr/local/sbin' / name
-    if digest(path) != expected or not os.access(path, os.X_OK):
+    observed[name] = digest(path)
+    if observed[name] != expected or not os.access(path, os.X_OK):
         current = False
 try:
     mode = (root / sockname.lstrip('/')).lstat().st_mode
@@ -72,7 +79,8 @@ else:
     if not stat.S_ISSOCK(mode):
         raise ValueError('Unexpected management socket')
     socket_status = 'socket'
-print('SETUPVPS-DESKTOP', installation, 'current' if current else 'stale', socket_status, flush=True)
+fingerprint = hashlib.sha256(json.dumps(observed, sort_keys=True).encode('ascii')).hexdigest()
+print('SETUPVPS-DESKTOP', installation, 'current' if current else 'stale', socket_status, fingerprint, flush=True)
 """
 
 
@@ -93,8 +101,53 @@ class _ConnectionLost(ValueError):
     pass
 
 
+class UnconfirmedResult(ValueError):
+    """The write may have reached the service but its result cannot be established."""
+
+
+class _LostReply(_ConnectionLost, UnconfirmedResult):
+    """The authenticated channel failed during or after sending a request."""
+
+
 class _ServiceReplyError(ValueError):
     """The authenticated service answered, but could not complete the request."""
+
+
+def validate_snapshot(data):
+    """Check all values used by tables, selection and write dialogs, including legacy rows."""
+    def number(value, minimum=1, maximum=2**63 - 1):
+        return type(value) is int and minimum <= value <= maximum
+
+    def port(value):
+        return number(value, maximum=65535)
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def items(values, valid):
+        return isinstance(values, list) and all(valid(value) for value in values)
+
+    def inbound(row):
+        return (isinstance(row, dict) and port(row.get("port")) and text(row.get("protocol"))
+                and ("id" not in row or number(row["id"]))
+                and ("node_id" not in row or number(row["node_id"], minimum=0))
+                and all(isinstance(row.get(key, ""), str) for key in ("node", "remark", "tag"))
+                and isinstance(row.get("enabled"), bool) and isinstance(row.get("compatible", False), bool)
+                and items(row.get("clients"), text))
+
+    def client(row):
+        return (isinstance(row, dict) and text(row.get("name")) and items(row.get("ports"), port)
+                and ("id" not in row or number(row["id"])) and items(row.get("inbound_ids", []), number))
+
+    def mapping(row):
+        return isinstance(row, dict) and port(row.get("port")) and row.get("protocol") in ("tcp", "udp")
+
+    if not (isinstance(data, dict) and items(data.get("clients"), client)
+            and items(data.get("inbounds"), inbound) and items(data.get("ports"), mapping)):
+        raise _ServiceReplyError(tr(
+            "VPS вернул неполный или некорректный список подключений. Обновите данные или подключитесь снова.",
+            "The VPS returned an incomplete or invalid inventory. Refresh the lists or reconnect."
+        ))
 
 
 def _socket_request(connection, key, request):
@@ -112,39 +165,45 @@ def _socket_request(connection, key, request):
                 "The management service could not verify this VPS profile."
             )) from None
         if request is None:
-            return  # Verify the existing socket before updating an outdated installation.
+            return  # Verify the existing socket without sending a management request.
         envelope = {"request": request, "proof": desktop_proof(key, nonce, request)}
-        connection.sendall(json.dumps(envelope, ensure_ascii=True).encode("ascii") + b"\n")
+        encoded = json.dumps(envelope, ensure_ascii=True).encode("ascii") + b"\n"
         try:
+            connection.sendall(encoded)
             reply = json.loads(response.readline())
-        except (ValueError, RecursionError):
-            raise _ConnectionLost(tr(
+        except (OSError, ValueError, RecursionError):
+            raise _LostReply(tr(
                 "VPS не подтвердил результат операции. Проверьте состояние перед повтором.",
                 "The VPS did not confirm the result. Check its state before retrying."
             )) from None
     if isinstance(reply, dict) and reply.get("ok") is False:
+        if request["action"] == "snapshot":
+            raise _ServiceReplyError(tr(
+                "Служба управления отклонила запрос списков. Обновите данные или подключитесь снова.",
+                "The management service rejected the inventory request. Refresh the lists or reconnect."
+            ))
         message = reply.get("error")
         reason = message if isinstance(message, str) and message else tr(
             "Серверная операция завершилась ошибкой.",
             "The server operation failed."
         )
+        # The existing protocol sends localized text for both rejection and failed read-back.
+        # Random-port recovery can append the selected port and routing choice.
+        if reason.startswith(("Не удалось подтвердить результат.", "Could not confirm the result.",
+                              "Не удалось подтвердить создание Trojan.", "Could not confirm that the Trojan inbound was created.")):
+            raise UnconfirmedResult(reason)
         raise _ServiceReplyError(reason)
     if not isinstance(reply, dict) or reply.get("ok") is not True:
-        raise _ConnectionLost(tr(
+        raise _LostReply(tr(
             "Некорректный ответ службы управления VPS.",
             "Invalid response from the VPS management service."
         ))
-    if not isinstance(reply.get("result"), dict):
-        raise _ServiceReplyError(tr(
+    if request["action"] == "snapshot":
+        validate_snapshot(reply.get("result"))
+    elif not isinstance(reply.get("result"), dict):
+        raise UnconfirmedResult(tr(
             "VPS вернул неполный результат операции.",
             "The VPS returned an incomplete operation result."
-        ))
-    if request["action"] == "snapshot" and not all(
-        isinstance(reply["result"].get(field), list) for field in ("inbounds", "clients", "ports")
-    ):
-        raise _ServiceReplyError(tr(
-            "VPS вернул неполный список подключений.",
-            "The VPS returned an incomplete list of connections."
         ))
     return reply["result"]
 
@@ -322,11 +381,18 @@ class DesktopBackend:
         for path in sorted(self.store.glob("*.state"), key=lambda p: p.stem.casefold()):
             try:
                 state = self.profile(path.stem)
-                rows.append({"alias": path.stem, "host": state["host"], "verified": state.get("verified") is True,
-                             "description": state.get("description", "")})
+                if not isinstance(state.get("host"), str):
+                    raise ValueError
+                host = profiles.normalize_ip(state["host"])
+                description = profiles.normalize_description(state.get("description", ""))
+                rows.append({"alias": path.stem, "host": host, "verified": state.get("verified") is True,
+                             "description": description})
                 states[path.stem] = state
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                rows.append({"alias": path.stem, "host": "", "verified": False, "error": str(exc)})
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                rows.append({"alias": path.stem, "host": "", "verified": False, "error": tr(
+                    "Проверьте файл профиля и доступ к сохранённым данным.",
+                    "Check the profile file and access to saved credentials."
+                )})
         return rows, states
 
     def profiles(self):
@@ -551,16 +617,18 @@ class DesktopBackend:
         proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
         with openssh.ssh_deadline(proc, 35, keep_alive=True):
             status = next((line.split() for line in proc.stdout if line.startswith(b"SETUPVPS-DESKTOP")), [])
-        if (len(status) != 4 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
-                or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")):
+        if (len(status) != 5 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
+                or status[2] not in (b"current", b"stale") or status[3] not in (b"socket", b"missing")
+                or not re.fullmatch(rb"[0-9a-f]{64}", status[4])):
             raise ValueError(tr(
                 "VPS не подтвердил пользователя, установку и состояние серверных утилит.",
                 "The VPS could not verify the user, installation and server tool status."
             ))
-        if status[2:] != [b"current", b"socket"]:
-            if status[3] == b"socket":
-                session.request()  # An existing service must prove its identity before any update.
-            self._update_tools(session, ssh, assets, progress)
+        missing_socket = status[3] == b"missing"
+        if status[2] == b"stale" or missing_socket:
+            if not missing_socket:
+                session.request()  # Require proof without sending any management request.
+            self._update_tools(session, ssh, assets, progress, status[4].decode("ascii"), missing_socket)
         progress(tr("Получение подключений, клиентов и портов…", "Retrieving inbounds, clients and ports…"))
         try:
             snapshot = session.request("snapshot")
@@ -573,7 +641,7 @@ class DesktopBackend:
             snapshot = session.request("snapshot")
         return snapshot
 
-    def _update_tools(self, session, ssh, assets, progress):
+    def _update_tools(self, session, ssh, assets, progress, observed, missing_socket):
         state = session.state
         alias = state["alias"]
         with profiles.alias_lock(self.store, alias), RunLog(self.store, alias, progress=progress) as log:
@@ -592,6 +660,7 @@ class DesktopBackend:
                 ).format(alias=alias))
                 with log.ssh_stderr() as errors:
                     installer.send_tool_update(ssh, state, assets, log, errors,
+                                               observed=observed, install_socket=missing_socket,
                                                spawn=lambda *args, **kw: session.spawn("update", *args, **kw))
             except Exception as exc:
                 log.failed(exc)

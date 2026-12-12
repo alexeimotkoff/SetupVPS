@@ -325,6 +325,50 @@ class SshRebootTests(unittest.TestCase):
         self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
         self.assertNotIn("os_reboot_from", self.state)
 
+    def test_lost_reboot_ack_and_ready_event_resume_with_one_os_upgrade(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+            record = Path(folder) / "update"
+            stack.enter_context(patch.dict("os.environ"))
+            stack.enter_context(patch.object(provision, "SYSTEM_UPDATE_RECORD", record))
+            boot = stack.enter_context(patch.object(provision, "boot_id", return_value=OLD_BOOT))
+            for name in ("apt_daily_session", "protect_package_firewall"):
+                stack.enter_context(patch.object(provision, name, side_effect=contextlib.nullcontext))
+            for name in ("update_apt_indexes", "check_boot_space", "order_firewall_boot"):
+                stack.enter_context(patch.object(provision, name))
+            upgrade = stack.enter_context(patch.object(provision, "change_packages"))
+            events = []
+            stack.enter_context(patch.object(provision, "event", side_effect=lambda **e: events.append(e)))
+
+            def prepare(installation=INSTALLATION):
+                return provision.prepare_system(installation, "amd64", speedtest=False)
+
+            before = self.state.copy()
+            saved = []
+            profiles.save_state.side_effect = lambda path, state: saved.append(json.loads(json.dumps(state)))
+
+            def lose_ack(data):
+                if data == b"REBOOT OK\n":
+                    self.assertEqual(saved[-1]["os_reboot_from"], OLD_BOOT)
+                    raise BrokenPipeError
+
+            self.assertEqual(prepare(), OLD_BOOT)
+            self.session.stdin.write.side_effect = lose_ack
+            with self.assertRaises(ValueError):
+                self.provision([{"reboot": OLD_BOOT}], 255)
+            self.state = saved[-1].copy()
+            self.assertEqual(record.read_text().splitlines(), [INSTALLATION, OLD_BOOT])
+            self.assertEqual(prepare(), OLD_BOOT)
+            boot.return_value = NEW_BOOT
+            with self.assertRaises(ValueError):
+                prepare("another-installation")
+            self.assertIsNone(prepare())
+            self.assertEqual(events.pop(), {"system_ready": NEW_BOOT})  # lost before delivery
+            self.assertNotIn("os_update_boot", self.state)
+            self.assertIsNone(prepare())
+            self.provision([events.pop(), {"applied": True}], 0, expect_new_boot=OLD_BOOT)
+            self.assertEqual(saved[-1], dict(before, os_update_boot=NEW_BOOT))
+            self.assertEqual(upgrade.call_count, 1)
+
     def test_unannounced_disconnect_and_remote_command_failure_are_errors(self):
         for events, code in (([], 255), ([], 4294967295), ([{"reboot": OLD_BOOT}], 1)):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, f"SSH завершился с кодом {code}"):

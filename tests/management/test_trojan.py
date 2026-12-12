@@ -10,6 +10,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from setupvps.server import provision
@@ -68,6 +69,40 @@ def disable_in_database(stored, expected, owner):
 
 
 class TrojanRoutingTests(unittest.TestCase):
+    def test_xray_template_route_uses_the_most_recent_applicable_change(self):
+        for version, path in (("1.1.9", "panel/xray/"), ("v3.2.99", "panel/xray/"),
+                              ("3.3.0", "panel/api/xray/"), ("3.3.1", "panel/api/xray/"),
+                              ("3.10.0", "panel/api/xray/"), (None, "panel/api/xray/")):
+            with self.subTest(version=version):
+                panel = Mock(version=version)
+                panel.request.return_value = {"xraySetting": default_template()}
+                self.assertEqual(trojan.panel_template(panel), default_template())
+                panel.request.assert_called_once_with(path, {})
+
+    def test_xray_template_uses_the_current_route_first_and_old_route_only_on_404(self):
+        template = default_template()
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                panel = Mock()
+                replies = [json.dumps({"xraySetting": template})]
+                if missing:
+                    replies.insert(0, HTTPError("local", 404, "missing", {}, None))
+                panel.request.side_effect = replies
+                self.assertEqual(trojan.panel_template(panel), template)
+                expected = [("panel/api/xray/", {})]
+                if missing:
+                    expected.append(("panel/xray/", {}))
+                self.assertEqual([c.args for c in panel.request.call_args_list], expected)
+
+    def test_xray_read_does_not_hide_rejections_or_transport_failures(self):
+        for failure in (HTTPError("local", 403, "denied", {}, None), HTTPError("local", 500, "error", {}, None),
+                        TimeoutError("no response"), RuntimeError("rejected")):
+            panel = Mock()
+            panel.request.side_effect = failure
+            with self.assertRaises(type(failure)):
+                trojan.panel_template(panel)
+            panel.request.assert_called_once_with("panel/api/xray/", {})
+
     def test_install_only_configures_the_access_log(self):
         original = default_template()
         panel = Mock()
@@ -516,6 +551,17 @@ class ConnectionTests(unittest.TestCase):
             trojan.main(["create", "31567", "--routes", "ru-route"])
             self.assertEqual(create.call_args.args[0], 31567)
             self.assertTrue(create.call_args.kwargs["allow_resume"])
+
+    def test_unknown_inbound_list_shape_stops_before_port_selection_or_creation(self):
+        panel, server, stack = Mock(), Mock(), Mock()
+        stack.config.return_value = set()
+        panel.request.side_effect = lambda path, body=None: None if path.endswith("/list/slim") else {"xraySetting": {}}
+        server.listening.return_value = False
+        with self.assertRaises(trojan.OperatorError):
+            trojan.random_trojan_port(stack, server, panel, {"ssh": 22, "panel": 2053, "inbound": 443}, [])
+        with self.assertRaises(trojan.OperatorError):
+            trojan.create(32145, self.owner, panel, server, self.fail, routes="none")
+        self.assertFalse(server.mock_calls)
 
     def test_implicit_create_cannot_resume_if_an_owned_inbound_appears_after_preflight(self):
         panel, server, publish = Mock(), Mock(spec=trojan.Server), Mock()

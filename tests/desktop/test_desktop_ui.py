@@ -140,7 +140,7 @@ class OfflineBackend:
 
 
 @unittest.skipUnless(QT_AVAILABLE, "Для проверки интерфейса требуется PySide6")
-class DesktopUiTests(unittest.TestCase):
+class DesktopUiCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -206,6 +206,8 @@ class DesktopUiTests(unittest.TestCase):
         self.until(lambda: self.window.job is None)
         self.assertEqual(self.backend.network, [("demo", "snapshot", {})])
 
+
+class DesktopUiTests(DesktopUiCase):
     @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
     def test_slow_keyring_keeps_startup_and_refresh_responsive_and_selection_offline(self):
         from setupvps import profiles

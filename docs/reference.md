@@ -149,7 +149,17 @@ For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stay
 
 ## Update the server tools
 
-On the same PC, open PowerShell in the folder for the desired SetupVPS version. Supply the alias of a completed installation.
+When you connect to a VPS with 3x-ui, the desktop compares the SetupVPS tools with its bundled copy. It automatically installs that copy if the files differ. Matching files stay in place. The update leaves Docker, 3x-ui, Xray, PostgreSQL, OS packages and the panel configuration alone. The containers keep running. SSH-only profiles skip this step.
+
+For operations that differ across panel releases, the tools read the installed 3x-ui version and compare the numbers. Each operation uses the most recent behavior introduced at or before that version. For example, 3.3.1 uses the Xray settings route introduced in 3.3.0. Versions below the first known release use its behavior. Versions above the last change use the latest behavior, as does a missing or unreadable version.
+
+An unlisted version never blocks a command. The tools still check actual replies and record identities before making changes. SetupVPS tries Compose commands in order using read-only checks. It never repeats a write just to try a different API or command.
+
+SetupVPS verifies the management socket if present and restores it if missing. It rechecks the files under the installation lock and tests the new tools on the VPS before switching. If another update intervenes, reconnect to check again. If the VPS has extra tool modules, SetupVPS preserves them and asks you to update the desktop.
+
+Keep all administrator PCs on the same current SetupVPS release. Each PC supplies its own copy. File hashes show differences only, so an older desktop can replace newer tools.
+
+For manual maintenance, open PowerShell on the same PC in the folder for the desired SetupVPS version. Supply the alias of a completed installation.
 
 ```powershell
 .\setup.cmd --update-tools --alias my-vps
@@ -262,7 +272,7 @@ Type `exit` to return from the root shell to the regular user. A second `exit` c
 
 Base setup opens only the managed SSH port. Selecting 3x-ui adds the following components and checks.
 
-- The wizard selects Docker Engine **28.0.0+**, Buildx and a compatible Compose. It prefers `docker compose` and also supports standalone `docker-compose` version 2 or later. Packages come from the distribution or Docker's signed repository for the same OS release. The chosen command is recorded in the log. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+- The wizard selects Docker Engine **28.0.0+**, Buildx and a compatible Compose. It tries `docker compose` first, then standalone `docker-compose`. It checks whether each command can read the project and query the running engine. Packages come from the distribution or Docker's signed repository for the same OS release. The chosen command is recorded in the log. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 - The Ubuntu 20.04 `focal` archive includes Docker CE **28.1.1**. [Docker Focal archive](https://download.docker.com/linux/ubuntu/dists/focal/pool/stable/amd64/) · [Supported Ubuntu versions](https://docs.docker.com/engine/install/ubuntu/)
 - If a Docker layer download stalls for three minutes or the build fails with a network error, the wizard waits one minute and retries. The second attempt allows ten minutes for a stalled layer. Queued layers may wait longer while others download. Compilation and export allow 15 minutes since the last BuildKit message.
 - If the PostgreSQL image is missing, Compose first tries the configured source for up to ten minutes. After a network failure the wizard waits 60 seconds and allows one hour for a second download. For an official PostgreSQL tag it resolves the manifest digest from Docker Hub and checks that `dockerhub.timeweb.cloud` serves it. Docker pulls by that digest and assigns the Compose tag after verifying the download. If the manifest is unavailable or the image uses a custom repository, the retry uses the configured source. The wizard then starts the container once.
