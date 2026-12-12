@@ -111,6 +111,79 @@ class ToolUpdateTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertFalse((self.root / "root/3x-ui").exists())
 
+    def probe(self):
+        from setupvps.desktop.backend import tool_probe_args
+
+        args = tool_probe_args("fixture", self.new, system_root=str(self.root))
+        result = subprocess.check_output([sys.executable, *args[1:]], text=True).split()
+        self.assertRegex(result[-1], r"^[0-9a-f]{64}$")
+        return result[-1]
+
+    def test_automatic_sync_leaves_the_running_stack_and_socket_alone(self):
+        files = ("root/3x-ui/compose.yaml", "root/3x-ui/.env", "root/3x-ui/security/ports/published",
+                 "var/lib/setup-vps/ports.json", "var/lib/setup-vps/vps-port-transaction.json",
+                 "var/lib/setup-vps/desktop-access.key", "etc/systemd/system/setup-vps-desktop.socket")
+        for name in files:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"existing settings\n")
+        with patch.object(provision, "event"), patch.object(provision, "command", side_effect=AssertionError):
+            provision.update_tool_files(self.new, system_root=self.root, observed=self.probe())
+            self.assertEqual(self.command_output(), "new new")
+            self.new = self.sources("next")
+            provision.update_tool_files(self.new, system_root=self.root, observed=self.probe())
+            self.assertEqual(self.command_output(), "next next")
+        for name in files:
+            self.assertEqual((self.root / name).read_bytes(), b"existing settings\n")
+
+    def test_automatic_sync_cannot_replace_a_bundle_changed_since_probe(self):
+        with patch.object(provision, "event"):
+            self.apply()
+            observed = self.probe()
+            provision.update_tool_files(self.sources("future"), system_root=self.root)
+            before = {p: p.read_bytes() for p in self.lib.rglob("*") if p.is_file()}
+            with self.assertRaises(ValueError):
+                provision.update_tool_files(self.new, system_root=self.root, observed=observed)
+            self.assertEqual({p: p.read_bytes() for p in self.lib.rglob("*") if p.is_file()}, before)
+            self.apply()  # Explicit maintenance still activates the requested tools.
+            self.assertEqual(self.command_output(), "new new")
+
+    def test_socket_appearing_after_probe_cannot_be_reconfigured_without_proof(self):
+        observed = self.probe()
+        endpoint = self.root / provision.DESKTOP_SOCKET.lstrip("/")
+        endpoint.parent.mkdir()
+        endpoint.touch()
+        with patch.object(provision, "event"), patch.object(provision, "install_desktop_access") as install:
+            with self.assertRaises(ValueError):
+                provision.update_tool_files(self.new, system_root=self.root, observed=observed,
+                                            desktop_access=("operator", "37" * 32))
+            install.assert_not_called()
+        self.assertFalse((self.lib / ".tools-current").exists())
+        self.assertEqual(self.command_output(), "old old")
+
+    def test_automatic_sync_cannot_drop_an_unknown_active_module(self):
+        with patch.object(provision, "event"):
+            self.apply()
+            pointer = self.lib / ".tools-current"
+            previous = pointer.read_bytes()
+            (self.lib / pointer.read_text().strip() / "extra.py").write_bytes(b"pass\n")
+            self.new = self.sources("other")
+            with self.assertRaises(ValueError):
+                provision.update_tool_files(self.new, system_root=self.root, observed=self.probe())
+            self.assertEqual(pointer.read_bytes(), previous)
+            self.assertEqual(self.command_output(), "new new")
+
+    def test_import_failure_in_candidate_keeps_working_commands_and_pointer(self):
+        with patch.object(provision, "event"):
+            self.apply()
+            pointer = self.lib / ".tools-current"
+            previous = pointer.read_bytes()
+            self.new["vps_desktop.py"] = "import missing_setupvps_dependency\n"
+            with self.assertRaises(ValueError):
+                provision.update_tool_files(self.new, system_root=self.root, observed=self.probe())
+            self.assertEqual(pointer.read_bytes(), previous)
+            self.assertEqual(self.command_output("vps_desktop.py"), "new new")
+
     def test_interrupted_first_migration_keeps_old_tools_and_retry_completes(self):
         real_atomic = provision.atomic
 

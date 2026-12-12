@@ -3,7 +3,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
 from setupvps.server import vps_delete
@@ -253,6 +253,16 @@ class DesktopDeletions(unittest.TestCase):
         self.assertTrue(self.owner.is_file())
         self.assertIn("24443/tcp", self.stack.allowed)
         self.assertEqual(self.panel.posts, [("panel/api/clients/del/work%2B%23", {}), ("panel/api/clients/del/spare", {})])
+
+    def test_legacy_options_cannot_make_a_remote_inbound_look_local(self):
+        row = dict(self.panel.inbounds[0])
+        del row["enable"]
+        details = dict(row, nodeId=42, enable=True)
+        read = Mock(side_effect=[[row], [details]])
+        with self.assertRaises(vps_delete.OperatorError):
+            vps_delete.selected(read, vps_delete.INBOUND, TARGET, None)
+        self.assertEqual([c.args for c in read.call_args_list],
+                         [("panel/api/inbounds/options",), ("panel/api/inbounds/list/slim",)])
 
     def test_stale_selection_and_incomplete_fields_never_write(self):
         for changes in ({"inbound_id": 6}, {"port": 24444}, {"protocol": "vless"}, {"remark": ""},

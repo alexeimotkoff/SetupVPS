@@ -1,4 +1,4 @@
-"""One disposable, local-only 3x-ui contract check. Run from the repository root."""
+"""Exercise the same management tools against current and earlier 3x-ui APIs."""
 
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from setupvps.server import provision, vps_client, vps_ports
+from setupvps.server import provision, provision_3xui, vps_client, vps_desktop, vps_ports, vps_trojan
 from setupvps.server.panel_api import Panel, check_panel_token
 
 
@@ -21,34 +21,38 @@ def check(condition, message):
 class TestStack(vps_ports.Stack):
     """Keep the live SQL and container identity checks, isolate the Compose project."""
 
-    def __init__(self):
+    def __init__(self, version, revision):
         self.name = "setupvps-test-" + secrets.token_hex(8)
-        self.env = dict(os.environ, DB_SECRET=secrets.token_hex(24), PANEL_VERSION=provision.VERSION)
+        self.version = version
+        self.revision = revision
+        self.env = dict(os.environ, DB_SECRET=secrets.token_hex(24), PANEL_VERSION=version)
         for key in ("DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"):
             self.env.pop(key, None)
         self.env["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+        super().__init__(Path(__file__).parent, self.run)
 
     def run(self, args, timeout=30, data=None):
         result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, env=self.env, check=True)
         return result.stdout.decode().strip()
 
     def compose(self, *args, **kwargs):
-        return self.run(["docker", "compose", "--env-file", "/dev/null", "-p", self.name,
+        return self.run([*self.cli, "--env-file", "/dev/null", "-p", self.name,
                          "-f", str(Path(__file__).with_suffix(".yaml")), *args], **kwargs)
 
     def start(self):
         self.compose("pull", timeout=180)
         revision = self.run(["docker", "image", "inspect", "--format",
                              '{{index .Config.Labels "org.opencontainers.image.revision"}}',
-                             "ghcr.io/mhsanaei/3x-ui:" + provision.VERSION])
-        check(revision == provision.COMMIT, "Unexpected upstream image revision")
+                             "ghcr.io/mhsanaei/3x-ui:" + self.version])
+        check(revision == self.revision, "Unexpected upstream image revision")
         self.compose("up", "--wait", "--wait-timeout", "65", "postgres", timeout=80)
         password = secrets.token_hex(24)
         self.compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "/bin/sh", "3xui", "-c",
                      'read -r pw && exec /app/x-ui setting -username operator -password "$pw" '
                      '-port 2053 -webBasePath /test/ -listenIP 0.0.0.0', data=(password + "\n").encode())
         self.compose("up", "-d", "3xui")
-        check(self.compose("exec", "-T", "3xui", "/app/x-ui", "-v") == provision.VERSION, "Wrong 3x-ui version")
+        detected = self.panel_version()
+        check(detected == self.version, "Wrong 3x-ui version")
         endpoint = self.compose("port", "3xui", "2053")
         check(endpoint.startswith("127.0.0.1:"), "Unexpected panel binding")
         port = int(endpoint.split(":")[1])
@@ -61,7 +65,7 @@ class TestStack(vps_ports.Stack):
                 time.sleep(1)
         else:
             raise TimeoutError("Panel startup")
-        return Panel("http://" + endpoint + "/test/", "operator", password)
+        return Panel("http://" + endpoint + "/test/", "operator", password, version=detected)
 
 
 def verify_assignments(ids, expected):
@@ -73,7 +77,12 @@ def contract(stack, panel):
     pins = vps_client.ClientAttachPins(stack)
     version = pins.sql("SHOW server_version_num;")
     check(int(version) // 10000 == 16, "Wrong PostgreSQL version")
-    print(f"Authenticated to 3x-ui {provision.VERSION}, PostgreSQL 16.{int(version) % 10000}", flush=True)
+    print(f"Authenticated to 3x-ui {stack.version}, PostgreSQL 16.{int(version) % 10000}", flush=True)
+    postgres = stack.database()
+    generation = pins.generation()
+    check(stack.settings({"panel": 2053}).strip("/") == "test", "Unexpected panel settings")
+    check(vps_client.inventory(panel) == ([], []), "Unexpected initial inventory")
+    check(isinstance(vps_trojan.panel_template(panel), dict), "Invalid Xray template")
     for port in (29101, 29102):
         panel.request("panel/api/inbounds/add", {
             "protocol": "trojan", "tag": f"test-{port}", "enable": True, "port": port,
@@ -120,6 +129,15 @@ def contract(stack, panel):
         """, id=original["id"]))
 
     verify_assignments(assignments(), ids)
+    snapshot = vps_desktop.inventory(panel, [])
+    check(len(snapshot["clients"]) == 1, "Unexpected desktop client count")
+    verify_assignments(snapshot["clients"][0]["inbound_ids"], ids)
+    # The same panel must remain usable when the optional version command fails.
+    panel.version = None
+    check(vps_desktop.inventory(panel, []) == snapshot, "Versionless inventory changed")
+    check(isinstance(vps_trojan.panel_template(panel), dict), "Versionless template read failed")
+    stack.database(postgres)
+    check(pins.generation() == generation, "3x-ui container changed during management")
     check(pins.sql("SELECT count(*) FROM setup_vps.client_attach_pins;") == "0", "Unreleased pin")
     pins.sql("""
         DELETE FROM public.client_inbounds WHERE client_id = :'id'::bigint AND inbound_id = :'second'::bigint;
@@ -134,18 +152,25 @@ def contract(stack, panel):
         raise AssertionError("Missing assignment went undetected")
 
 
-def main():
-    stack = TestStack()
+def run_contract(version, revision):
+    print(f"Checking 3x-ui {version}", flush=True)
     try:
+        stack = TestStack(version, revision)
         stack.run(["docker", "info", "--format", "{{.ServerVersion}}"])
-        stack.compose("version")
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         sys.exit("Integration unavailable. Local Docker and Compose v2 are required.")
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         contract(stack, stack.start())
     finally:
         stack.compose("down", "--volumes", "--remove-orphans", "--timeout", "3", timeout=45)
+
+
+def main():
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    run_contract(provision.VERSION, provision.COMMIT)
+    run_contract(provision_3xui.PREVIOUS_IMAGE.rsplit(":", 1)[1], provision_3xui.PREVIOUS_COMMIT)
+    # Older template route and inbound options without the enable flag.
+    run_contract("3.1.0", "867a145979be5724becaedfea39543c30cf67d27")
 
 
 if __name__ == "__main__":

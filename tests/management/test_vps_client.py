@@ -14,6 +14,25 @@ from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
 from setupvps.server import vps_client as cli
+from setupvps.server import vps_state
+
+
+class VersionSelection(unittest.TestCase):
+    def test_numeric_floor_and_both_ends_of_the_known_range(self):
+        variants = {(3, 10, 0): "new", (2, 0, 0): "first", (3, 3, 0): "middle"}
+        cases = {
+            "1.1.9": "first", "2": "first", "3.2.99": "first", "3.3.0": "middle",
+            "3.3.1": "middle", "3.9.9": "middle", " v3.10.0 ": "new", "99.1": "new",
+            "v3.3.1+build.2": "middle", "3.3.1-custom": "middle",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(vps_state.for_version(value, variants), expected)
+
+    def test_no_readable_number_uses_the_latest_known_behavior(self):
+        for value in (None, "", "unknown", "broken.3.2.1", "3.a.5", "1" * 5000):
+            with self.subTest(value=str(value)[:20]):
+                self.assertEqual(vps_state.for_version(value, {(3, 5, 0): "new", (3, 1, 0): "old"}), "new")
 
 
 def inbound(key, protocol, port, **fields):
@@ -22,6 +41,8 @@ def inbound(key, protocol, port, **fields):
 
 class PanelFixture:
     """The 3.11 list response is flat; get returns {client, inboundIds}."""
+
+    version = None
 
     def __init__(self):
         self.inbounds = [inbound(5, "trojan", 24443), inbound(9, "vless", 25443)]
@@ -101,6 +122,72 @@ class ClientCommands(unittest.TestCase):
     def run_cli(self, action, name=None, ports=None, answers=()):
         with redirect_stdout(self.output), patch("builtins.input", side_effect=answers):
             return cli.run(self.panel, "192.0.2.10", action, name, ports, pins=self.pins)
+
+    def test_current_or_unknown_panel_uses_options_directly(self):
+        for version in (None, "future", "3.5.0", "v3.10.2", "99.0.0"):
+            self.panel.version = version
+            with patch.object(self.panel, "request", wraps=self.panel.request) as request:
+                self.assertEqual(cli.inventory(self.panel), (self.panel.inbounds, []))
+                requests = [call.args[0] for call in request.call_args_list]
+                self.assertEqual(requests, ["panel/api/inbounds/options", "panel/api/clients/list"])
+
+    def test_older_panel_reads_enabled_state_and_node_directly_from_slim_list(self):
+        for version in ("1.1.9", "3.3.1", "3.4.99"):
+            panel = Mock(version=version)
+            entry = dict(id=9, protocol="trojan", tag="remote", port=24443, remark="test", enable=False,
+                         nodeId=7, settings={"password": "private"}, streamSettings={"network": "tcp"})
+            panel.request.side_effect = [[entry], []]
+            with self.subTest(version=version):
+                rows, _ = cli.inventory(panel)
+                self.assertEqual([call.args for call in panel.request.call_args_list],
+                                 [("panel/api/inbounds/list/slim",), ("panel/api/clients/list",)])
+                self.assertEqual(rows[0]["nodeId"], 7)
+                self.assertFalse(cli.compatible(rows[0]))
+                self.assertNotIn("private", repr(rows))
+
+    def test_older_options_use_slim_rows_without_exposing_nested_settings(self):
+        first = dict(id=5, protocol="trojan", tag="local", port=24443, remark="local")
+        second = dict(id=9, protocol="shadowsocks", tag="remote", port=25443, remark="remote")
+        slim = [dict(second, enable=True, nodeId=4, settings={"method": "2022-blake3-aes-128-gcm",
+                                                             "password": "private"}),
+                dict(first, enable=False, streamSettings={"network": "tcp"})]
+        panel = Mock(version=None)
+        panel.request.side_effect = [[first, second], slim, []]
+        rows, clients = cli.inventory(panel)
+        self.assertEqual([call.args for call in panel.request.call_args_list], [
+            ("panel/api/inbounds/options",), ("panel/api/inbounds/list/slim",), ("panel/api/clients/list",)])
+        self.assertFalse(cli.compatible(rows[0]))
+        self.assertEqual(rows[1]["nodeId"], 4)
+        self.assertEqual(cli.ss_key_size(rows[1]), 16)
+        self.assertNotIn("private", repr(rows))
+        self.assertFalse(clients)
+
+    def test_unreliable_legacy_status_never_enables_or_creates_a_client(self):
+        old = dict(id=5, protocol="trojan", tag="local", port=24443)
+        complete = dict(old, enable=True)
+        for detail in ([], [old], [dict(old, enable="false")], [dict(old, port=24444, enable=True)],
+                       [complete, complete], [complete, dict(complete, id=6)], [{"enable": True}]):
+            with self.subTest(detail=detail), patch.object(self.panel, "request", side_effect=[[old], detail]) as read:
+                with self.assertRaises(cli.OperatorError):
+                    self.run_cli("add", "phone")
+                self.assertTrue(all(len(item.args) == 1 for item in read.call_args_list))
+
+    def test_unknown_panel_list_shape_cannot_be_taken_as_an_empty_inventory(self):
+        panel = Mock(version=None)
+        panel.request.side_effect = [[{"id": []}], []]
+        with self.assertRaises(cli.OperatorError):
+            cli.inventory(panel)
+        for endpoint in ("panel/api/inbounds/options", "panel/api/clients/list"):
+            for malformed in (None, {}, False):
+                native = self.panel.request
+
+                def request(path, body=None):
+                    return malformed if path == endpoint else native(path, body)
+
+                with self.subTest(endpoint=endpoint, body=malformed), patch.object(self.panel, "request", request):
+                    with self.assertRaises(cli.OperatorError):
+                        cli.inventory(self.panel)
+                    self.assertFalse(self.panel.posts)
 
     def test_add_selects_manual_mixed_inbounds_and_unique_name(self):
         self.panel.records["PHONE"] = ({"email": "PHONE", "id": 1, "enable": False}, [])
@@ -296,6 +383,7 @@ class ClientCommands(unittest.TestCase):
             ctx.enter_context(patch.dict(sys.modules, fcntl=Mock(LOCK_EX=2, LOCK_NB=4)))
             stack = ctx.enter_context(patch.object(cli, "Stack"))
             stack.return_value.settings.return_value = "/local/"
+            stack.return_value.panel_version.return_value = "3.3.1"
             ctx.enter_context(patch.object(cli.getpass, "getpass", return_value="fixture-password"))
             panel = ctx.enter_context(patch.object(cli, "Panel", return_value=self.panel))
             ctx.enter_context(patch.object(cli, "ClientAttachPins", return_value=self.pins))
@@ -304,7 +392,7 @@ class ClientCommands(unittest.TestCase):
             cli.main(["attach", "phone", "--ports", "25443"])
             cli.main(["show", "24443", "phone"])
             self.assertEqual(self.panel.records["phone"][1], [5, 9])
-            panel.assert_called_with("http://127.0.0.1:25555/local/", "fixture", "fixture-password")
+            panel.assert_called_with("http://127.0.0.1:25555/local/", "fixture", "fixture-password", version="3.3.1")
             self.assertNotIn("fixture-password", self.output.getvalue())
 
     def test_collision_during_add_suffixes_without_attaching_to_the_other_client(self):

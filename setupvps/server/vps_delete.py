@@ -12,7 +12,7 @@ if __package__:
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
     from .vps_delete_journal import CLIENT, INBOUND, deletion_ports, owns_marker, reconcile, removed, validate
     from .vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from .vps_state import OperatorError, atomic
+    from .vps_state import OperatorError, atomic, panel_rows
 else:
     import vps_client
     import vps_ports
@@ -20,14 +20,13 @@ else:
     from setup_i18n import ArgumentParser, set_language, system_language, tr
     from vps_delete_journal import CLIENT, INBOUND, deletion_ports, owns_marker, reconcile, removed, validate
     from vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from vps_state import OperatorError, atomic
+    from vps_state import OperatorError, atomic, panel_rows
 
 
 FIELDS = {
     INBOUND: ("inbound_id", "port", "tag", "protocol", "remark", "node_id"),
     CLIENT: ("client_id", "name"),
 }
-OPTIONS = "panel/api/inbounds/options"
 
 
 def inbound_target(row):
@@ -47,16 +46,14 @@ def inbound_deletion_impact(node_id):
               "Closing the port may briefly interrupt active VPN connections.")
 
 
-def rows_for(send, action):
-    rows = send(OPTIONS if action == INBOUND else vps_client.CLIENTS + "list")
-    # Both pinned list endpoints return [] when empty. A malformed reply cannot prove removal.
-    if not isinstance(rows, list):
-        raise ValueError(tr("Некорректный список записей 3x-ui.", "Invalid record list from 3x-ui."))
-    return rows
+def rows_for(send, action, version):
+    if action == INBOUND:
+        return vps_client.inbound_options(send, version)
+    return panel_rows(send(vps_client.CLIENTS + "list"))
 
 
-def selected(send, action, target):
-    rows = rows_for(send, action)
+def selected(send, action, target, version):
+    rows = rows_for(send, action, version)
     if action == CLIENT:
         matches = [r for r in rows if r["id"] == target["client_id"] or r["email"] == target["name"]]
         if not matches:
@@ -117,7 +114,7 @@ def remove(panel, data, pins, action, target):
     generation = pins.generation()
     notes = []
     with panel.connection() as send:
-        present = selected(send, action, target)
+        present = selected(send, action, target, panel.version)
         if not present:
             if removed(pins, action, target):
                 return {}
@@ -134,7 +131,7 @@ def remove(panel, data, pins, action, target):
         atomic(path, json.dumps(pending).encode())
         try:
             protect(pins, "setup_vps_delete_" + token, action, target)
-            if selected(send, action, target):
+            if selected(send, action, target, panel.version):
                 endpoint = (f"panel/api/inbounds/del/{target['inbound_id']}" if action == INBOUND else
                             vps_client.CLIENTS + "del/" + vps_client.client_path(target["name"]))
                 pending["owner"] = action == INBOUND and owns_marker(data, target)
@@ -152,7 +149,7 @@ def remove(panel, data, pins, action, target):
                     pending["sending"] = False
                 if not pending["sending"]:
                     atomic(path, json.dumps(pending).encode())
-            if selected(panel.request, action, target) or not removed(pins, action, target):
+            if selected(panel.request, action, target, panel.version) or not removed(pins, action, target):
                 raise OperatorError(tr(
                     "Удаление не завершено. Обновите список, проверьте оставшиеся привязки и повторите удаление.",
                     "Deletion is incomplete. Refresh the list, check the remaining assignments and retry.",
@@ -185,7 +182,7 @@ def main(argv=None):
         pins = vps_client.ClientAttachPins(stack)
         pins.recover()
         action = INBOUND if args.kind == "inbound" else CLIENT
-        rows = rows_for(panel.request, action)
+        rows = rows_for(panel.request, action, panel.version)
         if not rows:
             raise OperatorError(tr("Список пуст.", "The list is empty."))
         if args.value is None:

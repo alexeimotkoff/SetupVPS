@@ -36,8 +36,12 @@ if 'SETUPVPS-TOOLS-READY' in remote:
     r = sys.stdin.buffer
     r.read(int(r.readline()))
     request = json.loads(r.readline())
+    assert request['observed'] == 'ab' * 32
+    assert ('desktop_access_key' in request) == status.endswith('missing')
     hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in request['tools'].items()}
     print('SETUPVPS ' + json.dumps({'tools_before': dict.fromkeys(hashes)}))
+    if mode == 'unconfirmed-update':
+        sys.exit(1)
     print('SETUPVPS ' + json.dumps({'tools_after': hashes}))
 elif 'SETUPVPS-SSH' in remote:
     if mode == 'base':
@@ -55,19 +59,21 @@ else:
         sys.stdin.buffer.read()
     elif mode != 'no-login':
         marker = '331818cd-213a-412b-b55e-1dc401ef0601' if mode == 'wrong-install' else installation
-        print('SETUPVPS-DESKTOP ' + marker + ' ' + status, flush=True)
+        digest = 'invalid' if mode == 'bad-digest' else 'ab' * 32
+        print('SETUPVPS-DESKTOP ' + marker + ' ' + status + ' ' + digest, flush=True)
         sys.stdin.buffer.read()
 """
 
 
-class DesktopBackendTests(unittest.TestCase):
-    def setUp(self):
-        use_test_keyring(self)
+class DesktopBackendFixture:
+    """Temporary encrypted profiles and a signed loopback service for backend and Qt tests."""
+    def setup_backend(self, case):
+        use_test_keyring(case)
         from setupvps.desktop import backend as desktop_backend
 
         self.module = desktop_backend
         self.folder = tempfile.TemporaryDirectory()
-        self.addCleanup(self.folder.cleanup)
+        case.addCleanup(self.folder.cleanup)
         self.sshdir = Path(self.folder.name) / ".ssh"
         self.store = self.sshdir / "vps-setup"
         self.store.mkdir(parents=True)
@@ -81,7 +87,7 @@ class DesktopBackendTests(unittest.TestCase):
         }
         profiles.save_state(self.store / "demo.state", self.state)
         self.backend = desktop_backend.DesktopBackend(self.sshdir)
-        self.addCleanup(self.backend.close)
+        case.addCleanup(self.backend.close)
 
     @contextmanager
     def transport(self, status="current socket", *, mode="", challenge=True, reply=None, alias="demo"):
@@ -139,6 +145,11 @@ class DesktopBackendTests(unittest.TestCase):
                 self.backend.disconnect(alias)
                 listener.shutdown()
                 thread.join(2)
+
+
+class DesktopBackendTests(DesktopBackendFixture, unittest.TestCase):
+    def setUp(self):
+        self.setup_backend(self)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
     def test_connect_protects_legacy_before_any_ssh_and_keeps_offline_reads_available(self):
@@ -394,20 +405,33 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertEqual([item["request"]["action"] for item in requests], ["snapshot", "snapshot"])
                 self.assertEqual(len(processes), 1)
 
-    def test_explicit_drift_or_missing_socket_upgrades_once_before_snapshot(self):
+    def test_automatic_sync_or_socket_repair_finishes_once_before_inventory(self):
         for status in ("stale socket", "stale missing", "current missing"):
-            with self.subTest(status=status), self.transport(status=status) as (requests, processes, _, _):
+            with self.subTest(status=status), self.transport(status) as (requests, processes, _, _):
                 self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
                 self.assertEqual(len(processes), 2)
-                self.assertIsNotNone(processes[1].poll())
+                self.assertEqual(processes[1].poll(), 0)
                 self.assertIsNone(processes[0].poll())
                 self.assertEqual([e["request"]["action"] for e in requests], ["snapshot"])
                 self.assertTrue(self.backend.is_connected("demo"))
 
+    def test_interrupted_sync_never_sends_management_commands_and_reconnect_can_retry(self):
+        with self.transport("stale socket", mode="unconfirmed-update") as (requests, processes, _, _):
+            with self.assertRaises(ValueError):
+                self.backend.connect("demo", lambda _: None)
+            self.assertEqual(len(processes), 2)
+            self.assertFalse(self.backend.is_connected("demo"))
+            self.assertFalse(requests)
+        with self.transport("stale socket") as (requests, processes, _, _):
+            self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
+            self.assertEqual(len(processes), 2)
+            self.assertEqual([e["request"]["action"] for e in requests], ["snapshot"])
+
     def test_unverified_ssh_or_challenge_never_updates_and_never_receives_secrets(self):
         cases = (("current socket", "no-login", True), ("stale missing", "no-login", True),
                  ("current socket", "", False), ("stale socket", "", False), ("invalid missing", "", True),
-                 ("stale socket", "lost-channel", True), ("stale missing", "wrong-install", True))
+                 ("stale socket", "lost-channel", True), ("stale missing", "wrong-install", True),
+                 ("stale socket", "bad-digest", True))
         for status, mode, valid in cases:
             with self.subTest(status=status, mode=mode), self.transport(status, mode=mode, challenge=valid) as fixture:
                 with self.assertRaises(ValueError):
@@ -419,7 +443,7 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertFalse(self.backend.is_connected("demo"))
 
     def test_management_ssh_must_still_be_alive_to_start_the_privileged_update(self):
-        with self.transport("stale missing") as (requests, processes, _, _):
+        with self.transport("current missing") as (requests, processes, _, _):
             def progress(text):
                 if "Обновление серверных утилит" in text and processes[0].poll() is None:
                     processes[0].kill()
@@ -454,7 +478,7 @@ class DesktopBackendTests(unittest.TestCase):
         signal = self.store / "handshake"
         for mode, expected in (("stall-login", 1), ("stall-update", 2)):
             signal.unlink(missing_ok=True)
-            with self.subTest(mode=mode), self.transport("stale missing", mode=mode) as fixture, \
+            with self.subTest(mode=mode), self.transport("current missing", mode=mode) as fixture, \
                     ThreadPoolExecutor(1) as worker:
                 pending = worker.submit(self.backend.connect, "demo", lambda _: None)
                 limit = monotonic() + 4
@@ -569,7 +593,9 @@ class DesktopBackendTests(unittest.TestCase):
         wanted = {name: assets[name] for name in provision.TOOL_FILES}
         def probe():
             args = self.module.tool_probe_args(self.state["installation"], wanted, system_root=str(root))
-            return subprocess.check_output([sys.executable, *args[1:]], text=True).strip()
+            status, digest = subprocess.check_output([sys.executable, *args[1:]], text=True).strip().rsplit(" ", 1)
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            return status
         prefix = "SETUPVPS-DESKTOP " + self.state["installation"] + " "
         self.assertEqual(probe(), prefix + "current missing")
         lib = root / "usr/local/libexec/setup-vps"
@@ -579,6 +605,9 @@ class DesktopBackendTests(unittest.TestCase):
             provision.update_tool_files(wanted, system_root=root)
         self.assertEqual(probe(), prefix + "current missing")
         active = lib / (lib / ".tools-current").read_text().strip()
+        (active / "extra.py").write_bytes(b"pass\n")
+        self.assertEqual(probe(), prefix + "stale missing")
+        (active / "extra.py").unlink()
         (active / "panel_api.py").write_text("pass\n", encoding="utf8")
         self.assertEqual(probe(), prefix + "stale missing")
         (active / "panel_api.py").write_bytes(wanted["panel_api.py"].encode())
