@@ -43,7 +43,7 @@ def require(condition, label):
         raise AssertionError(label)
 
 
-def console(command, timeout=10):
+def console(command, timeout=10, *, booting=False):
     # Frame responses even while the tty echoes input or the guest is booting.
     token = secrets.token_hex(8)
     query = f"""printf '\\n%s %s\\n' {token} "$( ( {command} ) 2>/dev/null | base64 -w0 )"\n"""
@@ -53,13 +53,18 @@ def console(command, timeout=10):
         channel.connect(str(HOME / "console"))
         data = b""
         while time.monotonic() < deadline:
-            channel.sendall(query.encode())
+            # The serial port can lose the start of a line during boot. A partial
+            # quoted command would leave bash waiting for its closing quote.
+            channel.sendall(f"\necho {token}\n".encode() if booting else query.encode())
             try:
                 while time.monotonic() < deadline:
                     chunk = channel.recv(8192)
                     if not chunk:
                         raise ConnectionError("Guest console closed")
                     data += chunk
+                    if booting and re.search(rb"\n" + token.encode() + rb"\r?\n", data):
+                        booting = False
+                        break
                     match = re.search(rb"\n" + token.encode() + rb" ([A-Za-z0-9+/=]*)\r?\n", data)
                     if match:
                         return base64.b64decode(match[1], validate=True).decode().strip()
@@ -276,16 +281,15 @@ def smoke(distro, port, scenario):
     require(HOME.name.startswith("setupvps-vm-") and pwd.getpwuid(os.getuid()).pw_dir == str(HOME)
             and (HOME / "monitor").is_socket() and not STATE.exists(), "isolated controller")
     release = {"debian": "debian 12", "debian13": "debian 13", "ubuntu": "ubuntu 24.04"}[distro]
-    # Establish a framed reply on the booting tty before sending the OS identity probe.
     try:
-        console(":", timeout=480)
+        system = console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"',
+                         timeout=480, booting=True)
     except TimeoutError:
         boot_log = (HOME / "boot.log").read_bytes().lower()
         for marker in ("linux version", "kernel panic", "out of memory", "wait online", "cloud-init", "login:"):
             if marker.encode() in boot_log:
                 report("Guest boot marker " + marker)
         raise
-    system = console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"')
     require(system == release, "guest release and systemd")
     report(release + " systemd recovery console ready")
     mode("Before bootstrap")
