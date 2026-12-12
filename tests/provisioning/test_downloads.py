@@ -3,6 +3,7 @@ import io
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -234,6 +235,7 @@ class SourcePreflightTests(unittest.TestCase):
                 patch.object(provision, "panel_source"), \
                 patch.object(provision, "urlopen", side_effect=lambda url, **kw: io.BytesIO(
                     package if isinstance(url, str) else b"PK\x03\x04")) as fetch:
+            provision.Speedtest("amd64").preflight_sources()
             provision.preflight_external_sources("amd64")
             self.assertEqual(len(list(Path(tmp).glob("*.deb"))), 1)
             self.assertEqual(next(Path(tmp).glob("*.deb")).read_bytes(), package)
@@ -266,6 +268,7 @@ class SourcePreflightTests(unittest.TestCase):
                         else [response, io.BytesIO(b"PK")])) as fetch, \
                     patch.object(provision, "change_packages") as install:
                 provision.event.reset_mock()
+                provision.Speedtest("arm64").preflight_sources()
                 provision.preflight_external_sources("arm64")
                 warnings = [c.kwargs["speedtest"]["error"] for c in provision.event.call_args_list
                             if "speedtest" in c.kwargs]
@@ -556,6 +559,7 @@ class DownloadRetryTests(unittest.TestCase):
                 raise ConnectionResetError("truncated transfer")
         for first, second, expected in (
                 (busy, io.BytesIO(pkg), None), (BrokenBody(), io.BytesIO(pkg), None),
+                (URLError(socket.gaierror(socket.EAI_AGAIN, "DNS failed")), io.BytesIO(pkg), None),
                 (broken, None, "403"), (URLError(TimeoutError()), busy, "503")):
             with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(provision, "DATA", Path(tmp)), \
@@ -610,7 +614,7 @@ class DownloadRetryTests(unittest.TestCase):
     def test_xray_read_retries_without_cloning_panel_again(self):
         with patch.object(provision, "installed", return_value=True), patch.object(provision, "panel_source") as clone, \
                 patch.object(provision, "urlopen", side_effect=[TimeoutError(), io.BytesIO(b"P")]) as fetch:
-            provision.preflight_external_sources("amd64", speedtest=False)
+            provision.preflight_external_sources("amd64")
         self.assertEqual(fetch.call_count, 2)
         clone.assert_called_once_with()
         self.sleep.assert_called_once_with(60)

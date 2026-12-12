@@ -64,8 +64,10 @@ class ApplicationsTests(unittest.TestCase):
         extra = applications.Application("diagnostics", ("Диагностика", "Diagnostics"))
         with patch.dict(applications.APPLICATIONS, {"diagnostics": extra}), contextlib.redirect_stdout(io.StringIO()):
             for selection, settings, expected in (
-                ("2", [], ["diagnostics"]),
-                ("2,1", ["443", "/fixture/"], ["3x-ui", "diagnostics"]),
+                ("2", [], ["speedtest"]),
+                ("2,1,2", ["443", "/fixture/"], ["3x-ui", "speedtest"]),
+                ("3", [], ["diagnostics"]),
+                ("3,1", ["443", "/fixture/"], ["3x-ui", "diagnostics"]),
             ):
                 with self.subTest(selection=selection):
                     code, install, _, error = self.command(
@@ -73,6 +75,33 @@ class ApplicationsTests(unittest.TestCase):
                     )
                     self.assertEqual(code, 0, error)
                     self.assertEqual(install.call_args.args[0].apps, expected)
+
+    def test_explicit_choices_are_normalized_before_install(self):
+        for flags, expected in (
+            (["--apps", "none"], []),
+            (["--apps", "3x-ui"], ["3x-ui"]),
+            (["--apps", "speedtest,speedtest", "--speedtest"], ["speedtest"]),
+            (["--apps", "speedtest,3x-ui"], ["3x-ui", "speedtest"]),
+            (["--apps", "3x-ui,speedtest"], ["3x-ui", "speedtest"]),
+            (["--apps", "3x-ui", "--speedtest"], ["3x-ui", "speedtest"]),
+            (["--apps", "speedtest", "--apps", "3x-ui"], ["3x-ui", "speedtest"]),
+        ):
+            with self.subTest(flags=flags):
+                code, start, _, error = self.command("203.0.113.10", "--alias", "demo", *flags)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(start.call_args.args[0].apps, expected)
+
+    def test_contradictions_and_invalid_ids_fail_before_access(self):
+        for flags in (["--apps", "none", "--speedtest"], ["--apps", "speedtest", "--no-speedtest"],
+                      ["--no-speedtest", "--speedtest"], ["--speedtest", "--no-speedtest"],
+                      ["--apps", "none", "--apps", "3x-ui"], ["--apps", "unknown", "--apps", "none"],
+                      ["--apps", "speedtest", "--panel-path", "/test/"], ["--apps", "speedtest,"],
+                      ["--apps", "none,speedtest"], ["--apps", "3x-ui,unknown"]):
+            with self.subTest(flags=flags):
+                code, start, _, error = self.command("203.0.113.10", "--alias", "demo", *flags)
+                self.assertEqual(code, 1, error)
+                start.assert_not_called()
+                self.assertFalse((Path.home() / ".ssh").exists())
 
     def test_base_login_details_have_no_panel_or_vpn_forward(self):
         state = {
@@ -141,10 +170,72 @@ class ApplicationsTests(unittest.TestCase):
             ({"verified": True, "apps": []}, (), ()),
             ({"verified": True, "apps": ["3x-ui"], "app_status": {"3x-ui": "installed"}}, ("3x-ui",), ()),
             ({"verified": True, "apps": ["3x-ui"], "app_status": {"3x-ui": "verified"}}, ("3x-ui",), ("3x-ui",)),
+            ({"verified": True, "speedtest": True}, ("3x-ui", "speedtest"), ("3x-ui",)),
+            ({"verified": True, "speedtest": False}, ("3x-ui",), ("3x-ui",)),
+            ({"apps": [], "speedtest": True, "speedtest_status": "pending"}, ("speedtest",), ()),
+            ({"apps": [], "speedtest": True, "speedtest_status": "failed"}, ("speedtest",), ()),
+            ({"apps": ["speedtest"], "app_status": {"speedtest": "verified"}}, ("speedtest",), ("speedtest",)),
+            ({"apps": ["speedtest"], "app_status": {"speedtest": "verified"}, "speedtest_status": "failed"},
+             ("speedtest",), ()),
         ):
             with self.subTest(state=state):
                 self.assertEqual(applications.planned_apps(state), planned)
                 self.assertEqual(applications.installed_apps(state), installed)
+
+    def test_add_speedtest_lost_reply_failure_and_retry_keep_access_and_panel(self):
+        profile, config, identity, pin = self.base_profile()
+        original = profiles.read_state(profile)
+        original.update(ports=dict(original["ports"], inbound=1443, panel=24222, local=24223),
+                        db="d" * 36, panel_path="/fixture/", speedtest=True)
+        # A pre-catalog profile must retain its verified panel when migrated.
+        del original["apps"], original["app_status"]
+        profiles.save_state(profile, original)
+        original_files = [path.read_bytes() for path in (config, identity, pin)]
+        requests = []
+
+        class Pipe(io.BytesIO):
+            def close(self):
+                pass
+
+        def ssh(*args, **kwargs):
+            pipe = Pipe()
+            requests.append(pipe)
+            reply = [None, {"error": "download failed"}, {"version": "Speedtest by Ookla 1.2.0"}][len(requests)-1]
+            events = [{"ports": {"ssh": 24521, "inbound": 1443, "panel": 24222}, "apps": ["3x-ui", "speedtest"]}]
+            if reply:
+                events.extend([{"speedtest": reply}, {"applied": True}])
+            output = f"SETUPVPS-SU {original['installation']}\nSETUPVPS-READY\n".encode()
+            output += b"".join(b"SETUPVPS " + json.dumps(item).encode() + b"\n" for item in events)
+            return SimpleNamespace(stdin=pipe, stdout=io.BytesIO(output), wait=lambda timeout=None: 0 if reply else 255)
+
+        with RunLog(profile.parent, "demo", lambda _: None) as log, \
+                patch.object(openssh, "usable_public_key", return_value=original["key"].encode()), \
+                patch.object(installer, "verify_alias_login"), patch.object(installer, "verify_alias_config"), \
+                patch.object(installer.subprocess, "Popen", side_effect=ssh):
+            with self.assertRaisesRegex(ValueError, "255"):
+                installer.add_applications("demo", ["speedtest"], log)
+            self.assertEqual(applications.installed_apps(profiles.read_state(profile)), ("3x-ui",))
+            failed = installer.add_applications("demo", ["speedtest", "speedtest"], log)
+            self.assertTrue(failed["verified"])
+            self.assertEqual(failed["speedtest_status"], "failed")
+            self.assertEqual(applications.installed_apps(failed), ("3x-ui",))
+            installer.add_applications("demo", ["speedtest"], log)
+        saved = profiles.read_state(profile)
+        self.assertEqual(applications.installed_apps(saved), ("3x-ui", "speedtest"))
+        self.assertNotIn("speedtest_status", saved)
+        for field in ("root", "db", "username", "installation", "ports", "user_password", "panel_path"):
+            self.assertEqual(saved[field], original[field])
+        self.assertEqual([path.read_bytes() for path in (config, identity, pin)], original_files)
+        self.assertEqual(len(requests), 3)
+        for pipe in requests:
+            pipe.seek(0)
+            pipe.readline()  # su password
+            pipe.read(int(pipe.readline()))
+            request = json.loads(pipe.readline())
+            self.assertEqual(request["app_ids"], ["speedtest"])
+            self.assertFalse({"db", "panel_path", "app_settings"} & request["state"].keys())
+            self.assertNotIn("3x-ui", request["app_modules"])
+            self.assertNotIn("compose_yaml", request)
 
     def test_cutover_without_ack_probes_both_markers_before_provider_fallback(self):
         profile, config, identity, pin = self.base_profile()
@@ -260,6 +351,21 @@ class ApplicationsTests(unittest.TestCase):
         self.assertEqual(pin.read_bytes(), b"fixture host key")
         for forward in (b"LocalForward 31700 127.0.0.1:8000", b"LocalForward 26700 127.0.0.1:26200"):
             self.assertEqual(config.read_bytes().count(forward), 1)
+
+    def test_guest_reboot_allows_only_a_reassigned_loopback_containerd_port(self):
+        from tests.integration.vm_controller import containerd_port_changed
+
+        before = {("0.0.0.0:22001", False), ("127.0.0.1:45000", True)}
+        after = {("0.0.0.0:22001", False), ("127.0.0.1:46000", True)}
+        self.assertTrue(containerd_port_changed(before, after, 32768, 60999))
+        for invalid in (
+            after | {("0.0.0.0:8080", False)},
+            after - {("0.0.0.0:22001", False)},
+            {("0.0.0.0:22001", False), ("127.0.0.1:46000", False)},
+            {("0.0.0.0:22001", False), ("0.0.0.0:46000", True)},
+            {("0.0.0.0:22001", False), ("127.0.0.1:9000", True)},
+        ):
+            self.assertFalse(containerd_port_changed(before, invalid, 32768, 60999))
 
     def test_interactive_add_empty_selection_has_no_side_effects(self):
         profile, config, _, _ = self.base_profile()

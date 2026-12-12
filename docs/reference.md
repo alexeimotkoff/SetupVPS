@@ -31,7 +31,7 @@ The original 3x-ui workflow, including reboot, panel access through the SSH tunn
 
 ## Command-line options
 
-Double-click `setup.cmd` to answer the wizard's questions. In the application catalog, press **Enter** for base setup only or type `1` for 3x-ui. Enter multiple catalog numbers separated by commas when more applications are available. The desktop **Applications** step starts with all boxes clear. Speedtest can be selected independently.
+Double-click `setup.cmd` to answer the wizard's questions. In the application catalog, press **Enter** for base setup only or type `1` for 3x-ui, `2` for Ookla Speedtest CLI or `1,2` for both. The desktop **Applications** step starts with all boxes clear. Speedtest can be selected independently.
 
 To use options, open PowerShell in the extracted folder. For a new installation started with arguments, omitting `--apps` installs 3x-ui for compatibility. For example, `.\setup.cmd 203.0.113.10 --alias my-vps --apps none` prepares an SSH-only VPS. The wizard rejects unknown IDs and panel options supplied without 3x-ui, such as `--apps none --vpn-port 443`, before changing the server.
 
@@ -41,14 +41,14 @@ To use options, open PowerShell in the extracted folder. For a new installation 
 | `host` | IP of the new VPS. Enter the address immediately after `.\setup.cmd`. |
 | `--alias my-vps` | Short server name on this PC. Required when starting setup with arguments. |
 | `--description "Backup server"` | Optional local profile description, up to 20 characters. Omitting it keeps an existing description. |
-| `--apps none` / `--apps 3x-ui` | Choose base setup only or install the named applications. Separate multiple application IDs with commas. |
+| `--apps IDS` | Use `none` for SSH only, `3x-ui` for the panel, `speedtest` for the CLI or `"3x-ui,speedtest"` for both. Order and duplicate IDs have no effect. |
 | `--add-apps [IDs]` | Add applications to the configured `--alias`. Supply comma-separated IDs or omit the value to choose interactively. |
 | `--username vpsuser` | New OS username, also used to sign in to 3x-ui when installed. Use up to 32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter or underscore. Choose a name distinct from `root` and the provider account. The wizard asks for it if omitted on a new installation. |
 | `--initial-port 22` | Provider's SSH port for the initial login. Defaults to `22`. |
 | `--bootstrap-user root` | Provider's username for the initial login. Defaults to `root`. |
 | `--bootstrap-key "C:\Keys\vps.key"` | Provider-issued private key for the initial login. |
 | `--vpn-port 24443` | First public VPN TCP port for 3x-ui. The wizard chooses an available port if omitted. |
-| `--speedtest` / `--no-speedtest` | Install or skip Ookla Speedtest. Without a flag, the wizard uses the profile's previous choice. New profiles default to skipping it. |
+| `--speedtest` / `--no-speedtest` | Legacy options to include or skip Speedtest during setup. Skipping preserves installed packages. New profiles skip it by default. Using both flags, `--apps none --speedtest` or `--apps speedtest --no-speedtest` stops setup before any VPS changes. |
 | `--apt-security-mirror` / `--no-apt-security-mirror` | On Ubuntu, the first flag selects the configured official country mirror immediately. The second disables automatic fallback. The explicit choice is saved until setup completes. Debian ignores both flags. |
 | `--panel-path /team/desk/` | 3x-ui panel path. Use ASCII letters, digits, `-`, `_`, `.` or `~` and a single `/` between segments. Spaces and whole segments `.` or `..` are invalid. Use `/` for the root path. The default is 20 random ASCII letters. |
 | `--list-aliases` | Show known SSH aliases on the PC. |
@@ -75,14 +75,18 @@ In this mode the wizard asks for the new username. To specify the VPN port and p
 
 ### Add applications to a configured VPS
 
-Select the configured profile and click **Add applications** to see installed and available apps. Choose 3x-ui, review the VPN port and panel path, and start installation. In PowerShell, run one of these commands on the PC that holds the profile.
+Select the configured profile and click **Add applications** to see installed and available apps. Choose one or both applications. Only 3x-ui has settings for the VPN port and panel path. In PowerShell, run one of these commands on the PC that holds the profile.
 
 ```powershell
 .\setup.cmd --alias my-vps --add-apps
 .\setup.cmd --alias my-vps --add-apps 3x-ui
+.\setup.cmd --alias my-vps --add-apps speedtest
+.\setup.cmd --alias my-vps --add-apps "3x-ui,speedtest"
 ```
 
-The first opens the catalog. Press **Enter** for an empty selection and exit without changes. The second selects 3x-ui directly. Both use the saved SSH user, key, port and pinned host identity. The wizard checks the installation ID, installs the requested additions and verifies their access. This requires neither provider credentials nor another base OS upgrade, SSH cutover or reboot.
+The first opens the catalog. Press **Enter** for an empty selection and exit without changes. The remaining commands select applications directly. All use the saved SSH user, key, port and pinned host identity. The wizard checks the installation ID, installs the requested additions and verifies their access. This requires neither provider credentials nor another base OS upgrade, SSH cutover or reboot.
+
+Speedtest needs no panel, Docker, extra ports, tunnels or services. A connected desktop checks `speedtest --version` and recognises an existing Ookla CLI, including manual installations. Offline it shows saved verification results. Setup never accepts a license or starts a speed measurement. If verification fails, SSH and the panel remain available. Retry with **Add applications** or `--add-apps speedtest`.
 
 If interrupted, repeat the addition for the same alias. The wizard checks what was installed, reuses the saved ports and credentials, and completes pending checks. After 3x-ui is verified, reconnect with `ssh my-vps` to use its panel forward, and find the URL in **Login details**. Existing application data and SSH access are preserved.
 
@@ -262,7 +266,7 @@ Type `exit` to return from the root shell to the regular user. A second `exit` c
 
 ### Server access and OS updates
 
-1. Before changing SSH, the wizard downloads the APT packages needed for the upgrade and installation. When 3x-ui is selected, it also verifies the pinned 3x-ui commit and checks the Xray download. If Speedtest was selected, it downloads the Ookla package and verifies its SHA-256. On Debian 11, if `bullseye-security` packages are unavailable, it verifies the signed packages can be downloaded from the official Debian archive before switching the affected source. It installs system Python and enables Ubuntu's `universe` component when needed.
+1. Before changing SSH, the wizard downloads the APT packages needed for the upgrade and installation. When 3x-ui is selected, it also verifies the pinned 3x-ui commit and checks the Xray download. For a new Speedtest installation it downloads the Ookla package and verifies its SHA-256. A minimal image without trusted CA certificates defers the download until the base packages are installed. On Debian 11, if `bullseye-security` packages are unavailable, it verifies the signed packages can be downloaded from the official Debian archive before switching the affected source. It installs system Python and enables Ubuntu's `universe` component when needed.
 2. The wizard creates a separate Ed25519 key pair on the PC for each VPS. On the server it sets up `root` and the chosen unprivileged user with separate 36-character passwords. It installs the public key for the chosen user. Once access is verified, it disables shell access for the cloud image's default account.
 3. It saves SSH, UFW and the managed nftables table, and allows the new SSH port in UFW even if UFW is currently inactive. It verifies login from the PC on the new port, disables password and root SSH login, then checks key-based login. It accounts for the unit that will bind the port at the next boot, including an enabled but currently inactive `ssh.socket`. It checks the port again after package upgrades and before rebooting.
 4. UFW and nftables allow external traffic to SSH and published VPN ports on IPv4 and IPv6. The rules run before Docker forwards traffic and are loaded before Docker starts. They preserve required ICMP traffic and DHCP replies. The PC makes a fresh SSH connection after applying the rules and cancels rollback only after it succeeds. Before cutover the wizard reads the effective `MANAGE_BUILTINS` setting from `/etc/default/ufw` and `/etc/ufw/ufw.conf` and stops if it is `yes`. It prevents `nftables.service` from restarting or reloading the rules while it waits for background APT and completes its package operations.

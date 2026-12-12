@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from setupvps import installer, profiles
-from setupvps.applications import APPLICATIONS, PANEL_APP, installed_apps, parse_app_ids, planned_apps
+from setupvps.applications import APPLICATIONS, PANEL_APP, SPEEDTEST_APP, installed_apps, parse_app_ids, planned_apps
 from setupvps.installer import install, receipt as receipt
 from setupvps.log import RunLog
 from setupvps.rollback import rollback_local
@@ -69,15 +69,17 @@ def main():
         "Имя нового пользователя ОС",
         "Username for the new OS account",
     ))
-    p.add_argument("--apps", metavar="IDS", help=tr(
-        "Приложения для новой установки через запятую. none — только SSH.",
-        "Comma-separated application IDs for initial setup. Use none for SSH only.",
+    p.add_argument("--apps", action="append", metavar="IDS", help=tr(
+        "Приложения через запятую: 3x-ui, speedtest. Без параметра — 3x-ui. none — только SSH.",
+        "Comma-separated IDs: 3x-ui, speedtest. Defaults to 3x-ui. Use none for SSH only.",
     ))
-    p.add_argument("--speedtest", action=argparse.BooleanOptionalAction,
-                   help=tr(
-                       "Установить Ookla Speedtest на VPS (по умолчанию выключено)",
-                       "Install Ookla Speedtest on the VPS (disabled by default)",
-                   ))
+    p.add_argument("--speedtest", action="append_const", const=True, help=tr(
+        "Также установить Ookla Speedtest CLI (по умолчанию выключено)",
+        "Also install Ookla Speedtest CLI (off by default)",
+    ))
+    p.add_argument("--no-speedtest", action="append_const", dest="speedtest", const=False, help=tr(
+        "Пропустить Speedtest без удаления программы", "Skip Speedtest without uninstalling it",
+    ))
     p.add_argument("--apt-security-mirror", action=argparse.BooleanOptionalAction, help=tr(
         "Выбрать региональное зеркало Ubuntu сразу или отключить автоматическое переключение",
         "Select the Ubuntu country mirror immediately or disable automatic fallback",
@@ -139,9 +141,9 @@ def main():
             "Update server tools for the completed installation identified by --alias",
         )
     )
-    action.add_argument("--add-apps", nargs="?", const="", metavar="IDS", help=tr(
-        "Добавить приложения к VPS по --alias. Без списка открывается каталог.",
-        "Add apps to the VPS identified by --alias. Omit IDs to open the catalog.",
+    action.add_argument("--add-apps", action="append", nargs="?", const="", metavar="IDS", help=tr(
+        "Добавить 3x-ui, speedtest или оба приложения по --alias. Без списка открывается каталог.",
+        "Add 3x-ui, speedtest or both to --alias. Omit IDs to open the catalog.",
     ))
     action.add_argument(
         "--rollback-local",
@@ -174,10 +176,20 @@ def main():
             argv = [host, "--alias", alias, "--initial-port", initial, "--bootstrap-user", user]
         args = p.parse_args(argv)
         args.interactive = wizard
+        if args.speedtest is not None:
+            if len(set(args.speedtest)) > 1:
+                raise ValueError(tr("Указаны и --speedtest, и --no-speedtest.",
+                                    "Cannot combine --speedtest and --no-speedtest."))
+            args.speedtest = args.speedtest[0]
         if args.apps is not None:
-            args.apps = list(parse_app_ids(args.apps))
-        if args.add_apps not in (None, ""):
-            args.add_apps = parse_app_ids(args.add_apps)
+            args.apps = list(parse_app_ids(",".join(args.apps)))
+            if (not args.apps and args.speedtest) or (SPEEDTEST_APP in args.apps and args.speedtest is False):
+                raise ValueError(tr("Выбор Speedtest противоречит --apps.",
+                                    "Speedtest choice conflicts with --apps."))
+            if args.speedtest and SPEEDTEST_APP not in args.apps:
+                args.apps.append(SPEEDTEST_APP)
+        if args.add_apps is not None:
+            args.add_apps = parse_app_ids(",".join(args.add_apps)) if args.add_apps != [""] else ""
         if args.add_apps is not None and (
             args.apps is not None or args.username is not None or args.bootstrap_key is not None
             or args.speedtest is not None or args.description is not None

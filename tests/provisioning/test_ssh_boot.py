@@ -418,6 +418,7 @@ class SshRebootTests(unittest.TestCase):
             self.configured_update([], 4294967295, [(0, f"{INSTALLATION}\n{OLD_BOOT}\n")])
 
     def test_configured_update_accepts_new_boot_even_if_speedtest_fails(self):
+        self.state["speedtest"] = True
         marker = f"{INSTALLATION}\n{OLD_BOOT}\n"
         probes = [(0, marker), (0, f"{INSTALLATION}\n{NEW_BOOT}\n{marker}")]
         for events in ([{"speedtest": {"error": "package failed"}}], []):

@@ -19,7 +19,7 @@ If your provider filters incoming connections, allow the TCP port labelled `SSH`
 
 1. **On Windows**, open the latest GitHub release. Under **Assets**, download **SetupVPS.exe** and double-click it. The executable includes Python, the interface and the installer. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Download SetupVPS.exe](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/SetupVPS.exe)
 2. Click **Set up VPS**. Enter the provider's IP, give the VPS an unused local name such as `my-vps`, and enter the provider's password or select its private key file. Keep `root` and port `22` if they match your provider's details. **Description** is an optional label of up to 20 characters.
-3. Choose a new OS username, for example `vpsuser`, different from the provider account. On **Applications**, leave all boxes clear for SSH only, or select **3x-ui** for VPN management. With 3x-ui selected, leave the VPN port and panel path blank to choose them automatically. The SSH key passphrase and Speedtest are optional with either choice.
+3. Choose a new OS username, for example `vpsuser`, different from the provider account. On **Applications**, leave all boxes clear for SSH only, or select **3x-ui** for VPN management. With 3x-ui selected, leave the VPN port and panel path blank to choose them automatically. Select **Ookla Speedtest CLI** independently if you want it. The SSH key passphrase is optional.
 4. Click **Start installation** and leave the window open through the reboot. The app saves the SSH host key on first contact and checks it on subsequent connections. When setup finishes, select the VPS and click **Connect**. Use **SSH console** to open a shell. If you installed 3x-ui, click **Open 3x-ui** and sign in with the user credentials on **Login details**.
 5. To connect your first device through 3x-ui, open **Inbounds → Create Trojan** and leave the port on automatic. Under **Panel routing**, **None** keeps your current rules. Choose **ru-route** to apply its blocking rules to all inbounds. The Russian interface preselects **ru-route**, the English interface **None**. Import the resulting link or scan its QR code in a compatible client. If your provider filters connections, allow the TCP port shown for the new inbound.
 
@@ -29,6 +29,7 @@ All profiles support SSH and offline login details. 3x-ui adds panel access, cli
 
 | What you want to do | Where to go |
 | --- | --- |
+| Install or retry Speedtest | Click **Add applications** and choose **Ookla Speedtest CLI**. Setup checks `speedtest --version` without starting a measurement or accepting a license. |
 | Install 3x-ui later | Select the configured VPS and click **Add applications**. Choose 3x-ui, review its settings and start installation. If the PostgreSQL download times out, the wizard can retry through a mirror using the Docker Hub digest. After an interruption, repeat the addition for the same profile. |
 | Add another device | **Clients → Add client**. Pick the inbound and name the device, for example `phone`. Select an existing client for **Attach to inbounds** or **Links and QR codes**. |
 | Remove an inbound or client | Select its row under **Inbounds** or **Clients**, click the trash icon and confirm. Deleting a local inbound closes its published port when the last inbound using that port and transport (TCP or UDP) is removed. Client accounts stay available. Deleting a client revokes its access through all assigned inbounds. |
@@ -78,7 +79,7 @@ To build the common amd64 `.deb`, use Debian 12 and the build dependencies liste
 
 1. Install Python 3.9 or later on your PC. Under **Assets** in the latest release, download **Source code (zip)** and choose **Extract All**. Open the folder containing both `setup.cmd` and `setup_vps.py`. Keep its files together. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Python for Windows](https://www.python.org/downloads/windows/)
 2. If the provider gave you a password, double-click **setup.cmd**. Press **Enter** for the default language (Russian on Russian Windows, English otherwise), or type `en` or `ru`. For a provider-issued key, type `powershell` in the folder's address bar, press **Enter** and run the example below with your own values.
-3. Enter the provider details, an unused local alias such as `my-vps`, and a new OS username such as `vpsuser`. In the numbered application list, press **Enter** for SSH only or type `1` for 3x-ui. When more apps are available, enter their numbers separated by commas. Only 3x-ui asks for a VPN port and panel path. Press **Enter** to choose each automatically. Speedtest is a separate choice and defaults to off.
+3. Enter the provider details, an unused local alias such as `my-vps`, and a new OS username such as `vpsuser`. In the numbered application list, press **Enter** for SSH only or enter `1` for 3x-ui, `2` for Ookla Speedtest CLI or `1,2` for both. Only 3x-ui asks for a VPN port and panel path. Press **Enter** to choose each automatically.
 4. At `Enter passphrase`, type a passphrase twice to protect the new SSH key, or press **Enter** twice to leave it empty. If SSH asks about the host fingerprint, compare it with the provider's and type `yes` if it matches. Type the provider password in the terminal when prompted. Leave the window open through the reboot.
 5. At **LOGIN DETAILS**, find the SSH command and run it in PowerShell, for example `ssh my-vps`. With 3x-ui installed, keep SSH open, paste the full panel URL from the same block into a browser on this PC, and sign in with the user password.
 
@@ -88,9 +89,9 @@ To build the common amd64 `.deb`, use Debian 12 and the build dependencies liste
 .\setup.cmd 203.0.113.10 --alias my-vps --bootstrap-user ubuntu --bootstrap-key "C:\Keys\provider.key"
 ```
 
-For a new installation started with arguments, append `--apps none` for SSH only or `--apps 3x-ui` for the panel. Omitting `--apps` in this mode keeps the original 3x-ui default. The option also accepts comma-separated application IDs.
+For a new installation started with arguments, append `--apps none` for SSH only or choose `--apps speedtest`, `--apps 3x-ui` or `--apps "3x-ui,speedtest"`. Omitting `--apps` in this mode keeps the original 3x-ui default. Speedtest defaults to off. Scripts can still use `--speedtest` or `--no-speedtest`.
 
-**To add applications later**, run `.\setup.cmd --alias my-vps --add-apps` on the same PC. Select entries from the catalog, or press **Enter** to exit. Use `.\setup.cmd --alias my-vps --add-apps 3x-ui` to choose the panel directly. The wizard reuses the saved SSH connection.
+**To add applications later**, run `.\setup.cmd --alias my-vps --add-apps` on the same PC. Select entries from the catalog, or press **Enter** to exit. Use `.\setup.cmd --alias my-vps --add-apps 3x-ui` to choose the panel directly. Use `.\setup.cmd --alias my-vps --add-apps speedtest` to install Speedtest. The wizard reuses the saved SSH connection.
 
 **To create your first device connection with 3x-ui**, in the SSH window run `su -` and enter the new root password from **LOGIN DETAILS**. Run `vps-trojan create`. At the routing prompt, enter `0` to keep the panel rules or `1` for `ru-route`. **Enter** selects `1` for Russian output and `0` for English. Enter the panel password when asked, then scan the QR code or import the link in a compatible client. For a second device run `vps-client add` on the VPS.
 

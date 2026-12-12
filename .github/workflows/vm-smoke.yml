@@ -14,11 +14,17 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login == github.repository_owner))
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        guest: [debian, ubuntu]
+        guest: [debian, debian13, ubuntu]
+        scenario: [ssh, speedtest, retry, both, panel]
+        include:
+          - guest: debian
+            scenario: add-both
+          - guest: debian13
+            scenario: add-panel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,7 +37,7 @@ jobs:
           test -c /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
       - name: Check cancellation cleanup with a live guest
-        if: matrix.guest == 'debian'
+        if: matrix.guest == 'debian' && matrix.scenario == 'ssh'
         run: |
           export TMPDIR="$RUNNER_TEMP/guests"
           result=0
@@ -45,5 +51,5 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/guests"
           # KVM may have recreated its device node since the cancellation test.
           sudo setfacl -m "u:$USER:rw" /dev/kvm
-          /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }}
+          /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }}
           test -z "$(ls -A "$TMPDIR")"

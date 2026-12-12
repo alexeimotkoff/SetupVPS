@@ -22,7 +22,9 @@ from types import SimpleNamespace
 
 from . import applications as catalog
 from . import openssh, profiles, server
-from .applications import APPLICATIONS, DEFAULT_APPS, PANEL_APP, app_forwards, installed_apps, parse_app_ids, planned_apps
+from .applications import (
+    APPLICATIONS, DEFAULT_APPS, PANEL_APP, SPEEDTEST_APP, app_forwards, installed_apps, parse_app_ids, planned_apps,
+)
 from .server.panel_api import check_panel_token
 from .server.provision import (
     APT_DAILY_READY,
@@ -37,6 +39,7 @@ from .server.provision import (
     FIRSTBOOT_WAIT_SH,
     RESOLVED_SH,
     SERVER_ASSETS,
+    SPEEDTEST_VERSION,
     SUBSCRIPTION_PORT,
     TOOL_COMMANDS,
     TOOL_FILES,
@@ -53,7 +56,13 @@ from .server.setup_i18n import get_language, tr
 # OpenSSH uses -1 when the peer closes without an exit status: 8 bits on POSIX, 32 on Windows.
 SSH_DISCONNECT_CODES = (255, 0xFFFFFFFF)
 TUNNEL_CHECK_TIMEOUT = 60
-SPEEDTEST_WARNING = "Не удалось установить или проверить Ookla Speedtest."
+# Read only the first line and require a successful exit. Never run an actual speed test.
+SPEEDTEST_PROBE = (
+    'bin=/usr/bin/speedtest; if ! test -f "$bin"; then bin=/usr/local/bin/speedtest; fi; '
+    'if test -x "$bin" && version=$(/usr/bin/timeout --signal=KILL 5 "$bin" --version 2>/dev/null); '
+    'then printf \'%s\\n\' "$version" | /usr/bin/head -n1; fi'
+)
+SPEEDTEST_WARNING = "Не удалось установить или проверить Ookla Speedtest. Повторите через «Добавить приложения»."
 MISSING_PANEL_PATH = (
     "URL 3x-ui не сохранён. Скопируйте из прежнего полного URL путь после номера порта "
     "и повторите команду установки с --panel-path и этим путём."
@@ -66,7 +75,7 @@ def missing_panel_path():
 
 
 def speedtest_warning():
-    return tr(SPEEDTEST_WARNING, "Could not install or verify Ookla Speedtest.")
+    return tr(SPEEDTEST_WARNING, "Could not install or verify Ookla Speedtest. Retry via Add applications.")
 
 
 def direct_ssh_command(host, key, state):
@@ -341,14 +350,24 @@ def updated_boot(lines, installation):
     return current if current != str(uuid.UUID(lines[3])) else None
 
 
-def record_speedtest_result(statepath, state, log, result):
-    if "error" in result:
-        log.write(tr("ПРЕДУПРЕЖДЕНИЕ", "WARNING"), f"{speedtest_warning()} {result['error']}")
-        state["speedtest_status"] = "failed"
+def set_speedtest_status(state, status):
+    state["speedtest"] = True
+    state.setdefault("app_status", {})[SPEEDTEST_APP] = status
+    if status == "verified":
+        state.pop("speedtest_status", None)
     else:
-        log.note(result["version"])
-        if state.pop("speedtest_status", None) is None:
-            return
+        state["speedtest_status"] = status
+
+
+def record_speedtest_result(statepath, state, log, result):
+    version = re.match(SPEEDTEST_VERSION, result.get("version") or "")
+    if version and "error" not in result:
+        log.note(version.group().strip())
+        set_speedtest_status(state, "verified")
+    else:
+        error = result.get("error") or tr("VPS не подтвердил версию.", "The VPS did not report the version.")
+        log.write(tr("ПРЕДУПРЕЖДЕНИЕ", "WARNING"), f"{speedtest_warning()} {error}")
+        set_speedtest_status(state, "failed")
     profiles.save_state(statepath, state)
 
 
@@ -489,16 +508,13 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
     ]
     if unattended:
         ssh[1:1] = ["-F", "none", "-o", "GlobalKnownHostsFile=none", "-o", "HostKeyAlgorithms=ssh-ed25519"]
-    speedtest = state.get("speedtest", True)
+    speedtest = state.get("speedtest", SPEEDTEST_APP in planned_apps(state))
     record = "/etc/setup-vps-os-update-v1"
 
     def check():
         version_cmd = ""
         if speedtest:
-            version_cmd = (
-                "; if version=$(/usr/bin/timeout --signal=KILL 5 /usr/bin/speedtest --version 2>/dev/null); "
-                "then printf '%s\\n' \"$version\"; fi"
-            )
+            version_cmd = "; " + SPEEDTEST_PROBE
         status = (
             "set -e; cat /etc/setup-vps-install-id /proc/sys/kernel/random/boot_id; "
             f"if test -f {record}; then cat {record}{version_cmd}; fi"
@@ -523,7 +539,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
             ))
         lines = r.stdout.decode("utf-8", errors="replace").strip().splitlines()
         current = updated_boot(lines, installation)
-        version = lines[4] if len(lines) > 4 and "Speedtest by Ookla" in lines[4] else None
+        version = lines[4] if len(lines) > 4 and re.match(SPEEDTEST_VERSION, lines[4]) else None
         return current, version
 
     current, version = check()
@@ -616,7 +632,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
             "VPS не подтвердил версию после обновления ОС.",
             "The VPS did not report the Speedtest version after the OS update.",
         )})
-    elif speedtest and state.get("speedtest_status"):
+    elif speedtest and SPEEDTEST_APP not in installed_apps(state):
         record_speedtest_result(statepath, state, log, {"version": version})
     record_updated_boot(statepath, state, current)
     log.note(tr(
@@ -676,34 +692,11 @@ def ask_description(current):
             print(exc, file=sys.stderr)
 
 
-def ask_speedtest(default):
-    return ask_yes_no(tr(
-        "Установить Ookla Speedtest для проверки скорости VPS?\n"
-        "Введите «да», чтобы установить, или «нет», чтобы пропустить.\n"
-        "Enter без ввода — «{}».\n> ",
-        "Install Ookla Speedtest to check the VPS network speed?\n"
-        "Enter yes to install or no to skip.\nPress Enter to use the default ({}).\n> ",
-    ), default)
-
-
 def saved_apt_mirror(state, *, adding=False):
     # Older profiles saved the wizard checkbox even when the operator left it at its default.
     # Only an explicit CLI override persists now.
     key = "add_apps_apt_security_mirror" if adding else "apt_security_mirror"
     return {"regional": True, "configured": False}.get(state.get(key))
-
-
-def ask_yes_no(prompt, default):
-    prompt = prompt.format(tr("да", "yes") if default else tr("нет", "no"))
-    while True:
-        answer = input(prompt).strip().casefold()
-        if not answer:
-            return default
-        if answer in ("да", "д", "yes", "y"):
-            return True
-        if answer in ("нет", "н", "no", "n"):
-            return False
-        print(tr("Введите «да» или «нет».", "Enter yes or no."), file=sys.stderr)
 
 
 def saved_install_checkpoint(state, needs_system_update):
@@ -730,9 +723,12 @@ def install(args, log):
     description = getattr(args, "description", None)
     if description is not None:
         description = profiles.normalize_description(description)
+    speedtest = getattr(args, "speedtest", None)
     requested_apps = getattr(args, "apps", None)
     if requested_apps is not None:
         requested_apps = parse_app_ids(requested_apps)
+        if speedtest is None:
+            speedtest = SPEEDTEST_APP in requested_apps
     sshdir = Path.home() / ".ssh"
     sshdir.mkdir(mode=0o700, parents=True, exist_ok=True)
     private = sshdir / "vps-setup"
@@ -762,13 +758,17 @@ def install(args, log):
         if statepath.exists():
             state = profiles.read_state(statepath, protect_legacy=True, expected_host=host,
                                         expected_installation=getattr(args, "expected_installation", None))
-            if requested_apps is not None and requested_apps != planned_apps(state):
+            # A legacy Speedtest preference can change on resume. Other apps own fixed ports and credentials.
+            if requested_apps is not None and (
+                set(requested_apps) ^ set(planned_apps(state))
+            ) - {SPEEDTEST_APP}:
                 raise ValueError(tr(
                     "Эта установка использует сохранённый список приложений. Для расширения готового VPS "
                     "используйте --add-apps.",
                     "This installation uses its saved application plan. Use --add-apps to extend a configured VPS.",
                 ))
-            settings = requested_app_settings(args, planned_apps(state), initial_port=args.initial_port)
+            settings = requested_app_settings(args, requested_apps if requested_apps is not None else planned_apps(state),
+                                              initial_port=args.initial_port)
             if args.username is not None and args.username != state["username"]:
                 raise ValueError(tr(
                     "За этой установкой закреплён логин {}.",
@@ -859,21 +859,29 @@ def install(args, log):
                     "VPN port {}/tcp is already assigned to this installation.",
                 ).format(assigned))
             state["vpn_port"] = vpn_port
-        saved_speedtest = state.get("speedtest", False)
-        speedtest = getattr(args, "speedtest", None)
         apt_security_mirror = getattr(args, "apt_security_mirror", None)
         if getattr(args, "interactive", False):
             description = ask_description(state.get("description", ""))
-            speedtest = ask_speedtest(saved_speedtest)
         if apt_security_mirror is not None:
             state["apt_security_mirror"] = "regional" if apt_security_mirror else "configured"
         if description is not None:
             state["description"] = description
-        if speedtest and not saved_speedtest:
-            state["speedtest_status"] = "pending"
-        state["speedtest"] = saved_speedtest if speedtest is None else speedtest
-        if not state["speedtest"]:
-            state.pop("speedtest_status", None)
+        planned = planned_apps(state)
+        if speedtest is False:
+            state["speedtest"] = False
+            if SPEEDTEST_APP not in installed_apps(state):
+                state.pop("speedtest_status", None)
+                state.get("app_status", {}).pop(SPEEDTEST_APP, None)
+                if "apps" in state:
+                    state["apps"] = [app for app in planned if app != SPEEDTEST_APP]
+        elif speedtest or state.get("speedtest", SPEEDTEST_APP in planned):
+            state["speedtest"] = True
+            if "apps" in state:
+                state["apps"] = list(planned_apps(state))
+            if SPEEDTEST_APP not in installed_apps(state) and (speedtest or not state.get("verified")):
+                set_speedtest_status(state, "pending")
+        else:
+            state["speedtest"] = False
         if desktop is not None:
             state["desktop"] = desktop.profile(state)
             state["desktop"]["alias"] = alias
@@ -897,8 +905,7 @@ def install(args, log):
         identity = sshdir / key
         shared = state.get("layout") == 3
         trust = profiles.trust_option(key, state)
-        needs_system_update = (not state.get("os_update_boot") or state.get("speedtest_status") == "pending"
-                               or (speedtest is True and state.get("speedtest_status") == "failed"))
+        needs_system_update = not state.get("os_update_boot") or state.get("speedtest_status") == "pending"
         checkpoint = saved_install_checkpoint(state, needs_system_update)
         log.step(tr("ПК · Подготовка ключа SSH", "PC · Preparing the SSH key"),
                  phase="profile", checkpoint=checkpoint)
@@ -1068,13 +1075,18 @@ def install(args, log):
             state["panel_path"] = base_path
         state["base_verified"] = True
         if "apps" in state and not state.get("verified"):
-            state["app_status"] = dict.fromkeys(planned_apps(state), "verified")
+            for app in planned_apps(state):
+                if app != SPEEDTEST_APP:
+                    state.setdefault("app_status", {})[app] = "verified"
+        if state.get("speedtest_status") == "pending" and not state.get("verified"):
+            record_speedtest_result(statepath, state, log, {})
         state["verified"] = True
         state.pop("apt_security_mirror", None)
         profiles.save_state(statepath, state)
         log.note(tr("Установка и проверка доступа завершены", "Installation and access checks complete"))
         if desktop is None:
             print_installation_result(receipt(alias, host, key, state), state)
+        return state
 
 
 BOOTSTRAP_SH = (
@@ -1337,7 +1349,10 @@ def provision(
     desktop = getattr(args, "desktop", None)
     source = (server.DIRECTORY / "provision.py").read_bytes()
     app_ids = planned_apps(state)
-    deployment = app_ids if add_apps is None else parse_app_ids((*installed_apps(state), *add_apps))
+    # Legacy OS updates can verify Speedtest without adding it to the VPS application record.
+    deployment = app_ids if add_apps is None else parse_app_ids([
+        *(set(installed_apps(state)) - {SPEEDTEST_APP}), *add_apps,
+    ])
     payload_ids = app_ids if add_apps is None else add_apps
     asset_names = dict.fromkeys((*BASE_ASSETS, *(
         name for app_id in payload_ids for name in APPLICATIONS[app_id].server_assets if name in SERVER_ASSETS
@@ -1411,13 +1426,11 @@ def provision(
     requested_port = state.get("vpn_port")
     if add_apps is not None:
         requested_port = getattr(args, "vpn_port", None) or requested_port
+    fields = ("installation", "username", "apps", "app_status", "base_verified", "ports", "speedtest")
+    if add_apps is None or PANEL_APP in payload_ids:
+        fields += ("root", "user_password", "db", "panel_path", "app_settings")
     request = {
-        "state": {
-            k: state[k]
-            for k in ("installation", "root", "username", "user_password", "db", "panel_path",
-                      "apps", "app_status", "app_settings", "base_verified", "ports")
-            if k in state
-        },
+        "state": {k: state[k] for k in fields if k in state},
         "pub": pub,
         "public_ip": host,
         "server_assets": server.read_assets(asset_names),
@@ -1425,7 +1438,7 @@ def provision(
         "vpn_port": (
             state.get("ports", {}).get("inbound", requested_port) if PANEL_APP in payload_ids else None
         ),
-        "speedtest": state.get("speedtest", True) and not getattr(args, "skip_speedtest", False),
+        "speedtest": SPEEDTEST_APP in payload_ids and not getattr(args, "skip_speedtest", False),
         "apt_security_mirror": apt_security_mirror,
         "bootstrap_user": args.bootstrap_user,
         "expect_new_boot": expect_new_boot,
@@ -1557,7 +1570,7 @@ def provision(
                 log.note(description)
                 if add_apps is None:
                     profiles.merged_config(original, args.alias, host, key, state["ports"], state, config)
-                else:
+                elif any(APPLICATIONS[app].forwards for app in add_apps):
                     profiles.merge_application_forwards(original, args.alias, state, deployment)
                 process.stdin.write(b"PORTS OK\n")
                 process.stdin.flush()
@@ -1858,7 +1871,8 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         for app_id in requested:
             if app_id in saved:
                 check_saved_app_settings(state, app_id, settings.get(app_id, {}))
-        additions = tuple(app_id for app_id in requested if app_id not in present)
+        # A CLI can be removed or installed manually between runs. Recheck it on explicit requests.
+        additions = tuple(app_id for app_id in requested if app_id not in present or app_id == SPEEDTEST_APP)
         if not additions:
             return state
 
@@ -1884,11 +1898,14 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
                                     "The SSH key differs from the installation key"))
             verify_alias_config(alias, state, present)
             verify_alias_login(alias, state, errors)
+            status = state.setdefault("app_status", {})
+            status.update(dict.fromkeys(present, "verified"))
             state["apps"] = list(parse_app_ids((*saved, *additions)))
             if apt_security_mirror is not None:
                 state["add_apps_apt_security_mirror"] = "regional" if apt_security_mirror else "configured"
             state["base_verified"] = True
-            status = state.setdefault("app_status", dict.fromkeys(present, "verified"))
+            if SPEEDTEST_APP in additions:
+                set_speedtest_status(state, "pending")
             for app_id in additions:
                 if app_id not in saved:
                     prepare_app_credentials(state, app_id, settings.get(app_id, {}))
@@ -1901,6 +1918,16 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
             provision(args, host, identity, state["key"], state, statepath, config, key, trust, log, errors,
                       resume=True, add_apps=additions)
 
+        # Only the version event can verify Speedtest. An applied base or panel is not proof.
+        if SPEEDTEST_APP in additions:
+            if state.get("speedtest_status") == "pending":
+                record_speedtest_result(statepath, state, log, {})
+            additions = tuple(app for app in additions if app != SPEEDTEST_APP)
+            if not additions:
+                if "add_apps_apt_security_mirror" in state and installed_apps(state) == planned_apps(state):
+                    state.pop("add_apps_apt_security_mirror")
+                    profiles.save_state(statepath, state)
+                return state
         status.update(dict.fromkeys(additions, "installed"))
         profiles.save_state(statepath, state)
         active = parse_app_ids((*present, *additions))
@@ -1939,5 +1966,6 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
             connection = openssh.pinned_connection(host, identity, pinfile, state, forwarding=True)
             verify_panel_access(alias, host, state["ports"], saved_panel_path(state), log, connection=connection)
             probed_local = state["ports"]["local"]
-        log.note(tr("Приложения установлены и проверены.", "Applications installed and verified."))
+        if state.get("speedtest_status") != "failed":
+            log.note(tr("Приложения установлены и проверены.", "Applications installed and verified."))
         return state

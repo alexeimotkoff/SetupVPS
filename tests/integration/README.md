@@ -14,17 +14,22 @@ Each run uses a random Compose project, temporary credentials, an internal datab
 
 Missing Docker, a startup timeout or a contract failure returns a nonzero exit code. The runner removes its containers, volumes and networks on exit. Keep all raw logs and responses private. The hosted job runs only on same-repository pull requests or manual dispatch. The ordinary unittest suite stays independent of Docker.
 
-## SSH-only provisioning
+## SSH and Speedtest provisioning
 
 Use the **SSH provisioning** workflow on a trusted, disposable Ubuntu 24.04 x86-64 runner with KVM. It accepts owner events on same-repository pull requests and owner dispatches. Fork pull requests cannot run the VM job. For manual reproduction use a fresh runner, install the packages listed in `.github/workflows/vm-smoke.yml` and give the unprivileged runner user access to KVM. From the repository root run
 
 ```sh
 /usr/bin/python3 -B -m tests.integration.vm debian
+/usr/bin/python3 -B -m tests.integration.vm debian13 --scenario speedtest
 /usr/bin/python3 -B -m tests.integration.vm ubuntu
 ```
 
-Each run verifies a dated cloud image against its pinned checksum and boots a separate systemd VM. The guest uses QEMU user networking with outbound access for APT and two loopback-only ports for the provider and managed SSH listeners. The recovery terminal and QEMU monitor are Unix sockets in a private temporary directory. Never expose them or reuse these disks. The controller runs the regular installer with an empty application plan, a private home, generated keys, SSH config and a fresh D-Bus keyring.
+Each run verifies a dated cloud image against its pinned checksum and boots a separate systemd VM. The guest uses QEMU user networking with outbound access for APT and two loopback-only ports for the provider and managed SSH listeners. The recovery terminal and QEMU monitor are Unix sockets in a private temporary directory. Never expose them or reuse these disks. The controller runs the regular installer with a private home, generated keys, SSH config and a fresh D-Bus keyring.
 
-The controller pins the guest key from the serial console and checks real logins. On Debian it closes the installer connection while UFW and nftables are active and rollback is still armed. It requires the journal to clear and the provider login to work before resuming the saved profile. Both guests must pass a fresh login through the firewall and another through the generated alias after reboot. The controller compares the installation, credentials, boot and host identities and checks for unwanted applications or forwards.
+The default `ssh` scenario uses an empty application plan. The controller pins the guest key from the serial console and checks real logins. On Debian it closes the installer connection while UFW and nftables are active and rollback is still armed. It requires the journal to clear and the provider login to work before resuming the saved profile. All guests must pass a fresh login through the firewall and another through the generated alias after reboot. The controller compares the installation, credentials, boot and host identities and checks for unwanted applications or forwards.
 
-The workflow bounds each job to 40 minutes and the controller to 20 minutes. Missing prerequisites or failed proofs fail the job. The supervisor stops its children and removes disks, logs, keys and profiles on exit. To exercise cancellation, run the Debian command with `--cancel` and a dedicated empty `TMPDIR`. Expect status 143 and an empty directory. Actions prints only check results and SSH activation modes. Never upload temporary files or raw guest output.
+Use `debian` (12), `debian13` or `ubuntu` (24.04) with `--scenario`. The `speedtest` scenario selects just the CLI. The `retry` scenario starts with SSH only, blocks the package source in the guest, checks the warning, restores access and repeats the addition. The `both` scenario installs both apps together. The `panel` scenario adds Speedtest to a running panel with a synthetic client. Use `add-both` or `add-panel` to add both to SSH or add the panel to Speedtest. Speedtest scenarios verify the Ookla version, dpkg state, listeners and profile, repeat the request and reboot. Panel checks compare the client, routing and container identities. No scenario accepts an Ookla license or runs a measurement.
+
+TCP listeners must match exactly during additions and repeats of Speedtest. Across a reboot, the panel scenarios also check for the Ubuntu containerd streaming server. Its single loopback port can change within the kernel’s ephemeral range. Both the old and new endpoints must belong to containerd and bind only to `127.0.0.1`. Every other listener must match.
+
+The workflow bounds each job to 60 minutes and the controller to 50 minutes for panel scenarios or 20 minutes otherwise. Missing prerequisites or failed proofs fail the job. The supervisor stops its children and removes disks, logs, keys and profiles on exit. To exercise cancellation, run the Debian command with `--cancel` and a dedicated empty `TMPDIR`. Expect status 143 and an empty directory. Actions prints check results, SSH activation modes and allowlisted diagnostics. Never upload temporary files or raw guest output.

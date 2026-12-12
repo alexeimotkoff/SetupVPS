@@ -42,12 +42,12 @@ def install_phases(app_ids, *, adding=False):
     phases = {key: INSTALL_PHASES[key] for key in base}
     if adding:
         phases["profile"] = (4, "Проверка сохранённого SSH-профиля", "Checking the saved SSH profile")
+    if applications.PANEL_APP not in app_ids and not adding:
+        phases["packages"] = (14, "Установка базовых служб VPS", "Installing base VPS services")
     for app_id in app_ids:
         module = applications.APPLICATIONS[app_id]
         for phase in module.phases:
             phases.setdefault(phase, INSTALL_PHASES.get(phase, (5, *module.names)))
-    if not app_ids and not adding:
-        phases["packages"] = (14, "Установка базовых служб VPS", "Installing base VPS services")
     tunnel = phases.pop("tunnel", None)
     phases["alias"] = (INSTALL_PHASES["alias"] if applications.PANEL_APP in app_ids
                        else (2, "Проверка SSH-алиаса", "Checking the SSH alias"))
@@ -352,7 +352,7 @@ def _settings(values):
                 bootstrap_key_passphrase=_secret(values.get("bootstrap_key_passphrase", "")) if mode == "key" else "",
                 key_passphrase=_secret(values.get("key_passphrase", "")), apps=list(app_ids), app_settings=options,
                 vpn_port=panel_options.get("vpn_port"),
-                speedtest=values.get("speedtest"),
+                speedtest=values.get("speedtest", applications.SPEEDTEST_APP in app_ids if "apps" in values else None),
                 panel_path=panel_options.get("panel_path"),
                 remember=values.get("remember") is True, resume=values.get("resume") is True)
 
@@ -377,7 +377,7 @@ def run_install(settings, progress, *, on_phase=None):
                                                           "app_settings")},
                                expected_installation=settings.get("expected_installation"), desktop=desktop)
         try:
-            installer.install(args, log)
+            return installer.install(args, log)
         except Exception as exc:
             log.failed(exc)
             if isinstance(exc, KeyUnlockRequired):

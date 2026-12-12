@@ -44,6 +44,7 @@ class Application(NamedTuple):
 
 
 PANEL_APP = "3x-ui"
+SPEEDTEST_APP = "speedtest"
 DEFAULT_APPS = (PANEL_APP,)
 APPLICATIONS = {
     PANEL_APP: Application(
@@ -70,6 +71,9 @@ APPLICATIONS = {
         management_actions=("panel", "clients", "inbounds", "ports"),
         phases=("packages", "build", "database", "panel", "network", "tunnel"),
     ),
+    SPEEDTEST_APP: Application(
+        SPEEDTEST_APP, ("Ookla Speedtest CLI", "Ookla Speedtest CLI"), phases=("speedtest",),
+    ),
 }
 
 
@@ -88,15 +92,19 @@ def parse_app_ids(value):
 
 
 def planned_apps(state):
-    if "apps" not in state:
-        return DEFAULT_APPS
-    return parse_app_ids(state["apps"])
+    apps = parse_app_ids(state.get("apps", DEFAULT_APPS))
+    # Older profiles kept this preference outside the application plan.
+    if state.get("speedtest", state.get("speedtest_status") in ("pending", "failed")):
+        return parse_app_ids((*apps, SPEEDTEST_APP))
+    return apps
 
 
 def installed_apps(state):
-    if "apps" not in state:
-        return DEFAULT_APPS if state.get("verified") else ()
-    status = state.get("app_status", {})
+    status = dict(state.get("app_status", {}))
+    if "apps" not in state and state.get("verified"):
+        status[PANEL_APP] = "verified"
+    if state.get("speedtest_status") in ("pending", "failed"):
+        status.pop(SPEEDTEST_APP, None)
     return tuple(app_id for app_id in planned_apps(state) if status.get(app_id) == "verified")
 
 

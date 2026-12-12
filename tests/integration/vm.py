@@ -1,4 +1,4 @@
-"""Boot an isolated SSH-only guest. Only use on disposable, trusted Linux runners."""
+"""Boot an isolated provisioning guest. Only use on disposable, trusted Linux runners."""
 
 import argparse
 import hashlib
@@ -20,6 +20,11 @@ IMAGES = {
         "https://cloud.debian.org/images/cloud/bookworm/20261209-2687/debian-12-generic-amd64-20261209-2687.qcow2",
         "8798aa4d5fcda63ffe818fd6bc3b8ee5d8837fe2a7346bebc3bf21fc7ee39350"
         "94417e649bb08a5678fb9303b30b2bf18d147da56c2447563f2a21471c5a6adf",
+    ),
+    "debian13": (
+        "https://cloud.debian.org/images/cloud/trixie/20261209-2687/debian-13-generic-amd64-20261209-2687.qcow2",
+        "57c43b80ddfa1d097bbc97d4cade1b13e6804bbd292e529354a5abe492e43a4f"
+        "9b215f38ec6229cd517621caa2970fba7905a3df5b7869de26faa42e5ad77795",
     ),
     "ubuntu": (
         "https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img",
@@ -43,15 +48,15 @@ WantedBy=multi-user.target
 """
 
 
-def prepare(home, distro):
+def prepare(home, distro, panel):
     url, digest = IMAGES[distro]
     disk = home / "disk"
     subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "2", "--max-time", "240",
                     "-o", disk, url], check=True, timeout=500)
     with disk.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha512" if distro == "debian" else "sha256").hexdigest() != digest:
+        if hashlib.file_digest(stream, "sha512" if distro.startswith("debian") else "sha256").hexdigest() != digest:
             raise RuntimeError("Cloud image checksum mismatch")
-    subprocess.run(["qemu-img", "resize", "-q", "-f", "qcow2", disk, "12G"], check=True)
+    subprocess.run(["qemu-img", "resize", "-q", "-f", "qcow2", disk, "24G" if panel else "12G"], check=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", home / "provider"], check=True)
     seed = {
         "users": [{"name": distro, "shell": "/bin/bash", "sudo": "ALL=(ALL) NOPASSWD:ALL",
@@ -100,14 +105,15 @@ def cancel(*_):
     raise SystemExit(143)
 
 
-def exercise(home, distro, cancellation):
-    prepare(home, distro)
+def exercise(home, distro, cancellation, scenario):
+    panel = scenario in ("panel", "both", "add-both", "add-panel")
+    prepare(home, distro, panel)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
     command = [
-        "qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", "3072",
-        "-display", "none", "-serial", "null", "-serial", "unix:console,server=on,wait=off",
+        "qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", "5120" if panel else "3072",
+        "-display", "none", "-serial", "file:boot.log", "-serial", "unix:console,server=on,wait=off",
         "-monitor", "unix:monitor,server=on,wait=off",
         "-drive", "file=disk,format=qcow2,if=virtio", "-drive", "file=seed,format=raw,if=virtio,readonly=on",
         "-netdev", f"user,id=lan,hostfwd=tcp:127.0.0.1:{port}-:22", "-device", "virtio-net-pci,netdev=lan",
@@ -127,14 +133,16 @@ def exercise(home, distro, cancellation):
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 exec "$@" """
         with process(["dbus-run-session", "--", "sh", "-ec", session, "sh", sys.executable, "-B", "-m",
-                      "tests.integration.vm_controller", distro, port], env=environment(home)) as controller:
-            if controller.wait(timeout=1200) or guest.poll() is not None:
+                      "tests.integration.vm_controller", distro, port, scenario], env=environment(home)) as controller:
+            if controller.wait(timeout=3000 if panel else 1200) or guest.poll() is not None:
                 raise RuntimeError("Guest verification failed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", choices=IMAGES)
+    parser.add_argument("--scenario", default="ssh",
+                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel"))
     parser.add_argument("--cancel", action="store_true", help="Exercise SIGTERM cleanup with a live VM")
     args = parser.parse_args()
     if os.getuid() == 0:
@@ -142,7 +150,7 @@ def main():
     os.umask(0o077)
     signal.signal(signal.SIGTERM, cancel)
     with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
-        exercise(Path(directory), args.guest, args.cancel)
+        exercise(Path(directory), args.guest, args.cancel, args.scenario)
 
 
 if __name__ == "__main__":
