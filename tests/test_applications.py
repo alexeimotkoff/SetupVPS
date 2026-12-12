@@ -131,6 +131,26 @@ class ApplicationsTests(unittest.TestCase):
         self.assertNotIn("panel_path", state)
         self.assertNotIn("db", state)
         self.assertNotIn("vpn_port", state)
+        self.assertNotIn("panel_password", state)
+
+    def test_only_new_panel_plans_get_separate_credentials_before_ssh(self):
+        private = Path.home() / ".ssh/vps-setup"
+        for index, apps in enumerate((["speedtest"], ["3x-ui"], ["3x-ui", "speedtest"])):
+            alias = f"demo{index}"
+            args = SimpleNamespace(host="203.0.113.10", alias=alias, username="operator",
+                                   bootstrap_user="root", initial_port=22, apps=apps)
+            with RunLog(private, alias, lambda _: None) as log, \
+                    patch.object(openssh, "ssh_config", return_value={}), \
+                    patch.object(openssh, "public_key", side_effect=ValueError("before SSH")), \
+                    self.assertRaisesRegex(ValueError, "before SSH"):
+                installer.install(args, log)
+            state = profiles.read_state(private / (alias + ".state"))
+            self.assertEqual("panel_password" in state, "3x-ui" in apps)
+            if "3x-ui" in apps:
+                password = state["panel_password"]
+                self.assertNotIn(password, (state["user_password"], state["root"], state["db"]))
+                self.assertNotIn(password, log.clean("failure " + password))
+                self.assertNotIn(password, log.path.read_text(encoding="utf8"))
 
     def test_interactive_resume_uses_saved_plan_without_new_selection(self):
         private = Path.home() / ".ssh/vps-setup"
@@ -233,7 +253,7 @@ class ApplicationsTests(unittest.TestCase):
             pipe.read(int(pipe.readline()))
             request = json.loads(pipe.readline())
             self.assertEqual(request["app_ids"], ["speedtest"])
-            self.assertFalse({"db", "panel_path", "app_settings"} & request["state"].keys())
+            self.assertFalse({"db", "panel_path", "panel_password", "app_settings"} & request["state"].keys())
             self.assertNotIn("3x-ui", request["app_modules"])
             self.assertNotIn("compose_yaml", request)
 
@@ -314,7 +334,9 @@ class ApplicationsTests(unittest.TestCase):
 
         def deploy(_args, host, key, pub, state, path, *args, **kwargs):
             self.assertEqual((host, key, pub), (base["host"], identity, base["key"]))
-            attempts.append((state["db"], state["panel_path"]))
+            self.assertEqual(profiles.read_state(path)["panel_password"], state["panel_password"])
+            self.assertNotEqual(state["panel_password"], state["user_password"])
+            attempts.append((state["db"], state["panel_path"], state["panel_password"]))
             state["ports"].update(ports, local=26700)
             profiles.save_state(path, state)
             provision.apply_applications({"3x-ui": handler}, json.loads(remote.read_text()), ports, adding=True)
@@ -385,7 +407,9 @@ class ApplicationsTests(unittest.TestCase):
             self.assertEqual(add_apps, ("3x-ui",))
             self.assertTrue(resume)
             self.assertEqual((_identity, _pub), (identity, "ssh-ed25519 AAAA"))
-            attempts.append((state["db"], state["panel_path"]))
+            self.assertEqual(profiles.read_state(path)["panel_password"], state["panel_password"])
+            self.assertNotEqual(state["panel_password"], state["user_password"])
+            attempts.append((state["db"], state["panel_path"], state["panel_password"]))
             state["ports"].update(panel=26200, inbound=443, local=26700)
             profiles.save_state(path, state)
             if len(attempts) == 1:

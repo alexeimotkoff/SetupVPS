@@ -169,7 +169,7 @@ class DesktopLanguageTests(unittest.TestCase):
         local = DesktopBackend(self.directory.name)
         window.backend.credentials = local.credentials
         window.backend.credential_text = local.credential_text
-        window.backend.states["demo"].update(user_password="Секрет", root="demo-root", db="demo-db",
+        window.backend.states["demo"].update(user_password="Секрет", panel_password="Отдельный", root="demo-root", db="demo-db",
             ports={"ssh": 50122, "inbound": 24443, "panel": 19999, "local": 23333},
             desktop={"bootstrap_password": "Пароль", "bootstrap_key_passphrase": "Фраза"})
         window.reload_profiles()
@@ -182,12 +182,17 @@ class DesktopLanguageTests(unittest.TestCase):
         fields = {field.accessibleName(): field for field in page.findChildren(QLineEdit)}
         self.assertEqual(fields["Provider key passphrase"].text(), "Фраза")
         self.assertEqual(fields["Original provider password"].text(), "Пароль")
-        page.copy_value(fields["OS and 3x-ui password"])
+        for title in ("OS password", "3x-ui password"):
+            self.assertEqual(fields[title].echoMode(), QLineEdit.EchoMode.Password)
+        page.copy_value(fields["3x-ui password"])
+        self.assertEqual(self.app.clipboard().text(), "Отдельный")
+        page.copy_value(fields["OS password"])
         self.assertEqual(self.app.clipboard().text(), "Секрет")
         page.copy_receipt()
         copied = self.app.clipboard().text()
         self.assertIn("LOGIN DETAILS", copied)
         self.assertIn("Секрет", copied)
+        self.assertIn("Отдельный", copied)
         self.assertIn("ssh demo", copied)
         self.assertNotIn("ДАННЫЕ ДЛЯ ВХОДА", copied)
 

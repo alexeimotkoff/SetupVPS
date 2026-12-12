@@ -175,6 +175,9 @@ def dpapi(data, encrypt):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
+# Inside the encrypted envelope. Older clients must fail before treating the OS
+# password as a panel credential or resuming an interrupted addition.
+SPLIT_PROFILE = b"SETUPVPS-2\n"
 LINUX_PROFILE_HEADER = b"SETUPVPS-FERNET-1\n"
 
 
@@ -250,6 +253,8 @@ def _profile_json(raw):
 
 def save_state(path, data):
     raw = json.dumps(data).encode()
+    if "panel_password" in data and "username" in data:
+        raw = SPLIT_PROFILE + raw
     if os.name == "nt":
         raw = b"DPAPI\n" + dpapi(raw, True)
     elif sys.platform == "linux":
@@ -283,7 +288,10 @@ def read_state(path, *, protect_legacy=False, expected_installation=None, expect
             _, _, raw = _open_linux_profile(raw)
         else:
             legacy_linux = True
-    state = _profile_json(raw) if sys.platform == "linux" else json.loads(raw)
+    split = raw.startswith(SPLIT_PROFILE)
+    state = _profile_json(raw[len(SPLIT_PROFILE):] if split else raw)
+    if split and (not isinstance(state.get("panel_password"), str) or not state["panel_password"]):
+        raise _damaged_profile()
     if "username" not in state and "installation" in state and "root" in state:
         # Older versions used the actual OS login as the field name for its password.
         fields = {
@@ -307,6 +315,9 @@ def read_state(path, *, protect_legacy=False, expected_installation=None, expect
             and isinstance(state[name], str)
             and re.fullmatch(r"[A-Za-z0-9!@%+,._=-]{36}", state[name])
         ]
+        # "panel_password" itself was also a valid legacy OS login.
+        if len(names) == 2 and "panel_password" in names:
+            names.remove("panel_password")
         if len(names) != 1:
             raise ValueError(tr(
                 "Не удалось определить сохранённый логин из старого файла установки.",

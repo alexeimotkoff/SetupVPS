@@ -131,21 +131,30 @@ def verify(state, original, host_key, boot, selected):
             "verified initial applications")
     if not panel:
         require(state["ports"].keys() == {"ssh"} and console("test ! -e /root/3x-ui && echo OK") == "OK"
-                and "db" not in state and "panel_path" not in state, "no panel or panel credentials")
+                and not {"db", "panel_path", "panel_password"}.intersection(state), "no panel or panel credentials")
         report("No panel or SSH forwarding")
 
 
 def panel_snapshot(state, *, seed=False):
     """Keep the synthetic client's actual credentials and routing in memory only."""
     from setupvps.server import provision, vps_client, vps_trojan
-    from setupvps.server.panel_api import Panel
+    from setupvps.server.panel_api import Panel, PanelRejected
 
     endpoint = f"http://127.0.0.1:{state['ports']['local']}" + state["panel_path"]
     with subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
                            "guest", "echo READY && cat >/dev/null"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc, openssh.ssh_deadline(proc, 150):
         require(proc.stdout.readline().strip() == b"READY", "panel tunnel")
-        panel = Panel(endpoint, state["username"], state["user_password"], version=provision.VERSION)
+        require(state["panel_password"] not in (state["root"], state["user_password"], state["db"]),
+                "independent administrator password")
+        panel = Panel(endpoint, state["username"], state["panel_password"], version=provision.VERSION)
+        if seed:
+            try:
+                Panel(endpoint, state["username"], state["user_password"])
+            except PanelRejected:
+                report("Panel login verified, OS password rejected")
+            else:
+                raise AssertionError("Panel accepted the OS password")
         if seed:
             panel.request("panel/api/inbounds/add", {
                 "protocol": "trojan", "tag": "fixture", "enable": True, "port": 29101, "listen": "127.0.0.1",

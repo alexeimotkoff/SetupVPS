@@ -130,7 +130,7 @@ This releases the alias and archives the keys and saved installation data on the
 
 ## Connect to the VPS and open the panel
 
-For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the desktop. Base profiles have an SSH alias and the OS user and root passwords. Installing 3x-ui adds panel forwarding and database credentials. Follow these steps to open the panel.
+For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the desktop. Base profiles have an SSH alias and the OS user and root passwords. A new 3x-ui installation reuses the OS username and generates a separate 36-character password before setup or addition. A retry uses the saved password. Older profiles without it keep using the OS password, even during an interrupted addition. Setup never rotates an existing administrator password. Use a current client on every PC. Earlier clients cannot open a profile with separate credentials. Follow these steps to open the panel.
 
 1. On your PC, open the folder containing `setup.cmd` in File Explorer. Type `powershell` in the address bar and press **Enter**. Display the saved panel URL and password with your alias. These details are available even when the VPS is offline.
 
@@ -144,7 +144,7 @@ For SSH only, run `ssh my-vps` or use **Connect** and **SSH console** on the des
    ssh my-vps
    ```
 
-3. **Leave the SSH window open.** On the same PC, paste the entire panel URL beginning with `http://127.0.0.1` into a browser. Include the port and path. Sign in with the shared SSH and 3x-ui username and the user and 3x-ui password.
+3. **Leave the SSH window open.** On the same PC, paste the entire panel URL beginning with `http://127.0.0.1` into a browser. Include the port and path. Use **3x-ui username** and **3x-ui password**.
 4. When finished, type `exit` in the SSH window. Panel access requires an active tunnel. Reconnect with `ssh my-vps` and open the same URL next time. Configured VPN connections continue working when you close SSH.
 
 For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stays blank while the tunnel is active. Press **Ctrl+C** to close it.

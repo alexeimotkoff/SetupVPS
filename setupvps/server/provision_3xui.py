@@ -21,6 +21,33 @@ PREVIOUS_COMMIT = "c621ba9014a6aa21fd7c9ecf45655e44e24ebf13"
 PREVIOUS_IMAGE = "setup-vps/3x-ui:3.11.0"
 
 
+def panel_password(state):
+    """Profiles created before separate credentials keep their original password."""
+    return state.get("panel_password", state.get("user_password"))
+
+
+def initialize_admin(compose, username, password, port, path):
+    # The pinned panel's setting command initializes the schema, but takes
+    # passwords only via argv. Hash locally with Debian/Ubuntu's libxcrypt.
+    import ctypes
+
+    lib = ctypes.CDLL("libcrypt.so.1")
+    lib.crypt_gensalt.restype = lib.crypt.restype = ctypes.c_char_p
+    salt = lib.crypt_gensalt(b"$2b$", 10, None, 0)
+    hashed = salt and lib.crypt(password.encode(), salt)
+    if not hashed or not re.fullmatch(rb"\$2b\$10\$[./A-Za-z0-9]{53}", hashed):
+        raise RuntimeError("3x-ui bcrypt")
+    compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "/app/x-ui", "3xui",
+            "setting", "-port", str(port), "-webBasePath", path, "-listenIP", "0.0.0.0", quiet=True)
+    # A lost reply can precede the panel-configured marker. Never replace
+    # an existing administrator, even when resuming before the first login.
+    sql = (b"BEGIN; LOCK TABLE users IN EXCLUSIVE MODE;\n"
+           b"INSERT INTO users (username, password) SELECT :'login', '" + hashed +
+           b"' WHERE NOT EXISTS (SELECT FROM users);\nCOMMIT;\n")
+    compose("exec", "-T", "postgres", "psql", "-Xq", "-v", "ON_ERROR_STOP=1",
+            "-U", "xui", "-d", "xui", "-v", "login=" + username, data=sql, quiet=True)
+
+
 class Application:
     def __init__(self, host, request, distro, suite, arch):
         self.host = host
@@ -37,7 +64,7 @@ class Application:
         if not isinstance(password, str) or not re.fullmatch(r"[a-zA-Z0-9]{16,128}", password):
             raise ValueError(host.tr("Некорректный пароль базы данных 3x-ui.",
                                      "Invalid 3x-ui database password."))
-        settings = [password, host.saved_panel_path(self.state), self.state["user_password"]]
+        settings = [password, host.saved_panel_path(self.state), panel_password(self.state)]
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
     def preflight_dependency(self, dependency, *, adding):
@@ -112,7 +139,7 @@ class Application:
         host.wait_database()
         if "3xui" in stopped:
             host.compose("start", "3xui")
-        host.wait_panel(self.state["username"], self.state["user_password"], ports["panel"],
+        host.wait_panel(self.state["username"], panel_password(self.state), ports["panel"],
                         host.saved_panel_path(self.state))
         host.check_database(self.state["username"])
         host.verify_security()
@@ -697,28 +724,7 @@ class Stack:
                 "Создание администратора 3x-ui в PostgreSQL",
                 "Creating the 3x-ui administrator in PostgreSQL",
             ))
-            # Keep the password out of Docker's stored command.
-            set_admin = (
-                'IFS= read -r pw && exec /app/x-ui setting -username "$1" -password "$pw" '
-                '-port "$2" -webBasePath "$3" -listenIP 0.0.0.0'
-            )
-            self.compose(
-                "run",
-                "--rm",
-                "--no-deps",
-                "-T",
-                "--entrypoint",
-                "/bin/sh",
-                "3xui",
-                "-c",
-                set_admin,
-                "setup-vps",
-                username,
-                str(ports["panel"]),
-                base_path,
-                data=(state["user_password"] + "\n").encode(),
-                quiet=True,
-            )
+            initialize_admin(self.compose, username, panel_password(state), ports["panel"], base_path)
         self.event(phase="panel", progress=self.tr(
             "Запуск контейнера 3x-ui и проверка версий",
             "Starting the 3x-ui container and checking versions",
@@ -742,10 +748,10 @@ class Stack:
             "Вход в веб-панель и проверка настроек",
             "Signing in to the web panel and checking its settings",
         ))
-        panel = self.wait_panel(username, state["user_password"], ports["panel"], base_path)
+        panel = self.wait_panel(username, panel_password(state), ports["panel"], base_path)
         if first and self.configure_panel(panel, ports["panel"], base_path):
             self.compose("restart", "3xui", quiet=True)
-            panel = self.wait_panel(username, state["user_password"], ports["panel"], base_path)
+            panel = self.wait_panel(username, panel_password(state), ports["panel"], base_path)
         if first:
             self.event(progress=self.tr(
                 "Настройка журналов Xray для защиты VPN-подключений",

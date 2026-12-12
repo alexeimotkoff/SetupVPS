@@ -134,6 +134,22 @@ class ApplicationProvisionTests(unittest.TestCase):
         for choice in (None, 29956):
             self.assertEqual(provision.assigned_ports(path, None, choice, extend=True), ports)
 
+    def test_panel_digest_retains_legacy_value_and_rejects_unapproved_drift(self):
+        state = dict(username="operator", user_password="legacy", db="x" * 36, panel_path="/fixture/",
+                     apps=["3x-ui"])
+        req = {"state": state}
+        platform = ("debian", "bookworm", "amd64")
+        record, _, _ = provision.application_plan(req, platform)
+        expected = hashlib.sha256(json.dumps([state["db"], "/fixture/", "legacy"]).encode()).hexdigest()
+        self.assertEqual(record["settings_digests"]["3x-ui"], expected)
+        self.data.mkdir(parents=True)
+        (self.data / "applications.json").write_text(json.dumps(record))
+        state["panel_password"] = "separate"
+        with self.assertRaisesRegex(ValueError, "settings differ"):
+            provision.application_plan(req, platform)
+        state.update(user_password="changed", panel_password="legacy")
+        self.assertEqual(provision.application_plan(req, platform)[0], record)
+
     def test_configured_stack_starts_only_stopped_containers_before_checks(self):
         host = Mock(DATA=self.data)
         host.tr = provision.tr

@@ -118,7 +118,8 @@ class ReceiptTests(unittest.TestCase):
         else:
             self.assertEqual(shlex.split(command), [sys.executable, "setup_vps.py", "--credentials-by-alias", "my-vps"])
         self.assertRegex(report, r"Первое VPN-подключение\s+24443/tcp")
-        self.assertRegex(report, r"Пароль пользователя и 3x-ui +example-panel-password")
+        self.assertRegex(report, r"Пароль ОС +example-panel-password")
+        self.assertRegex(report, r"Пароль 3x-ui +example-panel-password")
         self.assertRegex(report, r"Пароль root для su - +example-root-password")
         (direct,) = [line for line in lines if line.startswith("ssh ") and line != "ssh my-vps"]
         folder = "~/.ssh/vps-setup/instances/12345678-1234-4abc-8def-123456789abc"

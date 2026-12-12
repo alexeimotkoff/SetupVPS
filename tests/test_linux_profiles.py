@@ -27,6 +27,21 @@ class LinuxProfileTests(unittest.TestCase):
         language.start()
         self.addCleanup(language.stop)
 
+    def test_old_json_reader_stops_on_split_credentials_and_legacy_login_still_works(self):
+        use_test_keyring(self)
+        legacy = dict(root="example", installation="example", panel_password="p" * 36)
+        self.path.write_text(json.dumps(legacy))
+        state = profiles.read_state(self.path)
+        self.assertEqual(state["username"], "panel_password")
+        self.assertEqual(installer.panel_password(state), "p" * 36)
+        state["panel_password"] = "new-fixture"
+        profiles.save_state(self.path, state)
+        before = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            profiles._profile_json(profiles._open_linux_profile(before)[2])
+        self.assertEqual(profiles.read_state(self.path), state)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_legacy_read_encrypt_on_save_archive_and_update(self):
         keys = use_test_keyring(self)
         original = json.dumps(self.state).encode()

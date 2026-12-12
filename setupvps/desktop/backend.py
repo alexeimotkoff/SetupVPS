@@ -322,7 +322,7 @@ class _Session:
                     "The operation parameters conflict with the profile data."
                 ))
             request = {"installation": state["installation"], "action": action,
-                       "panel_password": state["user_password"], **params}
+                       "panel_password": installer.panel_password(state), **params}
             # A missing language denotes Russian in earlier versions of the service.
             if get_language() == "en":
                 request["language"] = "en"
@@ -418,16 +418,16 @@ class DesktopBackend:
     def credentials(self, state):
         alias = state["alias"]
         has_panel = applications.PANEL_APP in profiles.connection_apps(state)
-        username = tr("Логин ОС и 3x-ui", "OS and 3x-ui username") if has_panel else tr("Логин ОС", "OS username")
-        password = tr("Пароль ОС и 3x-ui", "OS and 3x-ui password") if has_panel else tr("Пароль ОС", "OS password")
         rows = [
             (tr("IP сервера", "Server IP"), state["host"], False),
-            (username, state["username"], False),
-            (password, state.get("user_password"), True),
+            (tr("Логин ОС", "OS username"), state["username"], False),
+            (tr("Пароль ОС", "OS password"), state.get("user_password"), True),
             (tr("Пароль root для su -", "Root password for su -"), state.get("root"), True),
         ]
         if has_panel:
             rows.extend([
+                (tr("Логин 3x-ui", "3x-ui username"), state["username"], False),
+                (tr("Пароль 3x-ui", "3x-ui password"), installer.panel_password(state), True),
                 (tr("Пользователь и база PostgreSQL", "PostgreSQL user and database"), "xui", False),
                 (tr("Пароль PostgreSQL", "PostgreSQL password"), state.get("db"), True),
             ])
@@ -680,7 +680,8 @@ class DesktopBackend:
                         "Another installation is already saved under this alias."
                     ))
                 panel_path = state.get("panel_path")
-                log.hide(state["root"], state.get("user_password"), state.get("db"), panel_path if panel_path != "/" else None)
+                log.hide(state["root"], state.get("user_password"), state.get("db"), state.get("panel_password"),
+                         panel_path if panel_path != "/" else None)
                 log.step(tr(
                     "VPS · Обновление серверных утилит для {alias}",
                     "VPS · Updating server tools for {alias}"

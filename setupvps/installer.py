@@ -26,6 +26,7 @@ from .applications import (
     APPLICATIONS, DEFAULT_APPS, PANEL_APP, SPEEDTEST_APP, app_forwards, installed_apps, parse_app_ids, planned_apps,
 )
 from .server.panel_api import check_panel_token
+from .server.provision_3xui import panel_password
 from .server.provision import (
     APT_DAILY_READY,
     APT_DAILY_READY_EN,
@@ -130,24 +131,20 @@ def receipt(alias, host, key, state, *, sshdir=None):
 
     details = tr(
         "Данные для входа\n"
-        "   Логин SSH и 3x-ui            {username}\n"
-        "   Пароль пользователя и 3x-ui  {user_password}\n"
+        "   Логин ОС (SSH)               {username}\n"
+        "   Пароль ОС                    {user_password}\n"
         "   Пароль root для su -         {root}",
         "Login details\n"
-        "   SSH and 3x-ui username       {username}\n"
-        "   User and 3x-ui password      {user_password}\n"
+        "   OS username (SSH)            {username}\n"
+        "   OS password                  {user_password}\n"
         "   Root password for su -       {root}",
-    ) if has_panel else tr(
-        "Данные для входа\n"
-        "   Логин SSH                    {username}\n"
-        "   Пароль пользователя          {user_password}\n"
-        "   Пароль root для su -         {root}",
-        "Login details\n"
-        "   SSH username                {username}\n"
-        "   User password               {user_password}\n"
-        "   Root password for su -       {root}",
-    )
-    sections.append(details.format(**state))
+    ).format(**state)
+    if has_panel:
+        details += tr(
+            "\n   Логин 3x-ui                  {}\n   Пароль 3x-ui                 {}",
+            "\n   3x-ui username               {}\n   3x-ui password               {}",
+        ).format(state["username"], panel_password(state))
+    sections.append(details)
     if ports:
         roles = tr(
             "Порты сервера\n"
@@ -901,7 +898,8 @@ def install(args, log, *, guard=None):
             profiles.save_state(statepath, state)
         username = state["username"]
         log.hide(
-            state["root"], state["user_password"], state.get("db"), base_path if base_path != "/" else None
+            state["root"], state["user_password"], state.get("db"), state.get("panel_password"),
+            base_path if base_path != "/" else None
         )
         if (
             not recovering_path and state.get("layout") == 3
@@ -1305,7 +1303,8 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
                 "Local rollback was interrupted for this alias",
             ))
         base_path = state.get("panel_path")
-        log.hide(state["root"], state.get("user_password"), state.get("db"), base_path if base_path != "/" else None)
+        log.hide(state["root"], state.get("user_password"), state.get("db"), state.get("panel_password"),
+                 base_path if base_path != "/" else None)
         key = profiles.identity_relative(alias, state)
         identity = sshdir / key
         trust = profiles.trust_option(key, state) or "~/.ssh/known_hosts"
@@ -1437,7 +1436,7 @@ def provision(
         requested_port = getattr(args, "vpn_port", None) or requested_port
     fields = ("installation", "username", "apps", "app_status", "base_verified", "ports", "speedtest")
     if add_apps is None or PANEL_APP in payload_ids:
-        fields += ("root", "user_password", "db", "panel_path", "app_settings")
+        fields += ("root", "user_password", "panel_password", "db", "panel_path", "app_settings")
     request = {
         "state": {k: state[k] for k in fields if k in state},
         "pub": pub,
@@ -1708,6 +1707,7 @@ def prepare_app_credentials(state, app_id, settings):
             settings["panel_path"] = f"/{segment}/"
         state["panel_path"] = settings["panel_path"]
         state["db"] = secrets.token_hex(26)
+        state["panel_password"] = profiles.password()
         if "vpn_port" in settings:
             state["vpn_port"] = settings["vpn_port"]
     state.setdefault("app_settings", {})[app_id] = settings
@@ -1920,7 +1920,8 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
                     prepare_app_credentials(state, app_id, settings.get(app_id, {}))
                 status.setdefault(app_id, "pending")
             path = state.get("panel_path")
-            log.hide(state["root"], state.get("user_password"), state.get("db"), path if path != "/" else None)
+            log.hide(state["root"], state.get("user_password"), state.get("db"), state.get("panel_password"),
+                     path if path != "/" else None)
             profiles.save_state(statepath, state)
             args = SimpleNamespace(alias=alias, initial_port=22, bootstrap_key=None, bootstrap_user="root",
                                    vpn_port=settings.get(PANEL_APP, {}).get("vpn_port"))
