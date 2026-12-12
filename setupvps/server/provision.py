@@ -1791,7 +1791,8 @@ class Speedtest:
 
     def preflight_sources(self):
         with optional_speedtest():
-            if not speedtest_binary():
+            # A minimal SSH image may only get its CA bundle with the required base packages.
+            if not speedtest_binary() and installed("ca-certificates"):
                 speedtest_package(self.arch)
 
     def install(self, *, locked=False):

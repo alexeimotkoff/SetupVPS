@@ -298,6 +298,7 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.apt_error = None
         self.deb_status = ""
         self.deb_arch = "amd64"
+        self.ca_status = "installed"
         self.p(provision, "Path", side_effect=lambda path: Path(path) if str(path).startswith(tempfile.gettempdir())
                else self.root / str(path).lstrip("/"))
         self.binary = self.root / "usr/bin/speedtest"
@@ -309,7 +310,7 @@ class ApplicationProvisionTests(unittest.TestCase):
             if args[:2] == ("dpkg", "--print-architecture"):
                 return self.deb_arch
             if args[0] == "dpkg-query":
-                return self.deb_status if args[-1] == "speedtest" else "installed"
+                return {"speedtest": self.deb_status, "ca-certificates": self.ca_status}.get(args[-1], "installed")
             if str(args[0]).endswith("/speedtest"):
                 self.versions.append(args)
                 if not self.binary.exists():
@@ -347,6 +348,27 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertFalse(any("docker" in command for command in self.commands))
         self.assertFalse(self.project.exists())
         self.assertIn({"ports": {"ssh": 22001}}, self.events)
+
+    def test_minimal_host_waits_for_required_ca_bundle_before_fetching_ookla(self):
+        req = self.speedtest_host(adding=False)
+        self.ca_status = ""
+        provision.Speedtest("amd64").preflight_sources()
+        self.download.assert_not_called()
+        self.ca_status = "installed"
+        provision.deploy(req)
+        self.assertEqual(self.app_status(), {"speedtest": "verified"})
+        self.assertEqual(self.download.call_count, 1)
+        self.assertEqual(self.debs, [self.package])
+
+    def test_failed_preflight_is_not_repeated_after_handoff_or_reboot(self):
+        req = self.speedtest_host(adding=False)
+        req["speedtest"] = False
+        provision.deploy(req)
+        self.download.assert_not_called()
+        self.assertEqual(self.debs, [])
+        self.assertEqual(self.versions, [])
+        self.assertEqual(self.app_status(), {"speedtest": "failed"})
+        self.assertIn({"applied": True}, self.events)
 
     def test_optional_failure_and_retry_after_lost_reply_preserve_configured_panel(self):
         req = self.speedtest_host(panel=True)
@@ -434,6 +456,7 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertEqual(self.app_status(), {"speedtest": "failed"})
         self.assertEqual(self.download.call_count, 0)
         self.deb_arch = "amd64"
+        self.ca_status = "installed"
         self.p(provision, "apt_daily_session", side_effect=BlockingIOError("locked"))
         provision.deploy(req)
         self.assertEqual(self.app_status(), {"speedtest": "failed"})

@@ -337,7 +337,8 @@ class ProfilePage(QWidget):
                 address_row.addWidget(panel)
         layout.addLayout(address_row)
         if state.get("speedtest_status") == "failed":
-            layout.addWidget(label(speedtest_warning(), "hint"))
+            self.speedtest_hint = label(speedtest_warning(), "hint")
+            layout.addWidget(self.speedtest_hint)
         if self.ready:
             self.loaded = label("", "muted")
             layout.addWidget(self.loaded)
@@ -629,6 +630,10 @@ class ProfilePage(QWidget):
     def set_connection(self, connected, *, connecting=False):
         self.connected = connected
         self.connecting = connecting
+        if self.state.get("speedtest_status") == "failed":
+            self.speedtest_hint.setVisible(
+                not connected or applications.SPEEDTEST_APP not in self.owner.backend.connected_apps(self.state)
+            )
         if not connected and self.has_panel:
             self.snapshot = self.displayed_snapshot = None
             for table in (self.inbounds, self.clients, self.ports):
@@ -1301,12 +1306,14 @@ class MainWindow(QMainWindow):
                                on_retry=lambda: self.retry_install(alias, draft))
         self.replace(page)
 
-        def completed(_):
+        def completed(result):
             page.complete()
-            self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
+            warning = result and result.get("speedtest_status") == "failed"
+            message = speedtest_warning() if warning else tr(
                 "Установка завершена. Данные для входа сохранены на этом ПК.",
                 "Installation complete. Your login details are saved on this PC."
-            )))
+            )
+            self.reload_profiles(preferred=alias, after=lambda: self.notice(message, bool(warning)))
 
         def failed(error):
             page.interrupt(error)
@@ -1350,7 +1357,8 @@ class MainWindow(QMainWindow):
                       lambda progress: self.backend.add_applications(state, requested, options, progress,
                                                                      on_phase=page.phase_changed.emit),
                       completed, failed, unlock_state=state,
-                      report_result=lambda success, result: self.report_install_result(state, success, result, added_apps=requested))
+                      report_result=lambda success, result: self.report_install_result(
+                          state, success, result, added_apps=requested))
 
     def retry_install(self, alias, draft):
         def resume():

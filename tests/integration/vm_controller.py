@@ -348,14 +348,21 @@ if __name__ == "__main__":
             smoke(sys.argv[1], int(sys.argv[2]), sys.argv[3])
         except Exception as error:
             report("Failed with " + type(error).__name__)
-            for path in STATE.parent.glob("logs/guest-*.log"):
-                for line in path.read_text(errors="replace").splitlines():
-                    location = re.search(r"\] provision\.py:(\d{1,5}) ", line)
+            # RunLog writes under the isolated controller home. Emit only known categories and locations.
+            diagnostic = str(error)
+            for path in HOME.glob("logs/guest-*.log"):
+                lines = path.read_text(errors="replace").splitlines()
+                for line in lines:
+                    location = re.search(r"\] (provision(?:_3xui)?\.py):(\d{1,5}) ", line)
                     if location:
-                        report("Guest provision.py line " + location[1])
+                        report(f"Guest {location[1]} line {location[2]}")
+                diagnostic += "\n" + "\n".join(lines[-50:])
             for hint in ("APT", "certificate", "resolve", "timed out", "403 Forbidden", "host key",
-                         "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service"):
-                if hint.lower() in str(error).lower():
+                         "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service",
+                         "429", "toomanyrequests", "network is unreachable", "connection reset", "unexpected EOF",
+                         "failed to fetch", "failed to solve", "no space left", "npm error", "proxy.golang.org",
+                         "registry-1.docker.io", "out of memory", "exit code: 137", "Docker Compose"):
+                if hint.lower() in diagnostic.lower():
                     report("Diagnostic category " + hint)
             for frame in traceback.extract_tb(error.__traceback__)[-5:]:
                 report(f"{Path(frame.filename).name} {frame.name} line {frame.lineno}")

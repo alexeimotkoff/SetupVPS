@@ -517,6 +517,11 @@ class DesktopUiTests(DesktopUiCase):
         self.assertEqual(len(warnings), 1)
         self.assertFalse(page.tabs.isAncestorOf(warnings[0]))
         self.assertTrue(page.ready)
+        with patch.object(self.backend, "connected_apps", return_value=("3x-ui", "speedtest")):
+            page.set_connection(True)
+            self.assertTrue(warnings[0].isHidden())
+            page.set_connection(False)
+            self.assertFalse(warnings[0].isHidden())
 
     def test_legacy_profile_keeps_delete_and_copy_visible_alongside_its_recovery_action(self):
         del self.backend.states["demo"]["panel_path"]
