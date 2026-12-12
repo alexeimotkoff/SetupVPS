@@ -163,7 +163,9 @@ A failed check keeps the original profile. If the connection or save fails, retr
 
 ## Check server health
 
-Select **Server health** on a configured VPS. Each check opens a separate SSH session using the saved key, host key, user, installation ID and root access. You can check a server with no panel or a failed inventory. **Refresh** starts a new check. **Cancel** stops it. Closing the window or choosing another profile discards late replies. Nothing runs on a schedule.
+Select **Server health** on a configured VPS. Each check opens a separate SSH session using the saved key, host key, user, installation ID and root access. You can check a server with no panel or a failed inventory. **Refresh** starts a new check. **Cancel** stops it. Closing the window or choosing another profile discards late replies.
+
+While the window is visible, the app requests fresh readings every 5 seconds by default. Choose 5, 10, 30 or 60 seconds, or **Manual**. The app remembers your choice on this PC. It skips ticks while another task is running or a modal dialog is open. Slow SSH connections can extend the time between readings. Cancellation or a failed check pauses the timer for this window. Select an interval to resume.
 
 | Reading | What it means |
 | --- | --- |

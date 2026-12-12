@@ -1248,7 +1248,8 @@ class MainWindow(QMainWindow):
         job = Operation(self, title, work, success, failure, unlock_state, report_result)
         self.job = job
         self.set_busy(True)
-        self.notice(title + "…")
+        if title:
+            self.notice(title + "…")
         job.progress.connect(self.progress, Qt.ConnectionType.QueuedConnection)
         job.finished.connect(self.finished, Qt.ConnectionType.QueuedConnection)
         job.start()
@@ -1285,7 +1286,8 @@ class MainWindow(QMainWindow):
                     self.select_profile(self.profiles.currentItem())
                 return
             if job.error is None:
-                self.notice()
+                if job.title:
+                    self.notice()
                 if job.success is not None:
                     job.success(job.value)
             elif job.failure is not None:

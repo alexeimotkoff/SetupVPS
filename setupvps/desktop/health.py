@@ -1,9 +1,11 @@
-"""One explicit check at a time. Only the current dialog retains results."""
+"""Refresh visible server readings one check at a time, without retaining history."""
 
 import threading
 
-from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QProgressBar, QScrollArea, QWidget
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QProgressBar, QScrollArea, QWidget,
+)
 
 from .. import applications
 from ..server.health import DISKS, ERRORS
@@ -61,7 +63,20 @@ def reading(key, data):
     return text
 
 
-def results(state, data, narrow):
+def update_field(field, key, data):
+    value = data.get(key)
+    alert = isinstance(value, str) and value in (*ERRORS, "public", "required", "pending", "failed", "stopped")
+    role = "error" if alert else None
+    if field.property("role") != role:
+        field.setProperty("role", role)
+        field.style().unpolish(field)
+        field.style().polish(field)
+    text = reading(key, data)
+    if field.text() != text:
+        field.setText(text)
+
+
+def results(state, data, narrow, fields):
     widget = QWidget()
     widget.setObjectName("scrollBody")
     layout = QGridLayout(widget)
@@ -78,9 +93,8 @@ def results(state, data, narrow):
         grid.addWidget(label(heading, "profileName"), 0, 0, 1, 2)
         for row, (key, name) in enumerate(rows, 1):
             grid.addWidget(label(name, "muted"), row, 0)
-            value = data.get(key)
-            alert = isinstance(value, str) and value in (*ERRORS, "public", "required", "pending", "failed", "stopped")
-            field = label(reading(key, data), "error" if alert else None)
+            field = fields[key] = label()
+            update_field(field, key, data)
             field.setObjectName("health_" + key)
             grid.addWidget(field, row, 1)
         grid.setColumnStretch(1, 1)
@@ -129,10 +143,32 @@ class HealthDialog(FormDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.state = state
         self._cancel = None
+        status = QHBoxLayout()
         self.when = label("", "muted")
-        self.body.addWidget(self.when)
+        status.addWidget(self.when, 1)
+        self.period = QComboBox()
+        self.period.setObjectName("healthInterval")
+        self.period.setAccessibleName(tr("Интервал обновления", "Refresh interval"))
+        self.period.addItem(tr("Вручную", "Manual"), 0)
+        for seconds in (5, 10, 30, 60):
+            self.period.addItem(tr("Каждые {} с", "Every {} s").format(seconds), seconds)
+        saved = str(owner.settings.value("healthInterval", 5))
+        index = next((i for i in range(self.period.count()) if str(self.period.itemData(i)) == saved), 1)
+        self.period.setCurrentIndex(index)
+        status.addWidget(self.period)
+        self.body.addLayout(status)
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.tick)
+        self.period.currentIndexChanged.connect(self.schedule)
+        self.period.currentIndexChanged.connect(
+            lambda: owner.settings.setValue("healthInterval", self.period.currentData()))
+        self.finished.connect(self.timer.stop)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
+        policy = self.progress.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.progress.setSizePolicy(policy)
         self.body.addWidget(self.progress)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -148,8 +184,28 @@ class HealthDialog(FormDialog):
         buttons.addWidget(self.refresh)
         self.body.addLayout(buttons)
         self.data = None
+        self.fields = {}
         self.narrow = False
         self.resize(750, 590)
+
+    def schedule(self):
+        seconds = self.period.currentData()
+        self.timer.stop()
+        if seconds:
+            self.timer.start(seconds * 1000)
+
+    def tick(self):
+        if self.timer.isActive() and self.isVisible() and not self.isMinimized() and not QApplication.activeModalWidget():
+            self.check(automatic=True)
+
+    def display(self, data, *, rebuild=False):
+        if rebuild or self.data is None or any((k in data) != (k in self.data) for k in DISKS[1:]):
+            self.fields.clear()
+            self.scroll.setWidget(results(self.state, data, self.narrow, self.fields))
+        else:
+            for key, field in self.fields.items():
+                update_field(field, key, data)
+        self.data = data
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -157,7 +213,7 @@ class HealthDialog(FormDialog):
         if narrow != self.narrow:
             self.narrow = narrow
             if self.data:
-                self.scroll.setWidget(results(self.state, self.data, narrow))
+                self.display(self.data, rebuild=True)
 
     @property
     def checking(self):
@@ -172,10 +228,12 @@ class HealthDialog(FormDialog):
             self._cancel.set()
             self.stop.setEnabled(False)
 
-    def check(self):
+    def check(self, *, automatic=False):
         owner = self.parent()
-        if self._cancel or owner.busy or owner.closing_after_job:
+        if self._cancel or owner.busy or owner.closing_after_job or owner.health_dialog is not self:
             return
+        if not automatic:
+            self.schedule()
         state = self.state
         cancel = self._cancel = threading.Event()
         self.progress.show()
@@ -193,8 +251,13 @@ class HealthDialog(FormDialog):
             self.progress.hide()
             self.stop.hide()
             self.refresh.setEnabled(True)
-            owner.notice()
+            if not automatic:
+                owner.notice()
             if cancel.is_set() or error:
+                # A failed login must never become a repeated authentication attempt.
+                self.timer.stop()
+                with QSignalBlocker(self.period):
+                    self.period.setCurrentIndex(0)
                 message = tr("Проверка отменена.", "Check cancelled.") if cancel.is_set() else str(error)
                 if self.scroll.widget():
                     message += tr(" Данные устарели.", " Data is stale.")
@@ -202,13 +265,12 @@ class HealthDialog(FormDialog):
                     self.when.clear()
             else:
                 data, complete = result
-                self.data = data
-                self.scroll.setWidget(results(state, data, self.narrow))
+                self.display(data)
                 self.when.setText(tr("Последняя проверка · ", "Last checked · ") +
                                   QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
                 message = "" if complete else tr("Получена только часть данных.", "Only partial results received.")
             self.message.setText(message)
             self.message.setVisible(bool(message))
 
-        owner.run_task(title(), lambda _: owner.backend.server_health(state, cancel), done,
-                       lambda error: done(error=error), state)
+        owner.run_task("" if automatic else title(), lambda _: owner.backend.server_health(state, cancel), done,
+                       lambda error: done(error=error), None if automatic else state)

@@ -11,6 +11,7 @@ from tests.desktop.test_desktop_backend import DesktopBackendFixture
 from tests.desktop.test_desktop_ui import DesktopUiCase, QT_AVAILABLE
 
 if QT_AVAILABLE:
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QLabel, QPushButton
 
 
@@ -145,6 +146,75 @@ class HealthUiTests(DesktopUiCase):
         self.assertEqual(dialog.when.text(), stamp)
         self.assertIn("7.5%", dialog.findChild(QLabel, "health_cpu").text())
 
+    def test_timer_updates_in_place_and_remembers_manual_mode(self):
+        calls = []
+
+        def read(state, cancel):
+            calls.append(state["alias"])
+            return {"cpu": len(calls), "ssh": "running", "panel": "stopped" if len(calls) == 1 else "running"}, True
+
+        self.backend.server_health = read
+        self.button(self.window.page, "serverHealth")
+        self.until(lambda: not self.window.busy)
+        dialog = self.window.health_dialog
+        self.assertEqual(dialog.timer.interval(), 5000)
+        self.assertEqual([dialog.period.itemData(i) for i in range(dialog.period.count())], [0, 5, 10, 30, 60])
+        dialog.resize(440, 350)
+        self.app.processEvents()
+        cpu = dialog.findChild(QLabel, "health_cpu")
+        panel = dialog.findChild(QLabel, "health_panel")
+        self.assertEqual(cpu.text(), "1%")
+        self.assertEqual(panel.property("role"), "error")
+        bar = dialog.scroll.verticalScrollBar()
+        bar.setValue(30)
+        dialog.period.setCurrentIndex(2)
+        self.assertEqual(dialog.timer.interval(), 10000)
+        dialog.timer.setInterval(80)
+        self.until(lambda: cpu.text() != "1%")
+        dialog.period.setCurrentIndex(0)
+        count = len(calls)
+        self.assertEqual(cpu.text(), f"{count}%")
+        self.assertIsNone(panel.property("role"))
+        self.assertEqual(bar.value(), 30)
+        self.assertFalse(dialog.timer.isActive())
+        QTest.qWait(120)
+        self.assertEqual(len(calls), count)
+        dialog.reject()
+        self.button(self.window.page, "serverHealth")
+        self.until(lambda: not self.window.busy)
+        self.assertFalse(self.window.health_dialog.timer.isActive())
+        self.assertEqual(len(calls), count + 1)
+
+    def test_automatic_checks_skip_busy_ticks_and_stop_on_error_or_close(self):
+        calls = []
+
+        def read(state, cancel):
+            calls.append(cancel)
+            if len(calls) == 2:
+                self.backend.release.wait(3)
+                raise ValueError("SSH")
+            return {"cpu": 12}, True
+
+        self.backend.server_health = read
+        self.button(self.window.page, "serverHealth")
+        self.until(lambda: not self.window.busy)
+        dialog = self.window.health_dialog
+        self.backend.release.clear()
+        dialog.timer.setInterval(45)
+        self.until(lambda: len(calls) == 2)
+        QTest.qWait(150)
+        self.assertEqual(len(calls), 2)
+        self.backend.release.set()
+        self.until(lambda: not self.window.busy)
+        self.assertFalse(dialog.timer.isActive())
+        self.assertEqual(dialog.period.currentData(), 0)
+        self.assertIn("устарели", dialog.message.text())
+        dialog.period.setCurrentIndex(1)
+        dialog.timer.setInterval(40)
+        dialog.reject()
+        QTest.qWait(100)
+        self.assertEqual(len(calls), 2)
+
     def test_long_alias_keeps_health_action_in_view_without_changing_the_request(self):
         alias = "W" * 56
         calls = []
@@ -194,6 +264,7 @@ class HealthUiTests(DesktopUiCase):
         self.backend.release.set()
         self.until(lambda: not self.window.busy)
         self.assertIsNone(dialog.scroll.widget())
+        self.assertFalse(dialog.timer.isActive())
         self.assertEqual(len(calls), 1)
         self.backend.release.clear()
         self.button(dialog, "refreshHealth")
