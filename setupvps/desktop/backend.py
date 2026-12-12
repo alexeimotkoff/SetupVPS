@@ -97,6 +97,43 @@ class _ServiceReplyError(ValueError):
     """The authenticated service answered, but could not complete the request."""
 
 
+def validate_snapshot(data):
+    """Check all values used by tables, selection and write dialogs, including legacy rows."""
+    def number(value, minimum=1, maximum=2**63 - 1):
+        return type(value) is int and minimum <= value <= maximum
+
+    def port(value):
+        return number(value, maximum=65535)
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def items(values, valid):
+        return isinstance(values, list) and all(valid(value) for value in values)
+
+    def inbound(row):
+        return (isinstance(row, dict) and port(row.get("port")) and text(row.get("protocol"))
+                and ("id" not in row or number(row["id"]))
+                and ("node_id" not in row or number(row["node_id"], minimum=0))
+                and all(isinstance(row.get(key, ""), str) for key in ("node", "remark", "tag"))
+                and isinstance(row.get("enabled"), bool) and isinstance(row.get("compatible", False), bool)
+                and items(row.get("clients"), text))
+
+    def client(row):
+        return (isinstance(row, dict) and text(row.get("name")) and items(row.get("ports"), port)
+                and ("id" not in row or number(row["id"])) and items(row.get("inbound_ids", []), number))
+
+    def mapping(row):
+        return isinstance(row, dict) and port(row.get("port")) and row.get("protocol") in ("tcp", "udp")
+
+    if not (isinstance(data, dict) and items(data.get("clients"), client)
+            and items(data.get("inbounds"), inbound) and items(data.get("ports"), mapping)):
+        raise _ServiceReplyError(tr(
+            "VPS вернул неполный или некорректный список подключений. Обновите данные или подключитесь снова.",
+            "The VPS returned an incomplete or invalid inventory. Refresh the lists or reconnect."
+        ))
+
+
 def _socket_request(connection, key, request):
     with connection.makefile("rb") as response:
         try:
@@ -123,6 +160,11 @@ def _socket_request(connection, key, request):
                 "The VPS did not confirm the result. Check its state before retrying."
             )) from None
     if isinstance(reply, dict) and reply.get("ok") is False:
+        if request["action"] == "snapshot":
+            raise _ServiceReplyError(tr(
+                "Служба управления отклонила запрос списков. Обновите данные или подключитесь снова.",
+                "The management service rejected the inventory request. Refresh the lists or reconnect."
+            ))
         message = reply.get("error")
         reason = message if isinstance(message, str) and message else tr(
             "Серверная операция завершилась ошибкой.",
@@ -134,17 +176,12 @@ def _socket_request(connection, key, request):
             "Некорректный ответ службы управления VPS.",
             "Invalid response from the VPS management service."
         ))
-    if not isinstance(reply.get("result"), dict):
+    if request["action"] == "snapshot":
+        validate_snapshot(reply.get("result"))
+    elif not isinstance(reply.get("result"), dict):
         raise _ServiceReplyError(tr(
             "VPS вернул неполный результат операции.",
             "The VPS returned an incomplete operation result."
-        ))
-    if request["action"] == "snapshot" and not all(
-        isinstance(reply["result"].get(field), list) for field in ("inbounds", "clients", "ports")
-    ):
-        raise _ServiceReplyError(tr(
-            "VPS вернул неполный список подключений.",
-            "The VPS returned an incomplete list of connections."
         ))
     return reply["result"]
 
@@ -322,11 +359,18 @@ class DesktopBackend:
         for path in sorted(self.store.glob("*.state"), key=lambda p: p.stem.casefold()):
             try:
                 state = self.profile(path.stem)
-                rows.append({"alias": path.stem, "host": state["host"], "verified": state.get("verified") is True,
-                             "description": state.get("description", "")})
+                if not isinstance(state.get("host"), str):
+                    raise ValueError
+                host = profiles.normalize_ip(state["host"])
+                description = profiles.normalize_description(state.get("description", ""))
+                rows.append({"alias": path.stem, "host": host, "verified": state.get("verified") is True,
+                             "description": description})
                 states[path.stem] = state
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                rows.append({"alias": path.stem, "host": "", "verified": False, "error": str(exc)})
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                rows.append({"alias": path.stem, "host": "", "verified": False, "error": tr(
+                    "Проверьте файл профиля и доступ к сохранённым данным.",
+                    "Check the profile file and access to saved credentials."
+                )})
         return rows, states
 
     def profiles(self):

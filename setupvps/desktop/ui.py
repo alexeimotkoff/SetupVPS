@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import applications
-from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY
+from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, validate_snapshot
 from .install import KeyUnlockRequired, install_phases, install_progress
 from . import send_windows_notification
 from .forms import (
@@ -183,9 +183,7 @@ def inbound_identity(inbound):
 
 def snapshot_rows(data):
     """Prepare all three tables before replacing any rows in the displayed snapshot."""
-    if not isinstance(data, dict) or not all(isinstance(data.get(key), list)
-                                             for key in ("inbounds", "clients", "ports")):
-        raise ValueError(tr("VPS вернул неполные данные.", "The VPS returned incomplete data."))
+    validate_snapshot(data)
     inbounds = data["inbounds"]
     by_id = {r["id"]: r for r in inbounds if "id" in r}
     local_by_port = {}

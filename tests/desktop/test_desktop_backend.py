@@ -333,6 +333,31 @@ class DesktopBackendTests(unittest.TestCase):
             self.assertEqual(self.backend.connect("DEMO", lambda _: None), SNAPSHOT)
             self.assertEqual(len(processes), 2)
 
+    def test_invalid_inventory_and_rejection_are_private_and_recoverable(self):
+        bad = dict(SNAPSHOT, clients=[{"name": "phone", "inbound_ids": [5], "ports": None}])
+        for lang, invalid, rejected in (("ru", "неполный", "отклонила"), ("en", "incomplete", "rejected")):
+            answers = iter([bad, bad, SNAPSHOT, ValueError("private command output"), bad, SNAPSHOT])
+
+            def reply(request):
+                result = next(answers)
+                if isinstance(result, ValueError):
+                    raise result
+                return result
+
+            with self.subTest(lang=lang), patch.dict(os.environ, SETUPVPS_LANGUAGE=lang), \
+                    patch.object(self.module, "SNAPSHOT_RETRY_DELAY", 0), self.transport(reply=reply) as fixture:
+                with self.assertRaisesRegex(ValueError, invalid):
+                    self.backend.connect("demo", lambda _: None)
+                self.assertFalse(self.backend.is_connected("demo"))
+                self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
+                for reason in (rejected, invalid):
+                    with self.assertRaisesRegex(ValueError, reason) as error:
+                        self.backend.manage("demo", "snapshot")
+                    self.assertNotIn("private", str(error.exception))
+                    self.assertTrue(self.backend.is_connected("demo"))
+                self.assertEqual(self.backend.manage("demo", "snapshot"), SNAPSHOT)
+                self.assertEqual([e["request"]["action"] for e in fixture[0]], ["snapshot"] * 6)
+
     def test_incomplete_snapshot_can_be_read_again_over_the_authenticated_session(self):
         answers = iter((SNAPSHOT, {"inbounds": [], "clients": []}, SNAPSHOT))
         with self.transport(reply=lambda request: next(answers)) as (_, processes, _, _):
