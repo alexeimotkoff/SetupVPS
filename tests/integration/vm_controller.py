@@ -276,16 +276,16 @@ def smoke(distro, port, scenario):
     require(HOME.name.startswith("setupvps-vm-") and pwd.getpwuid(os.getuid()).pw_dir == str(HOME)
             and (HOME / "monitor").is_socket() and not STATE.exists(), "isolated controller")
     release = {"debian": "debian 12", "debian13": "debian 13", "ubuntu": "ubuntu 24.04"}[distro]
-    # The recovery tty starts from cloud-init's final stage, after first-boot network jobs.
+    # Establish a framed reply on the booting tty before sending the OS identity probe.
     try:
-        system = console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"',
-                         timeout=480)
+        console(":", timeout=480)
     except TimeoutError:
         boot_log = (HOME / "boot.log").read_bytes().lower()
         for marker in ("linux version", "kernel panic", "out of memory", "wait online", "cloud-init", "login:"):
             if marker.encode() in boot_log:
                 report("Guest boot marker " + marker)
         raise
+    system = console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"')
     require(system == release, "guest release and systemd")
     report(release + " systemd recovery console ready")
     mode("Before bootstrap")

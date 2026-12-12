@@ -444,12 +444,12 @@ def run_install(settings, progress, *, on_phase=None, guard=None):
         try:
             return installer.install(args, log, guard=guard)
         except Exception as exc:
+            log.failed(exc)
             if log.ssh_denied and log.active_phase and log.active_phase[0] == "preflight":
-                exc = ValueError(tr(
+                raise ValueError(tr(
                     "SSH отклонил вход. Проверьте логин провайдера, пароль или SSH-ключ и его кодовую фразу.",
                     "SSH sign-in was rejected. Check the provider username, password or SSH key and passphrase.",
-                ))
-            log.failed(exc)
+                )) from None
             if isinstance(exc, KeyUnlockRequired):
                 raise
             raise ValueError(log.clean(str(exc))) from None

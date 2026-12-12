@@ -190,6 +190,7 @@ class RunLog:
                 self._show(safe)
 
     def step(self, stage, *, phase=None, checkpoint=None):
+        self.ssh_denied = False
         self.stage = self.clean(stage)
         self.write(tr("ЭТАП", "STAGE"), self.stage, show=True)
         if self.on_phase is not None and isinstance(phase, str):

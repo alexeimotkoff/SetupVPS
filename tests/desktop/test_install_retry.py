@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import weakref
 from pathlib import Path
@@ -52,8 +53,19 @@ class InstallRetryTests(DesktopUiCase):
             form.findChild(QLineEdit, "setting-3x-ui-panel_path").setText("/demo/")
             form.findChild(QSpinBox, "setting-3x-ui-vpn_port").setValue(24443)
         self.button(form, "startInstall")
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         return self.window.page
+
+    def finish_attempt(self):
+        if not isinstance(self.window.backend, DesktopBackend):
+            return self.until(lambda: not self.window.busy)
+        # Allow real ssh-keygen, ssh -G and the Windows helper to finish. Yield the
+        # GIL between Qt event batches while the worker runs Python and child processes.
+        deadline = time.monotonic() + 30
+        while self.window.busy:
+            self.assertLess(time.monotonic(), deadline, "Desktop installer did not finish")
+            self.app.processEvents()
+            time.sleep(0.01)
 
     def retry(self, page):
         self.assertIs(self.window.page, page)
@@ -283,14 +295,14 @@ class InstallRetryTests(DesktopUiCase):
         key = self.profile.parent.parent / profiles.identity_relative("my-vps", first)
         original = key.read_bytes()
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         second = profiles.read_state(self.profile)
         self.assertTrue(second["ssh_secured"])
         self.assertEqual(second["os_update_boot"], self.boot)
         self.assertNotIn("bootstrap_password", page.request.profile)
         pin = key.with_name("known_hosts").read_bytes()
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         final = profiles.read_state(self.profile)
         self.assertTrue(final["verified"])
         self.assertEqual(self.entries, [1])
@@ -314,7 +326,7 @@ class InstallRetryTests(DesktopUiCase):
                                                 {"applied": True}]]
         page = self.start(remember=True, managed="")
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         base = profiles.read_state(self.profile)
         self.assertTrue(base["verified"])
         self.assertEqual(base["desktop"]["bootstrap_password"], "provider-fixture")
@@ -322,17 +334,17 @@ class InstallRetryTests(DesktopUiCase):
         dialog = self.app.activeModalWidget()
         dialog.applications.checks["speedtest"].click()
         self.button(dialog, "submit")
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         page = self.window.page
         pending = self.profile.read_bytes()
         self.assertEqual(profiles.read_state(self.profile)["speedtest_status"], "pending")
         profiles.save_state(self.profile, dict(base, installation=str(uuid4())))
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         self.assertEqual(len(self.connections), 2)
         self.profile.write_bytes(pending)
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         self.assertEqual(len(self.connections), 3)
         for args, state in self.connections[1:]:
             self.assertIn("operator@203.0.113.10", args)
@@ -352,21 +364,21 @@ class InstallRetryTests(DesktopUiCase):
             with self.subTest(changes=changes):
                 profiles.save_state(self.profile, dict(original, **changes))
                 self.retry(page)
-                self.until(lambda: not self.window.busy)
+                self.finish_attempt()
                 self.assertEqual(len(self.connections), 1)
                 self.assertEqual(profiles.read_state(self.profile), dict(original, **changes))
         self.profile.write_bytes(b"damaged")
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         self.profile.unlink()
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         self.assertFalse(self.profile.exists())
         if sys.platform == "linux":
             self.profile.write_bytes(saved)
             self.profile.with_name("MY-VPS.state").write_bytes(saved)
             self.retry(page)
-            self.until(lambda: not self.window.busy)
+            self.finish_attempt()
         self.assertEqual(len(self.connections), 1)
         self.assertEqual(self.probes, [])
 
@@ -379,12 +391,12 @@ class InstallRetryTests(DesktopUiCase):
             self.assertFalse(self.profile.exists())
         self.profile.write_bytes(b"unexpected profile")
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         self.assertEqual(self.connections, [])
         self.assertEqual(self.profile.read_bytes(), b"unexpected profile")
         self.profile.unlink()
         self.retry(page)
-        self.until(lambda: not self.window.busy)
+        self.finish_attempt()
         self.assertEqual(len(self.connections), 1)
         self.assertIn("SSH отклонил вход", page.history.toPlainText())
         self.assertEqual(self.entries, [1])
@@ -411,7 +423,7 @@ class InstallRetryTests(DesktopUiCase):
                 for path, saved in ((provider, original_provider), (key, original_key), (pins, None)):
                     path.write_bytes(b"replacement")
                     self.retry(page)
-                    self.until(lambda: not self.window.busy)
+                    self.finish_attempt()
                     self.assertEqual(len(self.connections), 1)
                     if saved:
                         path.write_bytes(saved)
@@ -420,7 +432,7 @@ class InstallRetryTests(DesktopUiCase):
                 for _ in range(2):
                     subprocess.run(["ssh-add", "-D"], check=True, capture_output=True)
                     self.retry(page)
-                    self.until(lambda: not self.window.busy)
+                    self.finish_attempt()
                     self.assertIsNone(self.app.activeModalWidget())
                 self.assertEqual(len(self.connections), 3)
                 for command, state in self.connections:
