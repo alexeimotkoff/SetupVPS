@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from .. import applications
 from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, UnconfirmedResult, validate_snapshot
-from .install import KeyUnlockRequired, install_phases, install_progress
+from .install import InstallRequest, KeyUnlockRequired, install_phases, install_progress
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
@@ -668,8 +668,10 @@ class InstallProgress(QWidget):
     phase_changed = Signal(str, str)
 
     def __init__(self, alias, host, journal, *, description=None, app_ids=applications.DEFAULT_APPS, adding=False,
-                 on_retry=None):
+                 request=None, on_retry=None, on_back=None):
         super().__init__()
+        self.request = request
+        self.attempt = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -704,9 +706,12 @@ class InstallProgress(QWidget):
         self.history.setMaximumBlockCount(500)
         layout.addWidget(self.history, 1)
         actions = QHBoxLayout()
-        self._retry = button("", "retryInstall", on_retry, primary=True)
+        self._retry = button("", "retryInstallation", on_retry, primary=True)
         self._retry.hide()
         actions.addWidget(self._retry)
+        self._back = button("", "retryInstall", on_back)
+        self._back.hide()
+        actions.addWidget(self._back)
         self.log_button = button("", "openLog", journal)
         actions.addWidget(self.log_button)
         actions.addStretch()
@@ -723,7 +728,8 @@ class InstallProgress(QWidget):
         self.indicator.setToolTip(estimate)
         self.percentage.setToolTip(estimate)
         self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
-        self._retry.setText(tr("Вернуться к параметрам", "Back to settings"))
+        self._retry.setText(tr("Повторить установку", "Retry installation"))
+        self._back.setText(tr("Вернуться к параметрам", "Back to settings"))
         self.log_button.setText(tr("Журнал установки", "Installation log"))
 
     def append(self, text):
@@ -734,7 +740,7 @@ class InstallProgress(QWidget):
                  else tr(*self.phases[self.phase][1:]))
         if not self.steps_left:
             title = tr("Установка завершена", "Installation complete")
-        elif not self._retry.isHidden():
+        elif not self._back.isHidden():
             title = tr("Установка прервана · {}", "Installation interrupted · {}").format(title)
         self.current.setText(title)
         self.percentage.setText(f"{self.indicator.value()}%")
@@ -742,7 +748,7 @@ class InstallProgress(QWidget):
 
     @Slot(str, str)
     def set_phase(self, phase, checkpoint):
-        if not self.steps_left or not self._retry.isHidden() or (phase not in self.phases and phase != "apt_wait"):
+        if not self.steps_left or not self._back.isHidden() or (phase not in self.phases and phase != "apt_wait"):
             return
         self.phase = phase
         percent, remaining = install_progress(checkpoint, self.phases)
@@ -751,18 +757,38 @@ class InstallProgress(QWidget):
             self.steps_left = remaining
         self._show_progress()
 
+    def begin(self):
+        self.attempt += 1
+        attempt = self.attempt
+        self._retry.hide()
+        self._back.hide()
+        self.history.clear()
+        self.phase = next(iter(self.phases))
+        self.steps_left = len(self.phases)
+        self.indicator.setValue(0)
+        self._show_progress()
+
+        def phase_changed(phase, checkpoint):
+            if self.attempt == attempt and self.request is not None:
+                self.phase_changed.emit(phase, checkpoint)
+
+        return phase_changed
+
     def complete(self):
+        self.request = None
         self.steps_left = 0
         self.indicator.setValue(100)
         self._show_progress()
 
     def interrupt(self, error):
         self.history.appendPlainText(str(error))
-        self._retry.show()
+        self._retry.setVisible(self.request is not None)
+        self._back.show()
         self._show_progress()
 
     def set_busy(self, busy):
-        self._retry.setEnabled(not busy)
+        self._retry.setEnabled(not busy and self.request is not None and not self._retry.isHidden())
+        self._back.setEnabled(not busy)
 
 
 class MainWindow(QMainWindow):
@@ -1039,6 +1065,8 @@ class MainWindow(QMainWindow):
     def replace(self, widget):
         old = self.scroll.takeWidget()
         if old is not None:
+            if isinstance(old, InstallProgress):
+                old.request = None
             old.hide()
             old.deleteLater()
         self.page = widget
@@ -1048,7 +1076,7 @@ class MainWindow(QMainWindow):
         self.scroll.verticalScrollBar().setValue(0)
         self.notice()
 
-    def sidebar_profiles(self, preferred, *, rows, select_first=True):
+    def sidebar_profiles(self, preferred, *, rows, select_first=True, installing=None):
         with QSignalBlocker(self.profiles):
             self.profiles.clear()
             index = -1
@@ -1057,6 +1085,8 @@ class MainWindow(QMainWindow):
                           else tr("Установка прервана", "Installation interrupted"))
                 if row.get("error"):
                     status = tr("Ошибка профиля", "Profile error")
+                elif row["alias"] == installing:
+                    status = tr("Идёт установка", "Installing")
                 alias, description = row["alias"], row.get("description")
                 item = QListWidgetItem(description or alias)
                 item.setData(Qt.ItemDataRole.UserRole, row)
@@ -1281,6 +1311,7 @@ class MainWindow(QMainWindow):
                     failure(ValueError(tr("Обновление данных отменено.", "Refresh cancelled.")))
                     return
             if isinstance(self.page, InstallProgress) and failure is not None:
+                self.page.request = None
                 failure(ValueError(tr("Разблокировка ключа отменена.", "Key unlock cancelled.")))
                 return
             self.notice()
@@ -1289,6 +1320,8 @@ class MainWindow(QMainWindow):
         self.dialog(form, unlock)
 
     def install(self, settings):
+        if self.busy or self.closing_after_job:
+            return
         alias = settings["alias"]
         if not settings["resume"] and any(
             self.profiles.item(i).data(Qt.ItemDataRole.UserRole)["alias"].casefold() == alias.casefold()
@@ -1303,49 +1336,56 @@ class MainWindow(QMainWindow):
                  if key not in ("bootstrap_password", "bootstrap_key_passphrase", "key_passphrase")}
         page = InstallProgress(alias, settings["host"], lambda: self.open_log(alias),
                                description=settings.get("description"), app_ids=applications.planned_apps(settings),
-                               on_retry=lambda: self.retry_install(alias, draft))
+                               request=InstallRequest(settings), on_retry=self.start_installation,
+                               on_back=lambda: self.retry_install(alias, draft))
         self.replace(page)
-
-        def completed(result):
-            page.complete()
-            warning = result and result.get("speedtest_status") == "failed"
-            message = speedtest_warning() if warning else tr(
-                "Установка завершена. Данные для входа сохранены на этом ПК.",
-                "Installation complete. Your login details are saved on this PC."
-            )
-            self.reload_profiles(preferred=alias, after=lambda: self.notice(message, bool(warning)))
-
-        def failed(error):
-            page.interrupt(error)
-            self.notice()
-            self.reload_profiles(preferred=alias, preserve_page=True)
-
-        self.run_task(tr("Подготовка установки", "Preparing installation"),
-                      lambda progress: self.backend.install(settings, progress, on_phase=page.phase_changed.emit),
-                      completed, failed,
-                      report_result=lambda success, result: self.report_install_result(settings, success, result))
+        self.start_installation()
 
     def choose_applications(self, state):
         dialog = AddApplicationsDialog(self, state, installed=self.backend.connected_apps(state))
         self.dialog(dialog, lambda: self.add_applications(state, dialog.requested, dialog.options))
 
     def add_applications(self, state, requested, options):
+        if self.busy or self.closing_after_job:
+            return
         alias = state["alias"]
 
-        def retry():
+        def back():
             def choose():
                 if isinstance(self.page, ProfilePage) and self.page.state["alias"] == alias:
                     self.choose_applications(self.page.state)
             self.reload_profiles(preferred=alias, after=choose)
 
         page = InstallProgress(alias, state["host"], lambda: self.open_log(alias), app_ids=requested,
-                               description=state.get("description"), adding=True, on_retry=retry)
+                               description=state.get("description"), adding=True,
+                               request=InstallRequest(state, requested, options),
+                               on_retry=self.start_installation, on_back=back)
         self.replace(page)
+        self.start_installation()
+
+    def start_installation(self):
+        page = self.page
+        if self.busy or self.closing_after_job or not isinstance(page, InstallProgress) or page.request is None:
+            return
+        request = page.request
+        profile, requested = request.profile, request.added_apps
+        alias = profile["alias"]
+        adding = requested is not None
+        on_phase = page.begin()
+        if alias in self.profile_states:
+            rows = [self.profiles.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.profiles.count())]
+            self.sidebar_profiles(alias, rows=rows, installing=alias)
 
         def completed(result):
             page.complete()
-            warning = applications.SPEEDTEST_APP in requested and result and result.get("speedtest_status") == "failed"
-            message = speedtest_warning() if warning else tr("Приложения установлены.", "Applications installed.")
+            warning = result and result.get("speedtest_status") == "failed" and (
+                not adding or applications.SPEEDTEST_APP in requested)
+            message = (tr("Приложения установлены.", "Applications installed.") if adding else tr(
+                "Установка завершена. Данные для входа сохранены на этом ПК.",
+                "Installation complete. Your login details are saved on this PC."
+            ))
+            if warning:
+                message = speedtest_warning()
             self.reload_profiles(preferred=alias, after=lambda: self.notice(message, bool(warning)))
 
         def failed(error):
@@ -1353,12 +1393,12 @@ class MainWindow(QMainWindow):
             self.notice()
             self.reload_profiles(preferred=alias, preserve_page=True)
 
-        self.run_task(tr("Установка приложений", "Installing applications"),
-                      lambda progress: self.backend.add_applications(state, requested, options, progress,
-                                                                     on_phase=page.phase_changed.emit),
-                      completed, failed, unlock_state=state,
+        title = (tr("Установка приложений", "Installing applications") if adding
+                 else tr("Настройка VPS", "Setting up VPS"))
+        self.run_task(title, lambda progress: request.run(self.backend, progress, on_phase), completed, failed,
+                      unlock_state=profile if adding and page.attempt == 1 else None,
                       report_result=lambda success, result: self.report_install_result(
-                          state, success, result, added_apps=requested))
+                          profile, success, result, added_apps=requested))
 
     def retry_install(self, alias, draft):
         def resume():
@@ -1707,6 +1747,9 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.closing_after_job = True
+        if isinstance(self.page, InstallProgress):
+            self.page.request = None
+            self.page.set_busy(True)
         if self.busy:
             if self.snapshot_cancel is not None:
                 self.snapshot_cancel.set()

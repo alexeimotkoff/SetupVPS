@@ -479,10 +479,10 @@ class DesktopBackend:
                 log.failed(exc)
                 raise
 
-    def install(self, settings, progress, *, on_phase=None):
-        return run_install(settings, progress, on_phase=on_phase)
+    def install(self, settings, progress, *, on_phase=None, guard=None):
+        return run_install(settings, progress, on_phase=on_phase, guard=guard)
 
-    def add_applications(self, state, selected, settings, progress, *, on_phase):
+    def add_applications(self, state, selected, settings, progress, *, on_phase, guard=None):
         alias = state["alias"]
 
         with RunLog(self.store, alias, progress, installation=True, on_phase=on_phase) as log:
@@ -490,6 +490,7 @@ class DesktopBackend:
                 result = installer.add_applications(
                     alias, selected, log, app_settings=settings, expected_installation=state["installation"],
                     unlock=lambda current, identity: unlock_profile(current, identity, progress),
+                    guard=guard, expected_host=state["host"],
                 )
                 self.disconnect(alias, state["installation"])
                 return result

@@ -114,7 +114,7 @@ class OfflineBackend:
         from setupvps import applications
         return applications.installed_apps(state)
 
-    def install(self, settings, progress, *, on_phase=None):
+    def install(self, settings, progress, *, on_phase=None, guard=None):
         self.installed = dict(settings)
         if on_phase is not None:
             on_phase("ssh", "packages" if settings["resume"] else "ssh")
@@ -124,7 +124,7 @@ class OfflineBackend:
             raise self.failure
         self.states[settings["alias"]] = {**settings, "verified": True, "panel_path": "/test/"}
 
-    def add_applications(self, state, selected, settings, progress, *, on_phase):
+    def add_applications(self, state, selected, settings, progress, *, on_phase, guard=None):
         self.sessions.discard(state["alias"])
         on_phase("panel", "panel")
         progress("Установка 3x-ui")
@@ -1411,12 +1411,17 @@ class DesktopUiTests(DesktopUiCase):
                 self.until(entered.is_set)
                 retry = self.window.page.findChild(QPushButton, "retryInstall")
                 self.assertFalse(retry.isEnabled())
+                direct = self.window.page.findChild(QPushButton, "retryInstallation")
+                self.assertFalse(direct.isEnabled())
+                direct.click()
+                self.assertEqual(self.window.page.attempt, 1)
                 self.button(self.window.page, "openLog")
                 self.assertEqual(self.backend.log_alias, "test-retry")
             finally:
                 release.set()
             self.until(lambda: not self.window.busy)
             self.assertTrue(retry.isEnabled())
+            self.assertTrue(direct.isEnabled())
 
     def test_base_profile_connects_and_adds_apps_without_provider_settings(self):
         state = self.backend.states["demo"]
@@ -1510,7 +1515,7 @@ class DesktopUiTests(DesktopUiCase):
         state = self.backend.states["demo"]
         entered = threading.Event()
 
-        def install(profile, selected, options, progress, *, on_phase):
+        def install(profile, selected, options, progress, *, on_phase, guard):
             on_phase("speedtest", "speedtest")
             entered.set()
             self.backend.release.wait(5)
@@ -1588,7 +1593,7 @@ class DesktopUiTests(DesktopUiCase):
         self.until(lambda: not self.window.busy)
         options = {"3x-ui": {"panel_path": "/pending/"}}
 
-        def save_then_fail(profile, selected, settings, progress, *, on_phase):
+        def save_then_fail(profile, selected, settings, progress, *, on_phase, guard):
             state.update(apps=selected, app_status={"3x-ui": "pending"}, app_settings=settings,
                          panel_path=settings["3x-ui"]["panel_path"])
             raise ValueError("fixture interrupted")
@@ -1869,6 +1874,12 @@ class DesktopUiTests(DesktopUiCase):
         self.assertIn("Проверка SSH прервана", self.window.page.history.toPlainText())
         self.button(self.window.page, "openLog")
         self.assertEqual(self.backend.log_alias, "paused")
+        previous = self.backend.installed
+        self.button(self.window.page, "retryInstallation")
+        self.until(lambda: not self.window.busy)
+        self.assertIsNot(self.backend.installed, previous)
+        self.assertEqual(self.backend.installed, previous)
+        self.assertFalse(self.backend.installed["bootstrap_password"])
         self.backend.failure = None
         self.button(self.window, "retryInstall")
         self.until(lambda: not self.window.busy)

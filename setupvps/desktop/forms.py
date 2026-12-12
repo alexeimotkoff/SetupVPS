@@ -292,7 +292,8 @@ class InstallForm(QWidget):
                 "установка прервётся, откройте тот же профиль и нажмите «Продолжить установку». Мастер "
                 "подставит сохранённые данные для входа. При следующих подключениях приложение также сможет "
                 "разблокировать новый ключ. В новом профиле с тем же IP поля заполняются заново.</p><p>При "
-                "снятой галочке вводите пароль или фразу, когда приложение их запросит. Созданные мастером "
+                "снятой галочке введённые пароли и фразы остаются только в памяти для кнопки "
+                "«Повторить установку» до завершения установки или выхода с этого экрана. Созданные мастером "
                 "пароли root, пользователя ОС и выбранных приложений сохраняются в профиле при любом "
                 "выборе.</p>",
                 "<p>Setup saves the provider password or SSH key passphrase and the new SSH key "
@@ -300,7 +301,8 @@ class InstallForm(QWidget):
                 "interrupted, open the same profile and select “Resume installation”. Setup will fill in "
                 "the saved credentials and can unlock the new key for future connections. A new profile "
                 "with the same IP address needs its own credentials.</p><p>If you leave this box unchecked, "
-                "enter the password or passphrase when prompted. The profile always stores the passwords "
+                "entered passwords and passphrases stay in memory only for “Retry installation” until setup "
+                "finishes or you leave the progress screen. The profile always stores the passwords "
                 "generated for root, the OS user and selected applications.</p>"
             ).format(storage=storage)
         )
