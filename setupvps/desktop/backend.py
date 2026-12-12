@@ -47,7 +47,7 @@ def digest(path):
         raise ValueError('Unexpected tool file')
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-current = True
+current = {path.name for path in lib.glob('*.py')} == set(modules)
 release = None
 for name, expected in modules.items():
     value = digest(lib / name)
@@ -57,6 +57,8 @@ for name, expected in modules.items():
             if not re.fullmatch(r'\\.tools-[a-f0-9]{64}', pointer):
                 raise ValueError('Invalid tool release')
             release = lib / pointer
+            if release.is_symlink() or {p.name for p in release.glob('*.py')} != set(modules):
+                current = False
         value = digest(release / name)
     if value != expected:
         current = False
@@ -91,6 +93,14 @@ def _identity_check(state):
 
 class _ConnectionLost(ValueError):
     pass
+
+
+class UnconfirmedResult(ValueError):
+    """The write may have reached the service but its result cannot be established."""
+
+
+class _LostReply(_ConnectionLost, UnconfirmedResult):
+    """The authenticated channel failed during or after sending a request."""
 
 
 class _ServiceReplyError(ValueError):
@@ -149,13 +159,14 @@ def _socket_request(connection, key, request):
                 "The management service could not verify this VPS profile."
             )) from None
         if request is None:
-            return  # Verify the existing socket before updating an outdated installation.
+            return  # Verify the existing socket without sending a management request.
         envelope = {"request": request, "proof": desktop_proof(key, nonce, request)}
-        connection.sendall(json.dumps(envelope, ensure_ascii=True).encode("ascii") + b"\n")
+        encoded = json.dumps(envelope, ensure_ascii=True).encode("ascii") + b"\n"
         try:
+            connection.sendall(encoded)
             reply = json.loads(response.readline())
-        except (ValueError, RecursionError):
-            raise _ConnectionLost(tr(
+        except (OSError, ValueError, RecursionError):
+            raise _LostReply(tr(
                 "VPS не подтвердил результат операции. Проверьте состояние перед повтором.",
                 "The VPS did not confirm the result. Check its state before retrying."
             )) from None
@@ -170,16 +181,21 @@ def _socket_request(connection, key, request):
             "Серверная операция завершилась ошибкой.",
             "The server operation failed."
         )
+        # The existing protocol sends localized text for both rejection and failed read-back.
+        # Random-port recovery can append the selected port and routing choice.
+        if reason.startswith(("Не удалось подтвердить результат.", "Could not confirm the result.",
+                              "Не удалось подтвердить создание Trojan.", "Could not confirm that the Trojan inbound was created.")):
+            raise UnconfirmedResult(reason)
         raise _ServiceReplyError(reason)
     if not isinstance(reply, dict) or reply.get("ok") is not True:
-        raise _ConnectionLost(tr(
+        raise _LostReply(tr(
             "Некорректный ответ службы управления VPS.",
             "Invalid response from the VPS management service."
         ))
     if request["action"] == "snapshot":
         validate_snapshot(reply.get("result"))
     elif not isinstance(reply.get("result"), dict):
-        raise _ServiceReplyError(tr(
+        raise UnconfirmedResult(tr(
             "VPS вернул неполный результат операции.",
             "The VPS returned an incomplete operation result."
         ))
@@ -601,9 +617,16 @@ class DesktopBackend:
                 "VPS не подтвердил пользователя, установку и состояние серверных утилит.",
                 "The VPS could not verify the user, installation and server tool status."
             ))
-        if status[2:] != [b"current", b"socket"]:
+        if status[2] != b"current":
             if status[3] == b"socket":
-                session.request()  # An existing service must prove its identity before any update.
+                session.request()  # Require proof without sending any management request.
+            raise ValueError(tr(
+                "Утилиты VPS отличаются. Определить старшинство версий нельзя. Файлы сохранены. "
+                "Проверьте нужную версию SetupVPS перед явным обновлением через --update-tools.",
+                "The VPS tools differ. Their release order is unknown. Files were left unchanged. "
+                "Verify the intended SetupVPS release before running --update-tools."
+            ))
+        if status[3] == b"missing":
             self._update_tools(session, ssh, assets, progress)
         progress(tr("Получение подключений, клиентов и портов…", "Retrieving inbounds, clients and ports…"))
         try:
@@ -635,7 +658,7 @@ class DesktopBackend:
                     "VPS · Updating server tools for {alias}"
                 ).format(alias=alias))
                 with log.ssh_stderr() as errors:
-                    installer.send_tool_update(ssh, state, assets, log, errors,
+                    installer.send_tool_update(ssh, state, assets, log, errors, repair_only=True,
                                                spawn=lambda *args, **kw: session.spawn("update", *args, **kw))
             except Exception as exc:
                 log.failed(exc)

@@ -149,6 +149,8 @@ For a tunnel without a shell, run `ssh -N my-vps` in PowerShell. The window stay
 
 ## Update the server tools
 
+Connect can restore a missing management socket when the tools match. If the files differ, their hashes cannot tell which release is newer. Connect stops and leaves the tools in place. Check the release used on the VPS and update every desktop with administrative access. Older desktops carry their own updater and can still downgrade a server. Use the command below only from a release you have verified. It can replace newer files.
+
 On the same PC, open PowerShell in the folder for the desired SetupVPS version. Supply the alias of a completed installation.
 
 ```powershell

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import applications
-from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, validate_snapshot
+from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, UnconfirmedResult, validate_snapshot
 from .install import KeyUnlockRequired, install_phases, install_progress
 from . import send_windows_notification
 from .forms import (
@@ -854,6 +854,14 @@ class MainWindow(QMainWindow):
         self.message = label("", "notice")
         self.message.hide()
         main.addWidget(self.message)
+        self.unconfirmed = {}
+        self.creation_warning = label("", "error")
+        self.dismiss_warning = button("", "dismissCreationWarning", self.dismiss_creation_warning)
+        reminder = QHBoxLayout()
+        reminder.addWidget(self.creation_warning, 1)
+        reminder.addWidget(self.dismiss_warning)
+        main.addLayout(reminder)
+        self.show_creation_warning()
         self.retranslate_sidebar()
         self.reload_profiles()
         self.connection_timer = QTimer(self)
@@ -956,6 +964,29 @@ class MainWindow(QMainWindow):
         self.message.setText(text)
         self.message.setVisible(bool(text))
 
+    def show_creation_warning(self):
+        installation = self.page.state.get("installation") if isinstance(self.page, ProfilePage) else None
+        actions = self.unconfirmed.get(installation, ()) if isinstance(installation, str) else ()
+        messages = []
+        if "client.add" in actions:
+            messages.append(tr(
+                "Клиент мог быть создан. Перед повтором проверьте список клиентов и привязки ко входам.",
+                "The client may have been created. Check clients and inbound assignments before trying again."
+            ))
+        if "trojan.create" in actions:
+            messages.append(tr(
+                "Вход Trojan мог быть создан. Перед повтором проверьте входы и открытые порты.",
+                "The Trojan inbound may have been created. Check inbounds and open ports before trying again."
+            ))
+        self.creation_warning.setText("\n".join(messages))
+        self.dismiss_warning.setText(tr("Скрыть", "Dismiss"))
+        self.creation_warning.setVisible(bool(messages))
+        self.dismiss_warning.setVisible(bool(messages))
+
+    def dismiss_creation_warning(self):
+        self.unconfirmed.pop(self.page.state.get("installation"), None)
+        self.show_creation_warning()
+
     def show_system_message(self, title, text):
         if sys.platform != "win32":
             return
@@ -1004,6 +1035,7 @@ class MainWindow(QMainWindow):
         self.page = widget
         widget.setObjectName("scrollBody")
         self.scroll.setWidget(widget)
+        self.show_creation_warning()
         self.scroll.verticalScrollBar().setValue(0)
         self.notice()
 
@@ -1545,15 +1577,15 @@ class MainWindow(QMainWindow):
             note = result.get("note")
             invalid = tr("VPS вернул неполный результат операции.", "The VPS returned an incomplete operation result.")
             if not isinstance(links, list) or not isinstance(notes, list):
-                raise ValueError(invalid)
+                raise UnconfirmedResult(invalid)
             for link in links:
                 if (not isinstance(link, dict) or not isinstance(link.get("label"), str)
                         or not isinstance(link.get("url"), str) or not isinstance(link.get("qr") or "", str)):
-                    raise ValueError(invalid)
+                    raise UnconfirmedResult(invalid)
             if note:
                 notes = [*notes, note]
             if not all(isinstance(text, str) for text in notes):
-                raise ValueError(invalid)
+                raise UnconfirmedResult(invalid)
             return links, notes
 
         def completed(details):
@@ -1567,7 +1599,12 @@ class MainWindow(QMainWindow):
                 self.load_snapshot(message=tr("Изменения применены.", "Changes applied."))
 
         def failed(error):
-            if not self.backend.is_connected(alias, page.state.get("installation")):
+            installation = page.state.get("installation")
+            if (isinstance(error, UnconfirmedResult) and action in ("client.add", "trojan.create")
+                    and isinstance(installation, str) and installation):
+                self.unconfirmed.setdefault(installation, set()).add(action)
+                self.show_creation_warning()
+            if not self.backend.is_connected(alias, installation):
                 self.disconnect_profile(error_message=str(error))
                 return
             self.load_snapshot(message=str(error), operation_failed=True)

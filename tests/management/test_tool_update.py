@@ -111,6 +111,17 @@ class ToolUpdateTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertFalse((self.root / "root/3x-ui").exists())
 
+    def test_socket_repair_cannot_replace_a_bundle_changed_since_probe(self):
+        with patch.object(provision, "event"):
+            self.apply()
+            provision.update_tool_files(self.sources("future"), system_root=self.root)
+            before = {p: p.read_bytes() for p in self.lib.rglob("*") if p.is_file()}
+            with self.assertRaises(ValueError):
+                provision.update_tool_files(self.new, system_root=self.root, repair_only=True)
+            self.assertEqual({p: p.read_bytes() for p in self.lib.rglob("*") if p.is_file()}, before)
+            self.apply()  # Explicit maintenance still activates the requested tools.
+            self.assertEqual(self.command_output(), "new new")
+
     def test_interrupted_first_migration_keeps_old_tools_and_retry_completes(self):
         real_atomic = provision.atomic
 

@@ -60,14 +60,15 @@ else:
 """
 
 
-class DesktopBackendTests(unittest.TestCase):
-    def setUp(self):
-        use_test_keyring(self)
+class DesktopBackendFixture:
+    """Temporary encrypted profiles and a signed loopback service for backend and Qt tests."""
+    def setup_backend(self, case):
+        use_test_keyring(case)
         from setupvps.desktop import backend as desktop_backend
 
         self.module = desktop_backend
         self.folder = tempfile.TemporaryDirectory()
-        self.addCleanup(self.folder.cleanup)
+        case.addCleanup(self.folder.cleanup)
         self.sshdir = Path(self.folder.name) / ".ssh"
         self.store = self.sshdir / "vps-setup"
         self.store.mkdir(parents=True)
@@ -81,7 +82,7 @@ class DesktopBackendTests(unittest.TestCase):
         }
         profiles.save_state(self.store / "demo.state", self.state)
         self.backend = desktop_backend.DesktopBackend(self.sshdir)
-        self.addCleanup(self.backend.close)
+        case.addCleanup(self.backend.close)
 
     @contextmanager
     def transport(self, status="current socket", *, mode="", challenge=True, reply=None, alias="demo"):
@@ -139,6 +140,11 @@ class DesktopBackendTests(unittest.TestCase):
                 self.backend.disconnect(alias)
                 listener.shutdown()
                 thread.join(2)
+
+
+class DesktopBackendTests(DesktopBackendFixture, unittest.TestCase):
+    def setUp(self):
+        self.setup_backend(self)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
     def test_connect_protects_legacy_before_any_ssh_and_keeps_offline_reads_available(self):
@@ -394,15 +400,29 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertEqual([item["request"]["action"] for item in requests], ["snapshot", "snapshot"])
                 self.assertEqual(len(processes), 1)
 
-    def test_explicit_drift_or_missing_socket_upgrades_once_before_snapshot(self):
-        for status in ("stale socket", "stale missing", "current missing"):
-            with self.subTest(status=status), self.transport(status=status) as (requests, processes, _, _):
-                self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
-                self.assertEqual(len(processes), 2)
-                self.assertIsNotNone(processes[1].poll())
-                self.assertIsNone(processes[0].poll())
-                self.assertEqual([e["request"]["action"] for e in requests], ["snapshot"])
-                self.assertTrue(self.backend.is_connected("demo"))
+    def test_unordered_bundles_never_trigger_update_or_management(self):
+        for status in ("stale socket", "stale missing"):
+            for lang, word in (("ru", "верси"), ("en", "release")):
+                with self.subTest(status=status, lang=lang), self.transport(status) as fixture, \
+                        patch.dict(os.environ, SETUPVPS_LANGUAGE=lang), patch.object(installer, "send_tool_update") as update:
+                    with self.assertRaisesRegex(ValueError, "--update-tools") as error:
+                        self.backend.connect("demo", lambda _: None)
+                    self.assertIn(word, str(error.exception))
+                    self.assertFalse(self.backend.is_connected("demo"))
+                    with self.assertRaises(ValueError):
+                        self.backend.manage("demo", "client.add", name="fixture", inbound_ids=[1])
+                    self.assertEqual(update.call_count, 0)
+                    self.assertEqual(fixture[0], [])
+                    self.assertEqual(len(fixture[1]), 1)
+
+    def test_only_matching_tools_can_repair_a_missing_socket_once_before_snapshot(self):
+        with self.transport("current missing") as (requests, processes, _, _):
+            self.assertEqual(self.backend.connect("demo", lambda _: None), SNAPSHOT)
+            self.assertEqual(len(processes), 2)
+            self.assertIsNotNone(processes[1].poll())
+            self.assertIsNone(processes[0].poll())
+            self.assertEqual([e["request"]["action"] for e in requests], ["snapshot"])
+            self.assertTrue(self.backend.is_connected("demo"))
 
     def test_unverified_ssh_or_challenge_never_updates_and_never_receives_secrets(self):
         cases = (("current socket", "no-login", True), ("stale missing", "no-login", True),
@@ -419,7 +439,7 @@ class DesktopBackendTests(unittest.TestCase):
                 self.assertFalse(self.backend.is_connected("demo"))
 
     def test_management_ssh_must_still_be_alive_to_start_the_privileged_update(self):
-        with self.transport("stale missing") as (requests, processes, _, _):
+        with self.transport("current missing") as (requests, processes, _, _):
             def progress(text):
                 if "Обновление серверных утилит" in text and processes[0].poll() is None:
                     processes[0].kill()
@@ -454,7 +474,7 @@ class DesktopBackendTests(unittest.TestCase):
         signal = self.store / "handshake"
         for mode, expected in (("stall-login", 1), ("stall-update", 2)):
             signal.unlink(missing_ok=True)
-            with self.subTest(mode=mode), self.transport("stale missing", mode=mode) as fixture, \
+            with self.subTest(mode=mode), self.transport("current missing", mode=mode) as fixture, \
                     ThreadPoolExecutor(1) as worker:
                 pending = worker.submit(self.backend.connect, "demo", lambda _: None)
                 limit = monotonic() + 4
@@ -579,6 +599,9 @@ class DesktopBackendTests(unittest.TestCase):
             provision.update_tool_files(wanted, system_root=root)
         self.assertEqual(probe(), prefix + "current missing")
         active = lib / (lib / ".tools-current").read_text().strip()
+        (active / "extra.py").write_bytes(b"pass\n")
+        self.assertEqual(probe(), prefix + "stale missing")
+        (active / "extra.py").unlink()
         (active / "panel_api.py").write_text("pass\n", encoding="utf8")
         self.assertEqual(probe(), prefix + "stale missing")
         (active / "panel_api.py").write_bytes(wanted["panel_api.py"].encode())

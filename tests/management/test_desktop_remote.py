@@ -127,6 +127,29 @@ class DesktopRequests(unittest.TestCase):
         }})
         self.open_panel.assert_called_once_with("http://127.0.0.1:22002/", "operator", PASSWORD)
 
+    def test_manual_client_resubmission_after_discarded_reply_is_another_creation(self):
+        self.submit("client.add", name="phone", inbound_ids=[5])  # final response discarded
+        self.assertEqual(list(self.panel.records), ["phone"])
+        self.assertTrue(self.submit("client.add", name="phone", inbound_ids=[5])["ok"])
+        self.assertEqual(list(self.panel.records), ["phone", "phone2"])
+        self.assertNotEqual(self.panel.records["phone"][0]["subId"], self.panel.records["phone2"][0]["subId"])
+        self.assertEqual([path for path, _ in self.panel.posts], ["add", "add"])
+
+    def test_two_manual_auto_port_requests_can_publish_two_ports(self):
+        def create(port, owner, panel, server, publish, **options):
+            publish()
+            return f"trojan://fixture@192.0.2.18:{port}#example"
+
+        with patch.object(vps_trojan, "Server") as server, patch.object(vps_trojan, "Panel"), \
+                patch.object(vps_trojan, "random_trojan_port", side_effect=[24123, 24124]), \
+                patch.object(vps_trojan, "create", side_effect=create) as writer:
+            server.return_value.has_local_inbound.return_value = True
+            self.submit("trojan.create", port=None)
+            self.assertEqual(self.stack.allowed, {"443/tcp", "24123/tcp"})
+            self.assertTrue(self.submit("trojan.create", port=None)["ok"])
+            self.assertEqual(self.stack.allowed, {"443/tcp", "24123/tcp", "24124/tcp"})
+            self.assertEqual(writer.call_count, 2)
+
     def test_add_and_attach_through_the_protocol_preserve_existing_credentials(self):
         reply = self.submit("client.add", ports=[24443])
         self.assertEqual(reply["result"]["name"], "client")

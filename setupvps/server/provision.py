@@ -727,7 +727,7 @@ def check_tool_requirements(system_root):
         ) + "\n".join(issues))
 
 
-def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
+def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None, repair_only=False):
     if set(assets) != set(TOOL_FILES):
         raise ValueError(tr(
             "Неполный или неизвестный комплект утилит SetupVPS",
@@ -793,6 +793,12 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
     check_tool_requirements(system_root)
     installed = before
     if before != wanted or wrappers or new_wrappers:
+        # Connect may repair a missing socket, but the bundle can change before we acquire install.lock.
+        if repair_only:
+            raise ValueError(tr(
+                "Утилиты VPS изменились. Проверьте версию перед запуском --update-tools.",
+                "VPS tools changed. Verify the release before running --update-tools.",
+            ))
         lib.mkdir(parents=True, exist_ok=True, mode=0o755)
         next_release = stage_tools(lib, wanted)
         # An interrupted migration still resolves every existing command to its old source.
@@ -819,7 +825,7 @@ def update_tool_files(assets, *, system_root=Path("/"), desktop_access=None):
     event(tools_after=tool_hashes(installed))
 
 
-def update_server_tools(request, *, system_root=Path("/")):
+def update_server_tools(request, *, system_root=Path("/"), repair_only=False):
     import fcntl
 
     installation = str(uuid.UUID(request["installation"]))
@@ -849,7 +855,7 @@ def update_server_tools(request, *, system_root=Path("/")):
             key = request["desktop_access_key"]
             validate_desktop_key(key)
             access = (request["username"], key)
-        update_tool_files(request["tools"], system_root=system_root, desktop_access=access)
+        update_tool_files(request["tools"], system_root=system_root, desktop_access=access, repair_only=repair_only)
 
 
 def compose_project(cli, folder, name):
