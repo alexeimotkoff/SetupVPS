@@ -145,6 +145,29 @@ class HealthUiTests(DesktopUiCase):
         self.assertEqual(dialog.when.text(), stamp)
         self.assertIn("7.5%", dialog.findChild(QLabel, "health_cpu").text())
 
+    def test_long_alias_keeps_health_action_in_view_without_changing_the_request(self):
+        alias = "W" * 56
+        calls = []
+        self.backend.states = {alias: dict(self.backend.states["demo"], alias=alias)}
+
+        def check(state, cancel):
+            calls.append(state["alias"])
+            return {"ssh": "running"}, True
+
+        self.backend.server_health = check
+        self.window.resize(730, 480)
+        self.window.reload_profiles(preferred=alias)
+        self.until(lambda: not self.window.busy)
+        self.assertEqual(self.window.scroll.horizontalScrollBar().maximum(), 0)
+        self.button(self.window.page, "serverHealth")
+        self.until(lambda: not self.window.busy)
+        self.assertEqual(calls, [alias])
+        dialog = self.window.health_dialog
+        dialog.resize(440, 420)
+        self.app.processEvents()
+        self.assertEqual(dialog.width(), 440)
+        self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0)
+
     def test_health_cancel_repeat_switch_and_close_discard_late_results(self):
         calls = []
 

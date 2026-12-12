@@ -21,7 +21,7 @@ from .install import InstallRequest, KeyUnlockRequired, install_phases, install_
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, inbound_title, label, line, panel_access_title,
+    PanelAccessDialog, inbound_title, label, line, panel_access_title, wrap_name,
 )
 from . import health
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
@@ -240,13 +240,16 @@ def profile_heading(alias, description, *, compact=False, prefix=""):
     block = QVBoxLayout()
     block.setContentsMargins(0, 0, 0, 0)
     block.setSpacing(1)
-    title = label(prefix + (description or alias), "profileName" if compact else "title")
+    name = description or alias
+    role = "profileName" if compact else "section" if len(name) > 24 else "title"
+    title = label(prefix + wrap_name(name), role)
+    title.setAccessibleName(prefix + name)
     title.setObjectName("profileTitle")
     block.addWidget(title)
     if description:
-        subtitle = label(alias, "alias")
+        subtitle = label(wrap_name(alias), "alias")
+        subtitle.setAccessibleName(alias)
         subtitle.setObjectName("profileAlias")
-        subtitle.setWordWrap(False)
         block.addWidget(subtitle)
     return block
 

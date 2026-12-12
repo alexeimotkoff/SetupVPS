@@ -3,6 +3,7 @@
 import base64
 import binascii
 import ipaddress
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +28,11 @@ def label(text="", role=None):
     if role:
         widget.setProperty("role", role)
     return widget
+
+
+def wrap_name(text):
+    # Plain Qt labels wrap at spaces only. Keep the actual alias untouched.
+    return re.sub(r"[\w.-]{11,}", lambda token: "\u200b".join(token[0]), text)
 
 
 def button(text, name, action=None, primary=False):

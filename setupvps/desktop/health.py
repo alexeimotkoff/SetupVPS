@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QProgressBar, QS
 from .. import applications
 from ..server.health import DISKS, ERRORS
 from ..server.setup_i18n import tr
-from .forms import FormDialog, button, label
+from .forms import FormDialog, button, label, wrap_name
 
 
 def title():
@@ -125,7 +125,7 @@ def results(state, data, narrow):
 
 class HealthDialog(FormDialog):
     def __init__(self, owner, state):
-        super().__init__(owner, title() + " · " + state["alias"])
+        super().__init__(owner, title() + " · " + wrap_name(state["alias"]))
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.state = state
         self._cancel = None
