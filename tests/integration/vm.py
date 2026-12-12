@@ -113,9 +113,14 @@ def exercise(home, distro, cancellation):
         "-netdev", f"user,id=lan,hostfwd=tcp:127.0.0.1:{port}-:22", "-device", "virtio-net-pci,netdev=lan",
     ]
     with process(command, cwd=home) as guest:
+        deadline = time.monotonic() + 15
+        while not (home / "console").is_socket():
+            if guest.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("QEMU failed to start")
+            time.sleep(0.1)
         if cancellation:
             time.sleep(2)
-            if guest.poll() is not None or not (home / "console").is_socket():
+            if guest.poll() is not None:
                 raise RuntimeError("No VM to cancel")
             os.kill(os.getpid(), signal.SIGTERM)
         session = """set -eu
