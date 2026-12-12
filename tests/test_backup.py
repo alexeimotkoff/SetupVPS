@@ -21,8 +21,9 @@ if AVAILABLE:
 
 
 class ProfileCase(unittest.TestCase):
-    def setUp(self):
-        self.keys = use_test_keyring(self)
+    def setUp(self, *, system_store=False):
+        if not system_store:
+            self.keys = use_test_keyring(self)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -311,3 +312,32 @@ class BackupUiTests(ProfileCase):
         self.wait(lambda: not self.window.busy)
         self.assertTrue(self.archive.is_file())
         self.assertIsNone(self.window.active_file_dialog)
+
+    def test_restore_empty_sidebar_confirmation_and_no_connection(self):
+        self.export()
+        clean = self.root / "workstation"
+        self.window.backend.sshdir = clean
+        self.window.backend.store = clean / "vps-setup"
+        self.window.reload_profiles()
+        self.wait(lambda: not self.window.busy)
+        self.assertEqual(self.window.profiles.count(), 0)
+        with patch.object(self.window.backend, "connect", side_effect=AssertionError), \
+                patch.object(self.window, "refresh", side_effect=AssertionError):
+            for confirm in (False, True):
+                dialog = self.click("restoreBackup")
+                dialog.file.setText(str(self.archive))
+                dialog.password.setText(self.password)
+                dialog.submit.click()
+                self.wait(lambda: not self.window.busy)
+                self.assertIsNotNone(dialog.preview)
+                self.assertNotIn(self.state["root"], dialog.info.text())
+                self.assertFalse(clean.exists())
+                if confirm:
+                    dialog.submit.click()
+                    self.wait(lambda: not self.window.busy)
+                else:
+                    dialog.reject()
+                    self.app.processEvents()
+        self.assertEqual(self.window.profiles.count(), 1)
+        self.assertEqual(self.window.page.state["installation"], self.state["installation"])
+        self.assertFalse(self.window.page.connected)

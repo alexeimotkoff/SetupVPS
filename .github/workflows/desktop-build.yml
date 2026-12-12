@@ -24,6 +24,14 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install -r requirements-desktop.txt 'PyInstaller>=6.16,<7' paramiko
           QT_QPA_PLATFORM=offscreen .venv/bin/python -X utf8 -B -m unittest discover -s tests -q
+      - name: Export synthetic profiles and restore on Linux
+        run: .venv/bin/python -B -m tests.integration.portable export
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-linux
+          path: exchange/*.setupvps
+          retention-days: 1
+          if-no-files-found: error
       - name: Build amd64 package
         run: |
           version=$(printf '0~ci%s.git%.7s' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA")
@@ -70,6 +78,14 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -X utf8 -X faulthandler -u -B -m unittest discover -s tests -v
+      - name: Export synthetic profiles and restore on Windows
+        run: python -B -m tests.integration.portable export
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-windows
+          path: exchange/*.setupvps
+          retention-days: 1
+          if-no-files-found: error
       - name: Build Windows executable
         run: python -m PyInstaller --noconfirm SetupVPS.spec
       - name: Run the packaged Windows self-test
@@ -82,3 +98,31 @@ jobs:
           name: SetupVPS-Windows-x64
           path: dist/SetupVPS.exe
           if-no-files-found: error
+
+  portable:
+    needs: [linux, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: windows
+            target: ubuntu-24.04
+          - source: linux
+            target: windows-2022
+    runs-on: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libsecret-tools openssh-client
+      - run: python -m pip install -r requirements-desktop.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-${{ matrix.source }}
+          path: exchange
+      - name: Import the other OS's archives into empty profiles
+        run: python -B -m tests.integration.portable import

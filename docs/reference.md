@@ -108,6 +108,17 @@ Keep the original OpenSSH file intact, including its LF line endings and final n
 
 Provider key files, workstation paths, unrelated keys, full SSH configuration, logs and system encryption keys stay out. Supply any provider key separately when resuming. For early or shared keys (layout 3), transfer the original pair separately to `~/.ssh` with owner-only access. If the keys or server pin are missing, recover the originals from a trusted source before retrying export.
 
+<a name="restore"></a>
+
+### Restore on a new computer
+
+1. After an OS reinstall or a move, install a current SetupVPS desktop on the replacement computer. The same procedure works within Windows or Linux and in both directions between them. Unlock Secret Service on Linux. Keep the original profile until you have checked the new one.
+2. Transfer the trusted `.setupvps` file. Choose **Restore from file** in the sidebar, even when the list is empty. Select the file, enter its password and click **Open backup**. Enter the SSH key passphrase separately if prompted. For a password error, check the keyboard layout and file. If the file is damaged or the password is lost, create a fresh backup on the original PC.
+3. Review the alias and apps. Click **Restore**. SetupVPS rechecks the file, rebuilds the managed SSH section and protects the profile with the destination account’s DPAPI or Secret Service. Connections, setup and unfinished operations require separate actions. An installation interrupted before writing its alias stays at that checkpoint.
+4. A matching name, UUID, server address, SSH alias, key or file blocks restoration. Keep a newer profile safe from an older backup. Use a clean account or keep the existing profile. For a tunnel conflict, close the program using the port and review `LocalForward` and `DynamicForward`, including in included files. Finish other profile operations. After interruption, retry with the same file. If files changed in the meantime, investigate before removing anything.
+
+A legacy profile without an instance key directory needs the original pair in `~/.ssh`. SetupVPS checks the saved public identity and creates a dedicated host pin. If setup stopped before saving a key and server identity, first recover that material on the original PC.
+
 <a name="recovery"></a>
 
 ## If installation is interrupted

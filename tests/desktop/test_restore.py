@@ -1,0 +1,300 @@
+"""Backup validation, destination conflicts and activation fault injection."""
+
+import copy
+import os
+import socket
+import stat
+import sys
+import threading
+import unittest
+import uuid
+from unittest.mock import patch
+
+from setupvps import openssh, profiles
+from tests.test_backup import AVAILABLE, ProfileCase
+
+if AVAILABLE:
+    from setupvps.desktop import archive, restore
+    from setupvps.desktop.backend import DesktopBackend
+
+
+@unittest.skipUnless(AVAILABLE, "Desktop encryption dependencies required")
+class RestoreTests(ProfileCase):
+    def setUp(self):
+        super().setUp()
+        self.target = self.root / "clean"
+        self.store2 = self.target / "vps-setup"
+        self.active = self.store2 / "demo.state"
+        self.config = self.target / "config"
+
+    def prepare(self):
+        self.save()
+        self.export()
+
+    def preview(self, **kwargs):
+        return restore.preview(self.target, self.archive, self.password, **kwargs)
+
+    def apply(self, checked, **kwargs):
+        return restore.restore_profile(self.target, self.archive, self.password, checked.digest, **kwargs)
+
+    def test_round_trip_restart_and_unchanged_source(self):
+        for step in ("ssh", "speedtest", "both", "panel", "pending", "adding", "password", "legacy"):
+            with self.subTest(step=step):
+                self.target = self.root / step
+                if step == "speedtest":
+                    self.state.update(apps=["speedtest"], app_status={"speedtest": "verified"})
+                if step == "both":
+                    self.panel()
+                if step == "panel":
+                    self.state["apps"].remove("speedtest")
+                    self.state["app_status"].pop("speedtest")
+                    self.state["root"] = profiles.password()
+                if step == "pending":
+                    self.state.update(verified=False, base_verified=False, app_status={"3x-ui": "pending"})
+                if step == "adding":
+                    self.state.update(verified=True, base_verified=True, app_status={"3x-ui": "installed"})
+                if step == "password":
+                    self.state.update(app_status={"3x-ui": "verified"},
+                                      password_change=dict(target="root", password=profiles.password()))
+                if step == "legacy":
+                    for k in ("panel_password", "apps", "base_verified", "app_status", "password_change"):
+                        self.state.pop(k)
+                    self.state["layout"] = 2
+                self.prepare()
+                source = self.statefile.read_bytes()
+                with patch("socket.create_connection", side_effect=AssertionError):
+                    result = self.preview()
+                    self.assertFalse(result.conflict)
+                    self.assertFalse(self.target.exists())
+                    self.assertEqual(self.apply(result), "demo")
+                expected = self.selected.copy()
+                config = self.target / "config"
+                if step != "pending":
+                    expected["config_existed"] = False
+                    text = config.read_text()
+                    self.assertIn("StrictHostKeyChecking yes", text)
+                    self.assertEqual("LocalForward" in text, step in ("both", "panel", "password", "legacy"))
+                else:
+                    self.assertFalse(config.exists())
+                backend = DesktopBackend(self.target)
+                self.assertEqual(backend.profile_snapshot()[1]["demo"], expected)
+                if step == "password":
+                    with self.assertRaises(ValueError):
+                        profiles.read_state(backend.store / "demo.state")
+                restored = self.target / self.key.relative_to(self.ssh)
+                self.assertEqual(restored.read_bytes(), self.key.read_bytes())
+                if os.name != "nt":
+                    for path in (restored, restored.with_name("known_hosts"), backend.store / "demo.state"):
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(self.statefile.read_bytes(), source)
+                self.assertNotEqual(source, (backend.store / "demo.state").read_bytes())
+
+    def test_shared_requires_the_matching_pair_and_keeps_it(self):
+        self.state["layout"] = 3
+        self.key.rename(self.ssh / "existing")
+        self.pub.rename(self.ssh / "existing.pub")
+        self.prepare()
+        self.assertTrue(self.preview().conflict)
+        self.target.mkdir()
+        (self.target / "shared.pub").write_bytes((self.ssh / "existing.pub").read_bytes())
+        key = self.target / "shared"
+        profiles.atomic(key, (self.ssh / "existing").read_bytes())
+        result = self.preview()
+        self.assertFalse(result.conflict)
+        self.apply(result)
+        self.assertIn("IdentityFile ~/.ssh/shared", self.config.read_text())
+        self.assertEqual(key.read_bytes(), (self.ssh / "existing").read_bytes())
+
+    def test_protected_key_requires_real_passphrase_and_preserves_encryption(self):
+        self.write_pair(True)
+        self.save()
+        self.export(phrase=self.phrase)
+        for phrase in ("", "wrong"):
+            with self.assertRaises(archive.PassphraseRequired):
+                self.preview(phrase=phrase)
+        result = self.preview(phrase=self.phrase)
+        self.apply(result, phrase=self.phrase)
+        self.assertEqual((self.target / self.key.relative_to(self.ssh)).read_bytes(), self.key.read_bytes())
+        self.assertNotIn(self.phrase, repr(result))
+
+    def test_wrong_password_tamper_truncate_size_version_kdf_and_file_swap(self):
+        self.prepare()
+        result = self.preview()
+        raw = self.archive.read_bytes()
+        with self.assertRaises(archive.BackupError):
+            restore.preview(self.target, self.archive, "an incorrect password")
+        for bad in (raw[:-1], raw[:8], raw[:-1] + bytes([raw[-1] ^ 1]), raw + b"\0",
+                    b"X" * (archive.LIMIT + 1), b"X" + raw[1:]):
+            self.archive.write_bytes(bad)
+            with self.assertRaises(archive.BackupError):
+                self.preview()
+        with patch.object(archive, "_cipher", side_effect=AssertionError):
+            for i in range(len(archive.MAGIC), len(archive.MAGIC) + 4):
+                self.archive.write_bytes(raw[:i] + b"\xff" + raw[i + 1:])
+                with self.assertRaises(archive.BackupError):
+                    self.preview()
+        self.export()
+        with self.assertRaises(archive.BackupError):
+            self.apply(result)
+        self.assertFalse(self.target.exists())
+
+    def test_untrusted_payloads_do_not_reach_destination(self):
+        self.panel()
+        self.prepare()
+        original = self.opened()
+        for field, value in (("alias", "../demo"), ("alias", "CON.txt"), ("config", "Include /other"),
+                             ("profile.installation", "not-a-uuid"), ("profile.ports.ssh", True),
+                             ("profile.ports.local", 65536), ("profile.ports.inbound", 22001),
+                             ("profile.host", "fe80::1%bad"), ("profile.username", "root"),
+                             ("profile.app_settings", {"3x-ui": {"shell": "bad"}}),
+                             ("profile.desktop", {"bootstrap_key": "C:/file"}),
+                             ("profile.verified", "yes"), ("profile.base_verified", False),
+                             ("profile.apps", ["other"]), ("profile.panel_path", "/../"),
+                             ("profile.key", self.pin), ("private", None), ("pins", {}),
+                             ("pins", {"[203.0.113.10]:22001": self.pin + "\nHost evil"})):
+            with self.subTest(field=field):
+                data = copy.deepcopy(original)
+                item = data
+                *names, key = field.split(".")
+                for name in names:
+                    item = item[name]
+                item[key] = value
+                with patch.object(archive, "_open", return_value=data), self.assertRaises(archive.BackupError):
+                    self.preview()
+        self.assertFalse(self.target.exists())
+
+    def test_alias_profile_uuid_ip_ssh_and_lock_conflicts(self):
+        self.prepare()
+        self.store2.mkdir(parents=True)
+        other = self.store2 / "other.state"
+        for state in (dict(self.state, host="192.0.2.1"), dict(self.state, installation=str(uuid.uuid4()))):
+            profiles.save_state(other, state)
+            self.assertTrue(self.preview().conflict)
+            self.assertEqual(profiles.read_state(other), state)
+        other.unlink()
+        with profiles.alias_lock(self.store2, "demo"):
+            self.assertTrue(self.preview().conflict)
+        for path, content in ((self.active, b"newer"), (self.target / "ssh_demo", b"private"),
+                              (self.config, b"Host demo\n"), (self.config, b"Host another\n HostName 203.0.113.10\n")):
+            path.write_bytes(content)
+            result = self.preview()
+            self.assertTrue(result.conflict)
+            with self.assertRaises(archive.BackupError):
+                self.apply(result)
+            self.assertEqual(path.read_bytes(), content)
+            path.unlink()
+        self.config.write_text("Include other.conf\n")
+        (self.target / "other.conf").write_text("Host DEMO\n")
+        self.assertTrue(self.preview().conflict)
+
+    def test_live_and_configured_listener_and_recheck_after_preview(self):
+        self.panel()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.state["ports"]["local"] = port = listener.getsockname()[1]
+            self.prepare()
+            self.assertTrue(self.preview().conflict)
+        result = self.preview()
+        self.assertFalse(result.conflict)
+        self.target.mkdir()
+        self.config.write_text(f"Host another\n DynamicForward 127.0.0.1:{port}\n")
+        with self.assertRaises(archive.BackupError):
+            self.apply(result)
+        self.assertFalse(self.active.exists())
+
+    def test_rollback_at_each_write_and_safe_retry(self):
+        self.prepare()
+        self.store2.mkdir(parents=True)
+        original = b"# keep me\r\nHost other\r\n    HostName 192.0.2.3\r\n"
+        self.config.write_bytes(original)
+        other = self.store2 / "other.state"
+        profiles.save_state(other, dict(self.state, host="192.0.2.3", installation=str(uuid.uuid4())))
+        intact = other.read_bytes()
+        result = self.preview()
+        self.assertFalse(result.conflict)
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(archive.BackupError):
+            self.apply(result, cancel=cancel)
+        publish = openssh.publish_new_key_file
+        write = restore._write_new
+        atomic = profiles.atomic
+        for fail in ("store", "journal", "known_hosts", "ssh_demo.pub", "ssh_demo", "config", "demo.state"):
+            def inject(fn, path, *args, **kwargs):
+                if path.name == fail:
+                    raise OSError("write failed")
+                return fn(path, *args, **kwargs)
+
+            def activate(src, dest):
+                if fail == "journal" and dest.suffix == ".restore" or dest.name == fail:
+                    raise OSError("publication failed")
+                publish(src, dest)
+
+            with self.subTest(stage=fail), patch.object(openssh, "publish_new_key_file", activate), \
+                    patch.object(restore, "_write_new", lambda *args: inject(write, *args)), \
+                    patch.object(profiles, "atomic", lambda *args, **kw: inject(atomic, *args, **kw)), \
+                    patch.object(profiles, "protected_state", side_effect=ValueError if fail == "store"
+                                 else profiles.protected_state), self.assertRaises(archive.BackupError):
+                self.apply(result)
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertEqual(other.read_bytes(), intact)
+            self.assertFalse(self.active.exists())
+            self.assertFalse((self.target / self.key.relative_to(self.ssh)).exists())
+        self.apply(self.preview())
+        self.assertTrue(self.config.read_bytes().endswith(original))
+        self.assertEqual(other.read_bytes(), intact)
+        self.assertTrue(self.active.is_file())
+        self.assertTrue(self.preview().conflict)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX symbolic links")
+    def test_redirected_parent_cannot_escape(self):
+        self.prepare()
+        self.store2.mkdir(parents=True)
+        outside = self.root / "unrelated"
+        outside.mkdir()
+        (self.store2 / "instances").symlink_to(outside, target_is_directory=True)
+        result = self.preview()
+        self.assertTrue(result.conflict)
+        with self.assertRaises(archive.BackupError):
+            self.apply(result)
+        self.assertFalse(list(outside.iterdir()))
+
+    def test_crash_after_config_is_resumable_only_with_original_backup(self):
+        self.prepare()
+        result = self.preview()
+        publish = openssh.publish_new_key_file
+
+        def crash(staged, target):
+            if target == self.active:
+                raise InterruptedError
+            publish(staged, target)
+
+        # A hard stop cannot run Python cleanup callbacks.
+        with patch.object(openssh, "publish_new_key_file", crash), patch.object(restore, "_undo"), \
+                self.assertRaises(archive.BackupError):
+            self.apply(result)
+        self.assertFalse(self.active.exists())
+        self.assertTrue(self.config.is_file())
+        original = self.archive.read_bytes()
+        self.export()
+        self.assertTrue(self.preview().conflict)
+        self.archive.write_bytes(original)
+        self.apply(self.preview())
+        self.assertEqual(self.config.read_bytes().count(b"# SetupVPS demo"), 1)
+        self.assertEqual(profiles.read_state(self.active)["installation"], self.state["installation"])
+
+    def test_existing_different_pin_and_wrong_destination_keyring(self):
+        self.prepare()
+        self.target.mkdir()
+        known = self.target / "known_hosts"
+        known.write_text(f"[203.0.113.10]:22001 {self.state['key']}\n")
+        self.assertTrue(self.preview().conflict)
+        known.unlink()
+        if sys.platform == "linux":
+            checked = self.preview()
+            with patch.object(profiles, "_secret_tool", side_effect=ValueError("locked")), \
+                    self.assertRaises(archive.BackupError):
+                self.apply(checked)
+            self.assertFalse(self.active.exists())
+            self.assertFalse(self.config.exists())

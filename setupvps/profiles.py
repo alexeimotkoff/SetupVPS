@@ -139,7 +139,7 @@ def password():
     return "".join(chars)
 
 
-def atomic(path, data, mode=0o600, *, before_publish=None):
+def atomic(path, data, mode=0o600, *, before_publish=None, publish=None):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -150,7 +150,7 @@ def atomic(path, data, mode=0o600, *, before_publish=None):
             os.fsync(stream.fileno())
         if before_publish is not None:
             before_publish(Path(tmp))
-        os.replace(tmp, path)
+        (publish or os.replace)(Path(tmp), path)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -371,12 +371,12 @@ def read_state(path, *, protect_legacy=False, expected_installation=None, expect
 
 
 @contextlib.contextmanager
-def lock_file(path):
-    with path.open("a+b") as handle:
+def lock_file(path, *, existing=False):
+    with path.open("r+b" if existing else "a+b") as handle:
         if os.name == "nt":
             import msvcrt
 
-            if not handle.tell():
+            if not existing and not handle.tell():
                 handle.write(b"0")
                 handle.flush()
             handle.seek(0)
@@ -492,7 +492,7 @@ def ssh_directives(path, text=None):
                 config = file.read_text(encoding="utf-8")
         for line in config.splitlines():
             match = re.match(
-                r"^\s*(Host|Include|IdentityFile|LocalForward|DynamicForward)(?:\s*=\s*|\s+)(.*)$",
+                r"^\s*(Host|HostName|Include|IdentityFile|LocalForward|DynamicForward)(?:\s*=\s*|\s+)(.*)$",
                 line,
                 re.IGNORECASE,
             )

@@ -277,7 +277,7 @@ def _matches(word, label, revoked):
     return hmac.compare_digest(actual, base64.b64decode(digest, validate=True))
 
 
-def _pins(path, state):
+def _pins(path, state, *, required=True):
     labels = pin_labels(state)
     pins, revoked = {}, set()
     for line in read_file(path, 4 * 1024 * 1024).splitlines():
@@ -297,7 +297,8 @@ def _pins(path, state):
                     revoked.add((label, public))
                 else:
                     require(pins.setdefault(label, public) == public)
-    check_pins(state, pins)
+    if required:
+        check_pins(state, pins)
     require(revoked.isdisjoint(pins.items()))
     return pins
 

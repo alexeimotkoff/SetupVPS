@@ -35,3 +35,12 @@ def exercise(temp):
     profiles.save_state(sshdir / "vps-setup/demo.state", state)
     archive = temp / "demo.setupvps"
     backup.export_profile(sshdir, dict(state, alias="demo"), archive, password, phrase=password)
+    from . import restore
+    destination = temp / "target"
+    preview = restore.preview(destination, archive, password, phrase=password)
+    if preview.conflict or destination.exists():
+        raise RuntimeError("Backup preview failed")
+    restore.restore_profile(destination, archive, password, preview.digest, phrase=password)
+    actual = profiles.read_state(destination / "vps-setup/demo.state")
+    if actual != dict(state, strict_ssh=True, config_existed=False) or (destination / path.relative_to(sshdir)).read_bytes() != raw:
+        raise RuntimeError("Backup restore failed")
