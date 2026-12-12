@@ -4,7 +4,6 @@ import base64
 import contextlib
 import json
 import os
-import pwd
 import re
 import secrets
 import socket
@@ -180,6 +179,18 @@ def verify_speedtest(state, *, failed=False):
     return binary
 
 
+def containerd_port_changed(before, after, low, high):
+    # Ubuntu's containerd binds its streaming server to 127.0.0.1:0 at startup.
+    removed, added = before - after, after - before
+    if len(removed) != 1 or len(added) != 1:
+        return False
+    for endpoint, containerd in removed | added:
+        host, port = endpoint.rsplit(":", 1)
+        if not containerd or host != "127.0.0.1" or not low <= int(port) <= high:
+            return False
+    return True
+
+
 def exercise_speedtest(scenario, state):
     def add(ids):
         with RunLog(HOME, "guest") as log:
@@ -187,8 +198,8 @@ def exercise_speedtest(scenario, state):
         return profiles.read_state(STATE)
 
     def listeners():
-        endpoints = console("ss -Hlnt | awk '{print $4}' | sort -u")
-        require(any(item.endswith(":" + str(state["ports"]["ssh"])) for item in endpoints.splitlines()),
+        endpoints = {(line.split()[3], '("containerd",' in line) for line in console("ss -Hlntp").splitlines()}
+        require(any(item.endswith(":" + str(state["ports"]["ssh"])) for item, _ in endpoints),
                 "managed SSH listener")
         return endpoints
 
@@ -251,16 +262,31 @@ def exercise_speedtest(scenario, state):
         with RunLog(HOME, "guest") as log:
             installer.verify_panel_access("guest", HOST, state["ports"], state["panel_path"], log, retry=True)
         require(panel_snapshot(state) == panel, "panel, container IDs, client and routes survived reboot")
-    require(listeners() == before, "no additional listeners after reboot")
+    after = listeners()
+    if after != before:
+        low, high = map(int, console("cat /proc/sys/net/ipv4/ip_local_port_range").split())
+        require(panel and containerd_port_changed(before, after, low, high), "unchanged listeners after reboot")
+        report("Only the ephemeral loopback port owned by containerd changed")
     report("Post-install reboot passed with intact SSH, application state and listeners")
 
 
 def smoke(distro, port, scenario):
+    import pwd
+
     require(HOME.name.startswith("setupvps-vm-") and pwd.getpwuid(os.getuid()).pw_dir == str(HOME)
             and (HOME / "monitor").is_socket() and not STATE.exists(), "isolated controller")
     release = {"debian": "debian 12", "debian13": "debian 13", "ubuntu": "ubuntu 24.04"}[distro]
-    require(console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"',
-                    timeout=180) == release, "guest release and systemd")
+    # The recovery tty starts from cloud-init's final stage, after first-boot network jobs.
+    try:
+        system = console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"',
+                         timeout=480)
+    except TimeoutError:
+        boot_log = (HOME / "boot.log").read_bytes().lower()
+        for marker in ("linux version", "kernel panic", "out of memory", "wait online", "cloud-init", "login:"):
+            if marker.encode() in boot_log:
+                report("Guest boot marker " + marker)
+        raise
+    require(system == release, "guest release and systemd")
     report(release + " systemd recovery console ready")
     mode("Before bootstrap")
     host_key = console(f"cat {HOST_KEY}")

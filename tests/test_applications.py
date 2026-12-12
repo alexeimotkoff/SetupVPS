@@ -352,6 +352,21 @@ class ApplicationsTests(unittest.TestCase):
         for forward in (b"LocalForward 31700 127.0.0.1:8000", b"LocalForward 26700 127.0.0.1:26200"):
             self.assertEqual(config.read_bytes().count(forward), 1)
 
+    def test_guest_reboot_allows_only_a_reassigned_loopback_containerd_port(self):
+        from tests.integration.vm_controller import containerd_port_changed
+
+        before = {("0.0.0.0:22001", False), ("127.0.0.1:45000", True)}
+        after = {("0.0.0.0:22001", False), ("127.0.0.1:46000", True)}
+        self.assertTrue(containerd_port_changed(before, after, 32768, 60999))
+        for invalid in (
+            after | {("0.0.0.0:8080", False)},
+            after - {("0.0.0.0:22001", False)},
+            {("0.0.0.0:22001", False), ("127.0.0.1:46000", False)},
+            {("0.0.0.0:22001", False), ("0.0.0.0:46000", True)},
+            {("0.0.0.0:22001", False), ("127.0.0.1:9000", True)},
+        ):
+            self.assertFalse(containerd_port_changed(before, invalid, 32768, 60999))
+
     def test_interactive_add_empty_selection_has_no_side_effects(self):
         profile, config, _, _ = self.base_profile()
         saved = (profile.read_bytes(), config.read_bytes())

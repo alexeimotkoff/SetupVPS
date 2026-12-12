@@ -113,7 +113,7 @@ def exercise(home, distro, cancellation, scenario):
         port = str(sock.getsockname()[1])
     command = [
         "qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", "5120" if panel else "3072",
-        "-display", "none", "-serial", "null", "-serial", "unix:console,server=on,wait=off",
+        "-display", "none", "-serial", "file:boot.log", "-serial", "unix:console,server=on,wait=off",
         "-monitor", "unix:monitor,server=on,wait=off",
         "-drive", "file=disk,format=qcow2,if=virtio", "-drive", "file=seed,format=raw,if=virtio,readonly=on",
         "-netdev", f"user,id=lan,hostfwd=tcp:127.0.0.1:{port}-:22", "-device", "virtio-net-pci,netdev=lan",
