@@ -492,6 +492,36 @@ class FormDialog(QDialog):
         self.body.addLayout(row)
 
 
+def panel_access_title():
+    return tr("Изменить данные подключения к 3x-ui", "Update 3x-ui connection details")
+
+
+class PanelAccessDialog(FormDialog):
+    def __init__(self, parent, alias):
+        super().__init__(parent, panel_access_title())
+        self.body.addWidget(label(tr(
+            "Укажите данные, которые уже изменили в 3x-ui на {}. Пустое поле сохранит прежнее значение. "
+            "Настройки панели не изменятся.",
+            "Enter the details you already changed in 3x-ui on {}. Leave either field blank to keep its saved "
+            "value. Panel settings will stay unchanged."
+        ).format(alias)))
+        rows = fields()
+        self.password = line(secret=True)
+        self.path = line(hint="/example/", secret=True)
+        for title, field in ((tr("Пароль 3x-ui", "3x-ui password"), self.password),
+                             (tr("Путь панели", "Panel path"), self.path)):
+            field.setAccessibleName(title)
+            rows.addRow(title, field)
+            field.textChanged.connect(self.update_submit)
+        self.body.addLayout(rows)
+        self.add_buttons(tr("Проверить и сохранить", "Verify and save"))
+        self.resize(490, self.body.totalHeightForWidth(490) + 16)
+        self.update_submit()
+
+    def update_submit(self):
+        self.submit.setEnabled(bool(self.password.text() or self.path.text()))
+
+
 class AddApplicationsDialog(FormDialog):
     def __init__(self, parent, state, *, installed=None):
         super().__init__(parent, tr("Добавить приложения", "Add applications"))

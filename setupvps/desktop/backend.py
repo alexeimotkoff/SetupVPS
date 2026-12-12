@@ -19,6 +19,7 @@ from .. import applications, installer, openssh, profiles, server
 from .install import KeyUnlockRequired, run_install, unlock_profile
 from ..rollback import rollback_local
 from ..server.panel_api import check_panel_token
+from ..server.provision_3xui import panel_digest
 from ..server.provision import (
     DESKTOP_SOCKET, TOOL_COMMANDS, TOOL_FILES, TOOL_LOADER, desktop_access_key, tool_hashes, tool_wrapper,
 )
@@ -102,6 +103,56 @@ def _connection_check(state):
     return (_identity_check(state) + " && { if ( " + installer.SPEEDTEST_PROBE + " ) | /usr/bin/grep -Eq "
             + shlex.quote(installer.SPEEDTEST_VERSION)
             + "; then echo SETUPVPS-SPEEDTEST verified; else echo SETUPVPS-SPEEDTEST missing; fi; }")
+
+
+@contextlib.contextmanager
+def _verified_channel(ssh, state, script, mode, timeout):
+    """Stream a one-shot helper through the pinned SSH process. No local TCP listener."""
+    login, installation = state["username"], str(uuid.UUID(state["installation"]))
+    loader = "import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), 'probe', 'exec'))"
+    root = (
+        f'test "$(/bin/cat /var/lib/setup-vps/installation)" = {installation} && '
+        f'test "$(/bin/cat /var/lib/setup-vps/username)" = {shlex.quote(login)} && '
+        f"echo SETUPVPS-READY {installation} && exec " + shlex.join(["/usr/bin/python3", "-IuB", "-c", loader, mode, login])
+    )
+    command = (_identity_check(state) + f" && echo SETUPVPS-SU {installation} && exec /bin/su --login -c "
+               + shlex.quote(root))
+    try:
+        with subprocess.Popen([*ssh, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW) as proc, \
+                openssh.ssh_deadline(proc, timeout):
+            for marker, payload in ((b"SETUPVPS-SU", state["root"].encode("ascii") + b"\n"),
+                                    (b"SETUPVPS-READY", installer.wire_script((server.DIRECTORY / script).read_bytes()))):
+                expected = marker + b" " + installation.encode("ascii")
+                if not any(line.strip() == expected for line in proc.stdout):
+                    if proc.wait() == 255:
+                        raise ConnectionError
+                    raise ValueError(tr("Не удалось подтвердить пользователя и установку VPS.",
+                                        "Could not verify the VPS user and installation."))
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            yield proc
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError(tr("SSH-соединение недоступно или прервано.",
+                            "The SSH connection is unavailable or was interrupted.")) from None
+
+
+def _panel_reply(proc, expected):
+    status = proc.stdout.readline(128).strip()
+    if not status:
+        raise ConnectionError
+    if status != expected:
+        messages = {
+            b"path": ("Путь не совпадает с текущим путём 3x-ui.", "The path does not match the current 3x-ui path."),
+            b"rejected": ("Вход отклонён. Проверьте пароль 3x-ui и настройки входа.",
+                          "Sign-in rejected. Check your 3x-ui password and sign-in settings."),
+            b"unavailable": ("Панель 3x-ui недоступна.", "The 3x-ui panel is unavailable."),
+            b"identity": ("Не удалось подтвердить установку 3x-ui.", "Could not verify the 3x-ui installation."),
+            b"conflict": ("Параметры установки изменились. Проверьте профиль.",
+                          "The installation settings have changed. Check the profile."),
+        }
+        raise ValueError(tr(*messages.get(status, ("Не удалось проверить данные 3x-ui.",
+                                                    "Could not verify the 3x-ui details."))))
 
 
 class _ConnectionLost(ValueError):
@@ -730,6 +781,57 @@ class DesktopBackend:
             subprocess.Popen(["x-terminal-emulator", "-e", *ssh], start_new_session=True)
         else:
             subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+    def update_panel_access(self, selected, password, path):
+        alias = selected["alias"]
+        changed = tr("Профиль изменился. Обновите список VPS.", "The profile changed. Refresh the VPS list.")
+        if not profiles.SAFE_ALIAS.fullmatch(alias):
+            raise ValueError(changed)
+        with profiles.alias_lock(self.store, alias):
+            file = profiles.active_statepath(self.store, alias)
+            profiles.plain_path(file)
+            before = file.read_bytes()
+            state = self._configured(alias, expected_installation=selected["installation"])
+            if state != selected or applications.PANEL_APP not in applications.installed_apps(state):
+                raise ValueError(changed)
+            path = installer.normalize_panel_path(path or state.get("panel_path"))
+            candidate = dict(state, panel_path=path)
+            candidate.pop("alias")
+            if password:
+                candidate["panel_password"] = password
+            options = dict(state.get("app_settings", {}))
+            options[applications.PANEL_APP] = dict(options.get(applications.PANEL_APP, {}), panel_path=path)
+            candidate["app_settings"] = options
+            old = panel_digest(state, installer.saved_panel_path(state)) if state.get("panel_path") else None
+            request = [state["ports"]["panel"], path, old, panel_digest(candidate, path)]
+            save_error = tr("Не удалось сохранить профиль. Повторите с теми же данными.",
+                            "Could not save the profile. Retry with the same details.")
+            ssh = self._connection(state)
+            with _verified_channel(ssh, state, "panel_api.py", "--recover", 55) as proc:
+                proc.stdin.write(json.dumps(request).encode() + b"\n")
+                proc.stdin.flush()
+                _panel_reply(proc, b"password")
+                proc.stdin.write(json.dumps(installer.panel_password(candidate)).encode() + b"\n")
+                proc.stdin.flush()
+                _panel_reply(proc, b"verified")
+                if file.read_bytes() != before:
+                    raise ValueError(changed)
+                try:
+                    encrypted = profiles.protected_state(file, candidate)
+                except (OSError, ValueError):
+                    raise ValueError(save_error) from None
+                proc.stdin.write(b"save\n")
+                proc.stdin.flush()
+                _panel_reply(proc, b"saved")
+                if proc.wait() != 0:
+                    raise ConnectionError
+            if file.read_bytes() != before:
+                raise ValueError(changed)
+            try:
+                profiles.atomic(file, encrypted)
+            except OSError:
+                raise ValueError(save_error) from None
+            self.disconnect(alias, state["installation"])
 
     def open_panel(self, alias):
         session = self._active_session(alias)

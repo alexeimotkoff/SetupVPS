@@ -9,10 +9,13 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
+from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode, urlsplit
-from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 def tr(russian, english):
@@ -43,12 +46,17 @@ class DuplicateClientEmail(PanelRejected):
     """The panel rejected the name before creating the client or inbound."""
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 class Panel:
     def __init__(self, endpoint, username, passwd, *, version=None):
         self.version = version
         self.url = endpoint.rstrip("/") + "/"
         self.cookies = http.cookiejar.CookieJar()
-        self.http = build_opener(ProxyHandler({}), HTTPCookieProcessor(self.cookies))
+        self.http = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(self.cookies))
         self.csrf = ""
         self.csrf = self.request("csrf-token")
         self.request("login", {"username": username, "password": passwd})
@@ -137,16 +145,20 @@ def check_panel_token(port, base_path):
     ))
 
 
-def check_legacy_path(port):
-    print("\nSETUPVPS-PANEL-READY", flush=True)
-    expected = sys.stdin.buffer.readline().decode("ascii").rstrip("\n")
+def matches_path(expected):
     query = "SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key = 'webBasePath'), ''), '/')"
     lookup = ["docker", "exec", "3xui_postgres", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
               "-U", "xui", "-d", "xui", "-c", query]
     row = subprocess.check_output(lookup, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     path, tail = row.decode("utf8").split("\n")
     segments = [unquote(part) for part in path.strip("/").split("/")]
-    if tail or not path or "//" in path or segments != expected.strip("/").split("/"):
+    return not tail and bool(path) and "//" not in path and segments == expected.strip("/").split("/")
+
+
+def check_legacy_path(port):
+    print("\nSETUPVPS-PANEL-READY", flush=True)
+    expected = sys.stdin.buffer.readline().decode("ascii").rstrip("\n")
+    if not matches_path(expected):
         raise ValueError(tr(
             "Сохранённый путь панели отличается.",
             "The saved panel path differs from the current path.",
@@ -154,6 +166,71 @@ def check_legacy_path(port):
     signal.alarm(10)
     check_panel_token(port, expected)
     print("SETUPVPS-PANEL-OK", flush=True)
+
+
+def verify_login(port, path, username, password):
+    # A fresh cookie jar and an authenticated read are both required.
+    panel = Panel(f"http://127.0.0.1:{port}{path}", username, password)
+    try:
+        settings = panel.request("panel/api/setting/all", {})
+    except HTTPError as error:
+        # The older read-only settings route predates the /api move.
+        if error.code != 404:
+            raise
+        settings = panel.request("panel/setting/all", {})
+    if not isinstance(settings, dict) or settings.get("webBasePath", "").strip("/") != path.strip("/"):
+        raise ValueError
+
+
+def recover_access(data, username, stream, reply):
+    import fcntl
+
+    with (data / "install.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        port, path, old, new = json.loads(stream.readline())
+        if json.loads((data / "ports.json").read_bytes())["panel"] != port:
+            return "identity"
+        record = data / "applications.json"
+        plan = json.loads(record.read_bytes()) if record.exists() else {}
+        if plan and plan["app_status"].get("3x-ui") != "verified":
+            return "identity"
+        saved = plan.get("settings_digests", {}).get("3x-ui")
+        if saved is not None and saved not in (old, new):
+            return "conflict"
+        try:
+            bindings = subprocess.check_output(
+                ["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", "3xui_app"],
+                stderr=subprocess.DEVNULL, timeout=5,
+            )
+            if json.loads(bindings).get(f"{port}/tcp") != [{"HostIp": "127.0.0.1", "HostPort": str(port)}]:
+                return "unavailable"
+            if not matches_path(path):
+                return "path"
+            check_panel_token(port, path)
+            reply("password")
+            verify_login(port, path, username, json.loads(stream.readline()))
+        except PanelRejected:
+            return "rejected"
+        except HTTPError:
+            return "unknown"
+        except (OSError, subprocess.SubprocessError):
+            return "unavailable"
+        reply("verified")
+        if stream.readline() != b"save\n":
+            return "cancelled"
+        # Older installations have no digest. A retry after a lost reply may
+        # already have the new digest. Leave both cases untouched.
+        if saved is not None and saved != new:
+            plan["settings_digests"]["3x-ui"] = new
+            with tempfile.NamedTemporaryFile(dir=data, delete=False) as staged:
+                try:
+                    staged.write(json.dumps(plan).encode())
+                    staged.flush()
+                    os.fsync(staged.fileno())
+                    os.replace(staged.name, record)
+                finally:
+                    Path(staged.name).unlink(missing_ok=True)
+        return "saved"
 
 
 def check_server_port(port):
@@ -204,6 +281,15 @@ def check_server_port(port):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--recover":
+        def reply(code):
+            print(code, flush=True)
+
+        try:
+            reply(recover_access(Path("/var/lib/setup-vps"), sys.argv[2], sys.stdin.buffer, reply))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, http.client.HTTPException):
+            reply("unknown")
+        sys.exit(0)
     if sys.argv[1] == "--legacy-path":
         try:
             check_legacy_path(int(sys.argv[2]))

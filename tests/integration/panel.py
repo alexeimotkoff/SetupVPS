@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from setupvps.server import provision, provision_3xui, vps_client, vps_desktop, vps_ports, vps_trojan
-from setupvps.server.panel_api import Panel, PanelRejected, check_panel_token
+from setupvps.server.panel_api import Panel, PanelRejected, check_panel_token, verify_login
 
 
 def check(condition, message):
@@ -46,7 +46,7 @@ class TestStack(vps_ports.Stack):
                              "ghcr.io/mhsanaei/3x-ui:" + self.version])
         check(revision == self.revision, "Unexpected upstream image revision")
         self.compose("up", "--wait", "--wait-timeout", "65", "postgres", timeout=80)
-        password = secrets.token_hex(24)
+        password = self.password = secrets.token_hex(24)
 
         def initialize(*args, quiet, data=None):
             # Only the disposable 3.1.0 image seeds a default admin during schema creation.
@@ -74,9 +74,10 @@ class TestStack(vps_ports.Stack):
         else:
             raise TimeoutError("Panel startup")
         url = "http://" + endpoint + "/test/"
+        verify_login(port, "/test/", "operator", password)
         panel = Panel(url, "operator", password, version=detected)
         try:
-            Panel(url, "operator", other)
+            verify_login(port, "/test/", "operator", other)
         except PanelRejected:
             return panel
         raise AssertionError("Unexpected second administrator password")
@@ -166,6 +167,34 @@ def contract(stack, panel):
         raise AssertionError("Missing assignment went undetected")
 
 
+def changed_access(stack, panel):
+    # Simulate the operator changing both settings on the disposable panel.
+    password = secrets.token_hex(24)
+    panel.request("panel/api/setting/updateUser", {
+        "oldUsername": "operator", "newUsername": "operator", "oldPassword": stack.password,
+        "newPassword": password,
+    })
+    panel = Panel(panel.url, "operator", password)
+    settings = panel.request("panel/api/setting/all", {})
+    settings["webBasePath"] = "/changed/"
+    panel.request("panel/api/setting/update", settings)
+    stack.compose("restart", "3xui")
+    port = int(stack.compose("port", "3xui", "2053").split(":")[1])
+    for _ in range(40):
+        try:
+            check_panel_token(port, "/changed/")
+            break
+        except (OSError, ValueError):
+            time.sleep(1)
+    verify_login(port, "/changed/", "operator", password)
+    try:
+        verify_login(port, "/changed/", "operator", stack.password)
+    except PanelRejected:
+        print("Changed administrator password and path verified, old password rejected.")
+    else:
+        raise AssertionError("Previous password still accepted")
+
+
 def run_contract(version, revision):
     print(f"Checking 3x-ui {version}", flush=True)
     try:
@@ -174,7 +203,10 @@ def run_contract(version, revision):
     except (OSError, RuntimeError, subprocess.SubprocessError):
         sys.exit("Integration unavailable. Local Docker and Compose v2 are required.")
     try:
-        contract(stack, stack.start())
+        panel = stack.start()
+        contract(stack, panel)
+        if version == provision.VERSION:
+            changed_access(stack, panel)
     finally:
         stack.compose("down", "--volumes", "--remove-orphans", "--timeout", "3", timeout=45)
 
