@@ -1528,47 +1528,32 @@ def major_version(version):
     return int(match.group(1)) if match else 0
 
 
-def compose_probe(cli, template, *, check_engine=True):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        (root / "src").mkdir()
-        atomic(root / "compose.yaml", template)
-        atomic(root / ".env", "POSTGRES_PASSWORD=probe\nPANEL_PORT=32001\nXRAY_PORT=32002\n")
-        prefix = compose_project(cli, root, "setup-vps-preflight")
-        # vps-port reads normalized publications in Compose JSON.
-        command(*prefix, "config", "--format", "json", quiet=True)
-        if check_engine:
-            command(*prefix, "ps", "-q", quiet=True)
-
-
 def find_compose(template=None, *, check_engine=True):
-    for cli in (("docker", "compose"), ("docker-compose",)):
-        if shutil.which(cli[0]):
+    # Probe the actual operations first, even for an unversioned or vendor-supplied CLI.
+    with contextlib.ExitStack() as cleanup:
+        root, project = PROJECT, "3x-ui"
+        if template is not None:
+            root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            project = "setup-vps-preflight"
+            (root / "src").mkdir()
+            atomic(root / "compose.yaml", template)
+            atomic(root / ".env", "POSTGRES_PASSWORD=probe\nPANEL_PORT=32001\nXRAY_PORT=32002\n")
+        for cli in (("docker", "compose"), ("docker-compose",)):
+            if not shutil.which(cli[0]):
+                continue
+            prefix = compose_project(cli, root, project)
             try:
-                version = command(*cli, "version", "--short", capture=True, quiet=True)
-            except RuntimeError:
+                command(*prefix, "config", "--format", "json", quiet=True, timeout=20)
+                if check_engine:
+                    command(*prefix, "ps", "-q", quiet=True, timeout=20)
+            except (OSError, RuntimeError):
+                # The installed project's diagnostics may include values from .env.
+                event(info=tr(
+                    "{command} не удалось проверить проект Compose.",
+                    "{command} could not check the Compose project.",
+                ).format(command=" ".join(cli)))
                 continue
-            if major_version(version) < 2:
-                if major_version(version) == 1:
-                    event(
-                        info=tr(
-                            "Обнаружен {command} {version}. Для проекта нужен Compose 2 или новее.",
-                            "Found {command} {version}. This project requires Compose 2 or later.",
-                        ).format(command=' '.join(cli), version=version)
-                    )
-                continue
-            if template is not None:
-                try:
-                    compose_probe(cli, template, check_engine=check_engine)
-                except RuntimeError as exc:
-                    event(
-                        info=tr(
-                            "{command} {version}: проверка совместимости не прошла. {exc}",
-                            "{command} {version}: compatibility check failed. {exc}",
-                        ).format(command=' '.join(cli), version=version, exc=exc)
-                    )
-                    continue
-            return cli, version
+            return cli
     return None
 
 
@@ -2763,18 +2748,17 @@ def packages(distro, suite, arch, template, *, speedtest=False, base_only=False,
     if not verified:
         raise RuntimeError(
             tr(
-                "После установки не найдена рабочая команда docker compose или docker-compose версии 2+",
-                "No working docker compose or docker-compose version 2 or later was found after "
-                "installation",
+                "После установки не найдена рабочая команда docker compose или docker-compose",
+                "No working docker compose or docker-compose command was found after installation",
             )
         )
-    COMPOSE_CLI, version = verified
+    COMPOSE_CLI = verified
     command("docker", "buildx", "version", quiet=True)
     event(
         info=tr(
-            "Docker Engine {engine}, Compose {version}. Команда: {command} --profile postgres up -d",
-            "Docker Engine {engine}, Compose {version}. Command: {command} --profile postgres up -d",
-        ).format(engine=engine, version=version, command=' '.join(COMPOSE_CLI))
+            "Docker Engine {engine}. Для запуска используется {command} --profile postgres up -d",
+            "Docker Engine {engine}. The stack starts with {command} --profile postgres up -d",
+        ).format(engine=engine, command=' '.join(COMPOSE_CLI))
     )
     # A failed optional .deb must not leave dpkg blocking a required installation.
     if speedtest:
@@ -2793,7 +2777,7 @@ def use_installed_compose(detected=None):
         detected = detected or find_compose()
         if not detected:
             raise RuntimeError(tr("Не найдена рабочая команда Docker Compose.", "Docker Compose is unavailable."))
-        COMPOSE_CLI = detected[0]
+        COMPOSE_CLI = detected
 
 
 def account(request):

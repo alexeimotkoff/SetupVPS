@@ -19,13 +19,13 @@ if __package__:
     from .panel_api import DuplicateClientEmail, Panel, PanelRejected
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
     from .vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from .vps_state import OperatorError, RecordDatabase, client_path, panel_rows
+    from .vps_state import OperatorError, RecordDatabase, client_path, for_version, panel_rows
     from .vps_trojan import available_name, display
 else:
     from panel_api import DuplicateClientEmail, Panel, PanelRejected
     from setup_i18n import ArgumentParser, set_language, system_language, tr
     from vps_ports import DATA, PROJECT, Stack, installation_lock, recover_deletions
-    from vps_state import OperatorError, RecordDatabase, client_path, panel_rows
+    from vps_state import OperatorError, RecordDatabase, client_path, for_version, panel_rows
     from vps_trojan import available_name, display
 
 CLIENTS = "panel/api/clients/"
@@ -625,9 +625,53 @@ def attach_client(panel, record, targets, pins, notify=print):
     return verified(panel, name, saved_credentials(client), targets, failed, notify)
 
 
+def slim_options(rows, previous=None):
+    """Project the older response without copying settings or client credentials."""
+    invalid = tr("Не удалось сверить параметры входов 3x-ui.", "Could not verify the 3x-ui inbound details.")
+    if previous is not None:
+        # A second read must still describe the same inbounds before a write can follow.
+        by_id = {row["id"]: row for row in previous if type(row.get("id")) is int}
+        if len(by_id) != len(previous) or len(previous) != len(rows):
+            raise OperatorError(invalid)
+    options = []
+    for row in rows:
+        if (type(row.get("id")) is not int or type(row.get("port")) is not int
+                or not isinstance(row.get("enable"), bool) or not isinstance(row.get("protocol"), str)):
+            raise OperatorError(invalid)
+        if previous is not None:
+            old = by_id.pop(row["id"], None)
+            fields = ("port", "tag", "protocol", "remark", "nodeId")
+            if not old or any(old[k] != row.get(k) for k in fields if k in old):
+                raise OperatorError(invalid)
+        option = {k: row[k] for k in ("id", "port", "protocol", "tag", "remark", "enable", "nodeId", "nodeAddress")
+                  if k in row}
+        if row["protocol"] == "shadowsocks":
+            settings = row.get("settings")
+            if not isinstance(settings, dict) or not settings.get("method"):
+                raise OperatorError(invalid)
+            option["ssMethod"] = settings["method"]
+        if isinstance(row.get("streamSettings"), dict):
+            option["network"] = row["streamSettings"].get("network")
+        options.append(option)
+    return options
+
+
+def inbound_options(request, version):
+    # Before 3.5 the short option list omitted enable and sometimes nodeId.
+    slim = "panel/api/inbounds/list/slim"
+    path = for_version(version, {(3, 1, 0): slim, (3, 5, 0): "panel/api/inbounds/options"})
+    rows = panel_rows(request(path))
+    if path == slim:
+        return slim_options(rows)
+    if rows and all("enable" not in row for row in rows):
+        return slim_options(panel_rows(request(slim)), previous=rows)
+    if not all(isinstance(row.get("enable"), bool) for row in rows):
+        raise OperatorError(tr("Некорректный статус входа 3x-ui.", "Invalid 3x-ui inbound status."))
+    return rows
+
+
 def inventory(panel):
-    options = panel_rows(panel.request("panel/api/inbounds/options"))
-    rows = sorted(options, key=lambda row: (row["port"], row["id"]))
+    rows = sorted(inbound_options(panel.request, panel.version), key=lambda row: (row["port"], row["id"]))
     clients = panel_rows(panel.request(CLIENTS + "list"))
     return rows, clients
 
@@ -721,7 +765,7 @@ def local_panel(stack, data, password=None):
             "Пароль 3x-ui для {login}: ",
             "3x-ui password for {login}: ",
         ).format(login=login))
-    return Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, password)
+    return Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, password, version=stack.panel_version())
 
 
 def main(argv=None):

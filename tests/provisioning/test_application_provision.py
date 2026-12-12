@@ -319,7 +319,7 @@ class ApplicationProvisionTests(unittest.TestCase):
             self.p(provision, name, side_effect=AssertionError("unexpected reinstall"))
         self.project.mkdir(parents=True)
         (self.project / ".env").write_text("POSTGRES_PASSWORD=" + "a" * 52 + "\nPANEL_PORT=22002\nXRAY_PORT=443\n")
-        self.p(provision, "find_compose", return_value=(("docker", "compose"), "2"))
+        self.p(provision, "find_compose", return_value=("docker", "compose"))
         self.p(provision, "wait_database")
         self.p(provision, "wait_panel")
         self.p(provision, "check_database")

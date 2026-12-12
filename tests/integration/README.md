@@ -8,7 +8,7 @@ From the repository root on a disposable Linux amd64 machine with Python 3.10+, 
 python3 -B -m tests.integration.panel
 ```
 
-This check uses only the local Docker socket. It runs the same tools against the current and previous 3x-ui images from the provisioner, each with PostgreSQL 16 Alpine. It verifies source revisions and running versions. It tests the panel API and database contract independently of the SetupVPS image build, Fail2ban and Xray traffic.
+This check uses only the local Docker socket. It runs the same tools against the current and previous 3x-ui images from the provisioner and 3x-ui 3.1.0, each with PostgreSQL 16 Alpine. It verifies source revisions and running versions. The older image exercises the earlier Xray settings route and the inbound list with enabled status. The test repeats inventory and template reads with the reported version hidden. It tests the panel API and database contract independently of the SetupVPS image build, Fail2ban and Xray traffic.
 
 Each run uses a random Compose project, temporary credentials, an internal database network and a fresh database in memory. Only the panel is published on a random loopback port. The test signs in, reads panel settings, the Xray template and the empty inventory, creates two synthetic inbounds, adds one client and uses the existing SQL pins to attach the client to the second inbound. It checks the desktop inventory, credentials, running container identities and unique keys, then removes one test assignment to prove the mismatch is detected.
 

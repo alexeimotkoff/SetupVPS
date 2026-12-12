@@ -16,6 +16,17 @@ class OperatorError(ValueError):
     """A message safe to display to the operator, without secrets or subprocess output."""
 
 
+def for_version(reported, variants):
+    """Choose the last applicable change, clamping older releases to the first known behavior."""
+    number = reported.strip() if isinstance(reported, str) else ""
+    match = re.fullmatch(r"[vV]?([0-9]{1,9})(?:\.([0-9]{1,9}))?(?:\.([0-9]{1,9}))?(?:[-+][\w.+-]+)?", number)
+    if not match:
+        return variants[max(variants)]
+    installed = tuple(int(n or 0) for n in match.groups())
+    since = max((key for key in variants if key <= installed), default=min(variants))
+    return variants[since]
+
+
 def panel_rows(rows):
     """An unfamiliar panel reply cannot prove that a name or port is free."""
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):

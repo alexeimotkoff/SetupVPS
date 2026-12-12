@@ -1,4 +1,4 @@
-"""Exercise the same management tools against both deployed 3x-ui releases."""
+"""Exercise the same management tools against current and earlier 3x-ui APIs."""
 
 import json
 import os
@@ -51,7 +51,8 @@ class TestStack(vps_ports.Stack):
                      'read -r pw && exec /app/x-ui setting -username operator -password "$pw" '
                      '-port 2053 -webBasePath /test/ -listenIP 0.0.0.0', data=(password + "\n").encode())
         self.compose("up", "-d", "3xui")
-        check(self.compose("exec", "-T", "3xui", "/app/x-ui", "-v") == self.version, "Wrong 3x-ui version")
+        detected = self.panel_version()
+        check(detected == self.version, "Wrong 3x-ui version")
         endpoint = self.compose("port", "3xui", "2053")
         check(endpoint.startswith("127.0.0.1:"), "Unexpected panel binding")
         port = int(endpoint.split(":")[1])
@@ -64,7 +65,7 @@ class TestStack(vps_ports.Stack):
                 time.sleep(1)
         else:
             raise TimeoutError("Panel startup")
-        return Panel("http://" + endpoint + "/test/", "operator", password)
+        return Panel("http://" + endpoint + "/test/", "operator", password, version=detected)
 
 
 def verify_assignments(ids, expected):
@@ -131,6 +132,10 @@ def contract(stack, panel):
     snapshot = vps_desktop.inventory(panel, [])
     check(len(snapshot["clients"]) == 1, "Unexpected desktop client count")
     verify_assignments(snapshot["clients"][0]["inbound_ids"], ids)
+    # The same panel must remain usable when the optional version command fails.
+    panel.version = None
+    check(vps_desktop.inventory(panel, []) == snapshot, "Versionless inventory changed")
+    check(isinstance(vps_trojan.panel_template(panel), dict), "Versionless template read failed")
     stack.database(postgres)
     check(pins.generation() == generation, "3x-ui container changed during management")
     check(pins.sql("SELECT count(*) FROM setup_vps.client_attach_pins;") == "0", "Unreleased pin")
@@ -164,6 +169,8 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     run_contract(provision.VERSION, provision.COMMIT)
     run_contract(provision_3xui.PREVIOUS_IMAGE.rsplit(":", 1)[1], provision_3xui.PREVIOUS_COMMIT)
+    # Older template route and inbound options without the enable flag.
+    run_contract("3.1.0", "867a145979be5724becaedfea39543c30cf67d27")
 
 
 if __name__ == "__main__":

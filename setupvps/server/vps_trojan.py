@@ -16,6 +16,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Tuple
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 
 if __package__:
@@ -24,14 +25,14 @@ if __package__:
     from .vps_ports import (
         DATA, PROJECT, PortInUse, Stack, installation_lock, manage, parse_port, recover_deletions, reserved,
     )
-    from .vps_state import OperatorError, atomic, finish, panel_rows, port_ranges
+    from .vps_state import OperatorError, atomic, finish, for_version, panel_rows, port_ranges
 else:
     from panel_api import DuplicateClientEmail, Panel, check_xray_config
     from setup_i18n import ArgumentParser, get_language, set_language, system_language, tr
     from vps_ports import (
         DATA, PROJECT, PortInUse, Stack, installation_lock, manage, parse_port, recover_deletions, reserved,
     )
-    from vps_state import OperatorError, atomic, finish, panel_rows, port_ranges
+    from vps_state import OperatorError, atomic, finish, for_version, panel_rows, port_ranges
 
 NAME = "trojan-connection"
 ROUTE_JOURNAL = "trojan-routes-transaction.json"
@@ -498,7 +499,15 @@ class Server:
 
 
 def panel_template(panel):
-    settings = panel.request("panel/api/xray/", {})
+    # This POST reads the template. Never retry a settings change or a restart on a different route.
+    path = for_version(panel.version, {(3, 1, 0): "panel/xray/", (3, 3, 0): "panel/api/xray/"})
+    try:
+        settings = panel.request(path, {})
+    except HTTPError as error:
+        if error.code != 404 or path == "panel/xray/":
+            raise
+        error.close()
+        settings = panel.request("panel/xray/", {})
     return (json.loads(settings) if isinstance(settings, str) else settings)["xraySetting"]
 
 
@@ -887,7 +896,7 @@ def create_connection(stack, port, address, *, panel_password=None, routes=None)
             "Пароль 3x-ui для {login}: ",
             "3x-ui password for {login}: ",
         ).format(login=login))
-    panel = Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, panel_password)
+    panel = Panel(f"http://127.0.0.1:{roles['panel']}{base}", login, panel_password, version=stack.panel_version())
     if choose_random:
         port = random_trojan_port(stack, server, panel, roles, published)
         if interactive:

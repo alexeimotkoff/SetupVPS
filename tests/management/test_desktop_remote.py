@@ -125,7 +125,7 @@ class DesktopRequests(unittest.TestCase):
             ],
             "ports": [{"port": 443, "protocol": "tcp"}],
         }})
-        self.open_panel.assert_called_once_with("http://127.0.0.1:22002/", "operator", PASSWORD)
+        self.open_panel.assert_called_once_with("http://127.0.0.1:22002/", "operator", PASSWORD, version="3.11.0")
 
     def test_manual_client_resubmission_after_discarded_reply_is_another_creation(self):
         self.submit("client.add", name="phone", inbound_ids=[5])  # final response discarded
@@ -375,7 +375,7 @@ class DesktopRequests(unittest.TestCase):
                 patch.object(vps_trojan, "create", return_value=link) as create:
             server.return_value.has_local_inbound.return_value = False
             result = self.submit("trojan.create", public_ip="1.1.1.1")["result"]
-        panel.assert_called_once_with("http://127.0.0.1:22002/", "operator", PASSWORD)
+        panel.assert_called_once_with("http://127.0.0.1:22002/", "operator", PASSWORD, version="3.11.0")
         self.assertEqual(create.call_args.args[0], 443)
         self.assertFalse(create.call_args.kwargs["allow_resume"])
         self.assertIn("443", result["links"][0]["label"])

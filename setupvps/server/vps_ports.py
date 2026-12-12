@@ -523,6 +523,13 @@ class Stack:
                 "The actual 3xui port mappings differ from Compose",
             ))
 
+    def panel_version(self):
+        # A custom or older build may not report its version. The operation can still work.
+        try:
+            return self.compose("exec", "-T", "3xui", "/app/x-ui", "-v", timeout=3)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None
+
     def settings(self, roles, require_private=True):
         query = (
             "SELECT COALESCE(json_object_agg(key, value), '{}'::json) FROM settings "
