@@ -55,7 +55,8 @@ def console(command, timeout=10, *, booting=False):
         while time.monotonic() < deadline:
             # The serial port can lose the start of a line during boot. A partial
             # quoted command would leave bash waiting for its closing quote.
-            channel.sendall(f"\necho {token}\n".encode() if booting else query.encode())
+            # Start output on a fresh line after bash's terminal control sequences.
+            channel.sendall(f"\necho; echo {token}\n".encode() if booting else query.encode())
             try:
                 while time.monotonic() < deadline:
                     chunk = channel.recv(8192)
