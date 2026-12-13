@@ -6,7 +6,8 @@ from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
-    QBoxLayout, QCheckBox, QFileDialog, QHBoxLayout, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QBoxLayout, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QProgressBar, QPushButton, QScrollArea, QVBoxLayout,
+    QWidget,
 )
 
 from . import archive as backup
@@ -16,6 +17,15 @@ from .forms import FormDialog, button, fields, label, line, panel_access_title, 
 
 def create_title():
     return tr("Создать резервную копию", "Create backup")
+
+
+def _fit_caption(control, width):
+    title = control.text().replace("\n", " ")
+    control.setText(title)
+    if control.sizeHint().width() > width:
+        control.setText(title.replace(" ", "\n", 1))
+        if control.sizeHint().width() > width:
+            control.setText(title.replace(" ", "\n"))
 
 
 class TaskDialog(FormDialog):
@@ -67,13 +77,17 @@ class TaskDialog(FormDialog):
         width = min(screen.width(), max(520, self.fontMetrics().averageCharWidth() * 74))
         margins = self.body.contentsMargins()
         space = width - margins.left() - margins.right()
+        available = space - self.scroll.verticalScrollBar().sizeHint().width() - 2 * self.scroll.frameWidth()
+        for option in self.inputs.findChildren(QCheckBox):
+            _fit_caption(option, available)
+        # A form with a nested file row can compress Browse before wrapping.
+        self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        if self.rows.sizeHint().width() > available:
+            self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        _fit_caption(self.submit, space)
         self.button_row.setDirection(QBoxLayout.Direction.LeftToRight)
-        title = self.submit.text().replace("\n", " ")
-        self.submit.setText(title)
         if self.button_row.minimumSize().width() > space:
             self.button_row.setDirection(QBoxLayout.Direction.TopToBottom)
-            if self.submit.sizeHint().width() > space:
-                self.submit.setText(title.replace(" ", "\n", 1))
         self.setMinimumWidth(min(width, self.button_row.minimumSize().width() + margins.left() + margins.right()))
         height = self.content.totalHeightForWidth(space)
         fixed = self.body.minimumSize().height() - self.scroll.minimumSizeHint().height()

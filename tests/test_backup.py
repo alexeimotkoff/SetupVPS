@@ -528,9 +528,10 @@ class BackupUiTests(ProfileCase):
                 self.assertGreaterEqual(dialog.message.height(), dialog.message.heightForWidth(dialog.message.width()))
                 self.assertEqual(dialog.file.toolTip(), path)
                 self.assertEqual(dialog.phrase.echoMode(), QLineEdit.EchoMode.Password)
-                for button in (dialog.submit, dialog.findChild(QPushButton, "cancel"), browse):
-                    self.assertGreaterEqual(button.width(), button.sizeHint().width())
-                    self.assertGreaterEqual(button.height(), button.sizeHint().height())
+                for button in (dialog.submit, dialog.findChild(QPushButton, "cancel"), browse,
+                               *getattr(dialog, "options", {}).values()):
+                    self.assertGreaterEqual(button.width(), button.sizeHint().width(), button.text())
+                    self.assertGreaterEqual(button.height(), button.sizeHint().height(), button.text())
                 self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0)
                 if count == 60:
                     self.assertGreater(dialog.findChild(QScrollArea).verticalScrollBar().maximum(), 0)

@@ -78,7 +78,14 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -X utf8 -X faulthandler -u -B -m unittest discover -s tests -v
+      - uses: actions/checkout@v4
+        with:
+          ref: 344601aa26de73047a2a0b69234059f2883ff9af
+          path: pre-fix
+          persist-credentials: false
       - name: Export synthetic profiles and restore on Windows
+        env:
+          SETUPVPS_TEST_BASELINE: pre-fix
         run: python -B -m tests.integration.portable export
       - uses: actions/upload-artifact@v4
         with:

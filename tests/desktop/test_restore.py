@@ -117,8 +117,17 @@ class RestoreTests(ProfileCase):
         pins = archived_hosts.read_bytes()
         archived_hosts.write_text(f"[203.0.113.10]:22001 {self.state['key']}\n")
         self.assertTrue(self.preview().conflict)
+        archived_hosts.write_text("invalid\n")
+        self.assertTrue(self.preview().conflict)
         archived_hosts.write_bytes(pins)
         if sys.platform == "linux":
+            key = path / "ssh" / self.key.name
+            key.chmod(0)
+            try:
+                if not os.access(key, os.R_OK):
+                    self.assertTrue(self.preview().conflict)
+            finally:
+                key.chmod(0o600)
             with patch.object(profiles, "_secret_tool", side_effect=ValueError("locked")):
                 self.assertTrue(self.preview().conflict)
         with patch.object(restore.tempfile, "mkdtemp", side_effect=PermissionError), self.assertRaises(archive.BackupError):

@@ -55,7 +55,7 @@ def exercise(sshdir, phase, path, password):
     guest = (sshdir == Path.home() / ".ssh" and Path.home().name.startswith("setupvps-vm-")
              and (Path.home() / "monitor").is_socket())
     if not guest and not (sshdir.parent.name.startswith("setupvps-pc-") and
-                          phase in ("header", "menu", "restore", "reopen")):
+                          phase in ("old", "header", "menu", "restore", "reopen")):
         raise RuntimeError("Expected a disposable workstation")
     alias = "guest" if guest else "demo"
     app = QApplication([])
@@ -102,6 +102,7 @@ def exercise(sshdir, phase, path, password):
             return
         if phase in ("verify", "old"):
             page.tabs.setCurrentWidget(page.credentials_page)
+        if guest and phase in ("verify", "old"):
             dialog = click("verifyConnection")
             assert dialog.submit.isHidden() and "UUID verified" in dialog.info.text()
             if page.has_panel:

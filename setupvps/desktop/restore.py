@@ -79,14 +79,18 @@ def _completed_rollback(folder, alias, state, pins):
             if item.name == "ssh":
                 for key in item.iterdir():
                     profiles.plain_path(key)
-                    require(key.is_file() and key.stat().st_nlink == 1)
+                    require(key.is_file() and key.stat().st_nlink == 1 and os.access(key, os.R_OK))
                     if key.name == "known_hosts":
                         known = archive._pins(key, state, expected=pins)
-                        require(all(pins.get(host) == pin for host, pin in known.items() if host in pins))
+                        if state.get("verified"):
+                            require(known == pins)
+                        else:
+                            # A later installation step can add the managed port.
+                            require(all(known[host] == pins[host] for host in known.keys() & pins.keys()))
                     elif key.name == f"ssh_{alias}.pub":
                         require(read_file(key, 16384).split()[:2] == state["key"].encode().split())
             else:
-                require(item.is_file() and item.stat().st_nlink == 1)
+                require(item.is_file() and item.stat().st_nlink == 1 and os.access(item, os.R_OK))
         raw = read_file(saved)
         require(raw.startswith(b"DPAPI\n" if os.name == "nt" else profiles.LINUX_PROFILE_HEADER))
         removed = profiles.read_state(saved, expected_installation=state["installation"], expected_host=state["host"])

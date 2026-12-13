@@ -88,9 +88,11 @@ def check(name, path):
             other = ssh / "vps-setup/spare.state"
             original = other.read_bytes()
             unrelated, _ = profiles.split_managed_block((ssh / "config").read_bytes(), "demo", state)
-            for entry in ("header", "menu"):
+            baseline = os.environ.get("SETUPVPS_TEST_BASELINE")
+            entries = ("old", "header", "menu") if baseline else ("header", "menu")
+            for entry in entries:
                 new = Path(root) / (entry + ".setupvps")
-                run_desktop(ssh, entry, new, VECTOR)
+                run_desktop(ssh, entry, new, VECTOR, source=Path(baseline).resolve(strict=True) if entry == "old" else None)
                 assert not active.exists() and (ssh / "config").read_bytes() == unrelated
                 run_desktop(ssh, "restore", new, VECTOR)
                 run_desktop(ssh, "reopen", new, VECTOR)
@@ -98,7 +100,7 @@ def check(name, path):
                 assert key.read_bytes() == data["private"].encode() and other.read_bytes() == original
                 assert (ssh / "config").read_bytes().endswith(unrelated)
             archive.export_profile(ssh, spare, Path(root) / "spare.setupvps", VECTOR)
-            print(f"{sys.platform} {name} Qt export, removal, restart, restore and reopen passed twice", flush=True)
+            print(f"{sys.platform} {name} Qt export, removal, restart, restore and reopen passed for {entries}", flush=True)
 
 
 def run(mode):
