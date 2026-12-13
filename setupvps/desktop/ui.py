@@ -889,6 +889,8 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.profile_label)
         self.new = button("", "newVps", self.new_wizard, True)
         nav.addWidget(self.new)
+        self.restore = button("", "restoreBackup", self.restore_backup)
+        nav.addWidget(self.restore)
         self.profiles = ProfileList()
         self.profiles.setItemDelegate(ProfileListDelegate(self.profiles))
         self.profiles.setObjectName("profiles")
@@ -945,6 +947,7 @@ class MainWindow(QMainWindow):
             action.setChecked(action.data() == self.language_preference)
         self.profile_label.setText(tr("Мои VPS", "My VPS"))
         self.new.setText(tr("Настроить VPS", "Set up VPS"))
+        self.restore.setText(tr("Восстановить из файла", "Restore from file"))
         self.reload.setText(tr("Обновить список", "Refresh list"))
         self.profiles.setAccessibleName(tr("Профили VPS", "VPS profiles"))
         self.set_theme(self.theme_preference)
@@ -1140,7 +1143,8 @@ class MainWindow(QMainWindow):
                 self.profiles.setCurrentRow(max(0, index))
         return self.profiles.currentItem()
 
-    def reload_profiles(self, checked=False, preferred=None, *, preserve_page=False, select_first=True, after=None):
+    def reload_profiles(self, checked=False, preferred=None, *, preserve_page=False, select_first=True, after=None,
+                        offline=False):
         current = self.profiles.currentItem()
         if preferred is None and current is not None:
             preferred = current.data(Qt.ItemDataRole.UserRole)["alias"]
@@ -1152,7 +1156,7 @@ class MainWindow(QMainWindow):
                 if item is None:
                     self.new_wizard()
                 else:
-                    self.select_profile(item)
+                    self.select_profile(item, offline=offline)
             if after is not None:
                 after()
 
@@ -1164,7 +1168,7 @@ class MainWindow(QMainWindow):
         self.run_task(tr("Чтение локальных профилей", "Reading local profiles"),
                       lambda _: self.backend.profile_snapshot(), loaded, failed)
 
-    def select_profile(self, item):
+    def select_profile(self, item, *, offline=False):
         if self.job and self.health_dialog and self.health_dialog.checking:
             # The worker may have finished already, with its callback still queued.
             self.switching_profile = True
@@ -1178,7 +1182,7 @@ class MainWindow(QMainWindow):
             state = self.profile_states[summary["alias"]]
             page = ProfilePage(self, state)
             self.replace(page)
-            if page.ready and self.backend.is_connected(state["alias"], state.get("installation"),
+            if not offline and page.ready and self.backend.is_connected(state["alias"], state.get("installation"),
                                                         app_ids=applications.installed_apps(state)):
                 page.set_connection(True)
                 self.refresh()
@@ -1241,7 +1245,7 @@ class MainWindow(QMainWindow):
         self.replace(wizard)
 
     def set_busy(self, busy):
-        for control in (self.language_button, self.new, self.profiles, self.reload):
+        for control in (self.language_button, self.new, self.restore, self.profiles, self.reload):
             control.setEnabled(not busy)
         if self.health_dialog:
             if self.health_dialog.checking:
@@ -1484,6 +1488,11 @@ class MainWindow(QMainWindow):
         from .backup import ExportDialog
 
         self.file_dialog(ExportDialog(self, state))
+
+    def restore_backup(self):
+        from .backup import RestoreDialog
+
+        self.file_dialog(RestoreDialog(self))
 
     def file_dialog(self, widget):
         self.active_file_dialog = widget

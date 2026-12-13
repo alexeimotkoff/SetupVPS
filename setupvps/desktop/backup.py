@@ -170,3 +170,82 @@ class ExportDialog(FileDialog):
 def shared_key_hint():
     return tr("Общий или старый ключ исключён. Заранее перенесите исходную пару в ~/.ssh безопасным способом.",
               "Shared or legacy key excluded. Securely transfer the original pair to ~/.ssh in advance.")
+
+
+def restore_title():
+    return tr("Восстановить из файла", "Restore from file")
+
+
+class RestoreDialog(FileDialog):
+    def __init__(self, owner):
+        super().__init__(owner, restore_title())
+        self.file.setPlaceholderText(tr("Выберите копию .setupvps", "Choose a .setupvps backup"))
+        self.info = label(tr(
+            "Откройте доверенную копию. Сначала проверьте профиль и возможные конфликты. "
+            "Для восстановления подключение к VPS не требуется.",
+            "Choose a trusted backup. Review the profile and local conflicts before restoring. "
+            "The VPS can stay offline.",
+        ), "hint")
+        self.body.insertWidget(1, self.info)
+        self.preview = None
+        self.add_buttons(tr("Открыть копию", "Open backup"), self.proceed)
+        self.initial = self.info.text(), self.submit.text()
+        self.resize(520, self.body.totalHeightForWidth(520) + 10)
+
+    def error(self, text):
+        if self.preview:
+            self.preview = None
+            self.info.setText(self.initial[0])
+            self.submit.setText(self.initial[1])
+            self.password.clear()
+            self.phrase.clear()
+            self.inputs.show()
+            self.password.setFocus()
+        super().error(text)
+
+    def browse(self):
+        self.choose()
+
+    def proceed(self):
+        from . import restore
+
+        if not self.file.text():
+            return self.browse()
+        owner = self.parent()
+        sshdir, path = owner.backend.sshdir, Path(self.file.text())
+        password, phrase, cancel = self.password.text(), self.phrase.text(), self.cancel
+        if not self.preview:
+            self.start(lambda _: restore.preview(sshdir, path, password, phrase=phrase, cancel=cancel), self.review)
+            return
+        expected = self.preview.digest
+
+        def restored(alias):
+            self.accept()
+            message = tr("Профиль восстановлен на этом ПК. Подключение к VPS ещё не проверено.",
+                         "Profile restored on this computer. VPS access has not been checked yet.")
+            owner.reload_profiles(preferred=alias, after=lambda: owner.notice(message), offline=True)
+
+        self.start(lambda _: restore.restore_profile(sshdir, path, password, expected, phrase=phrase,
+                                                     cancel=cancel), restored)
+
+    def review(self, result):
+        from ..applications import APPLICATIONS
+
+        if result.conflict:
+            self.error(result.conflict)
+            return
+        self.preview = result
+        self.inputs.hide()
+        apps = ", ".join(["SSH", *(APPLICATIONS[app].name for app in result.apps)])
+        text = f"{result.alias}  ·  {apps}\n"
+        text += tr("Профиль будет защищён учётной записью этого ПК. VPS останется без изменений.",
+                   "This account will protect the restored profile. The VPS will remain unchanged.")
+        if result.pending:
+            text += tr("\nЕсть незавершённые операции. Продолжите их отдельно.",
+                       "\nPending operations will remain pending until you resume them.")
+        if result.additional:
+            text += tr("\nСохраните исходные ключи и фразы, которые не вошли в копию.",
+                       "\nKeep any original keys and passphrases omitted from the backup.")
+        self.info.setText(text)
+        self.submit.setText(tr("Восстановить", "Restore"))
+        self.resize(self.width(), self.body.totalHeightForWidth(self.width()) + 10)
