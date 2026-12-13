@@ -280,7 +280,12 @@ def preview(sshdir, path, password, *, phrase="", cancel=None):
     conflict = ""
     try:
         with _locked(sshdir, alias, writing=False):
-            _Plan(sshdir, data, digest, phrase)
+            plan = _Plan(sshdir, data, digest, phrase)
+            for directory in (sshdir if sshdir.exists() else sshdir.parent, plan.file.parent,
+                              plan.folder.parent, plan.folder):
+                if directory.exists() and not os.access(directory, os.W_OK):
+                    raise BackupError(tr("Проверьте права на каталог профилей и файлы SSH.",
+                                         "Check write access to profile and SSH directories."))
     except archive.PassphraseRequired:
         raise
     except BackupError as error:

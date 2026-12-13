@@ -108,18 +108,35 @@ Keep the original OpenSSH file intact, including its LF line endings and final n
 
 Provider key files, workstation paths, unrelated keys, full SSH configuration, logs and system encryption keys stay out. Supply any provider key separately when resuming. For early or shared keys (layout 3), transfer the original pair separately to `~/.ssh` with owner-only access. If the keys or server pin are missing, recover the originals from a trusted source before retrying export.
 
+<a name="verify-backup"></a>
+
+### Verify a backup before replacing the PC
+
+Open **Restore from file**, select the file, enter its password and click **Verify backup**. The offline check authenticates the file, validates the saved installation, checks the key pair and host identity records and looks for local conflicts. Enter the original SSH key passphrase if asked. A shared key must be present locally to check it. A missing component or unsupported version needs attention before you erase the source computer.
+
+On the original PC, a conflict with the existing profile is expected. A successful integrity check cannot prove that the destination can write to its credential store or that the VPS still accepts these credentials. For a full rehearsal, use a clean account. Close the dialog to finish without installing anything.
+
 <a name="restore"></a>
 
 ### Restore on a new computer
 
 1. After an OS reinstall or a move, install a current SetupVPS desktop on the replacement computer. The same procedure works within Windows or Linux and in both directions between them. Unlock Secret Service on Linux. Keep the original profile until you have checked the new one.
-2. Transfer the trusted `.setupvps` file. Choose **Restore from file** in the sidebar, even when the list is empty. Select the file, enter its password and click **Open backup**. Enter the SSH key passphrase separately if prompted. For a password error, check the keyboard layout and file. If the file is damaged or the password is lost, create a fresh backup on the original PC.
+2. Transfer the trusted `.setupvps` file. Choose **Restore from file** in the sidebar, even when the list is empty. Select the file, enter its password and click **Verify backup**. Enter the SSH key passphrase separately if prompted. For a password error, check the keyboard layout and file. If the file is damaged or the password is lost, create a fresh backup on the original PC.
 3. Review the alias and apps. Click **Restore**. SetupVPS rechecks the file, rebuilds the managed SSH section and protects the profile with the destination account’s DPAPI or Secret Service. Connections, setup and unfinished operations require separate actions. An installation interrupted before writing its alias stays at that checkpoint.
 4. A matching name, UUID, server address, SSH alias, key or file blocks restoration. Keep a newer profile safe from an older backup. Use a clean account or keep the existing profile. For a tunnel conflict, close the program using the port and review `LocalForward` and `DynamicForward`, including in included files. Finish other profile operations. After interruption, retry with the same file. If files changed in the meantime, investigate before removing anything.
 
 The encrypted restore record ties each new file to its local file ID. After a sudden stop, SetupVPS can finish a partial key only if the ID and every byte already written match. If it cannot prove ownership, it leaves the file alone. A local host-key revocation also blocks import. Verify the server identity with your provider before proceeding.
 
 A legacy profile without an instance key directory needs the original pair in `~/.ssh`. SetupVPS checks the saved public identity and creates a dedicated host pin. If setup stopped before saving a key and server identity, first recover that material on the original PC.
+
+### Verify access after restoring
+
+For a completed installation, use **Login details → Verify connection**. First resolve any pending password change separately. Close other tunnels on the saved port. This optional diagnostic starts fresh SSH with the saved key, verifies the host key, OS username and installation UUID and, for 3x-ui, tests the tunnel and a fresh panel login. Normal SSH and panel access logs or a short-lived login session may be created. The diagnostic does not update tools or change server settings.
+
+- If the host key or installation differs, stop and check the identity with the provider. Keep the original pins and keys.
+- If SSH or 3x-ui is unavailable, keep the profile and retry later. A network failure says nothing about file integrity. When the tunnel check fails, SetupVPS requires a fresh reply from the same SSH session before confirming SSH access. It sends no panel password in this case.
+- After a panel rejection or a path change, use [Update 3x-ui connection details](#panel-access) with the current values. Create a new backup afterwards.
+- A successful key login leaves the root and OS user passwords unverified. An older backup can also predate changes to apps or ports. Prefer a fresh export from the current workstation.
 
 <a name="recovery"></a>
 

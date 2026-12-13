@@ -360,3 +360,80 @@ class BackupUiTests(ProfileCase):
         self.assertEqual(self.window.profiles.count(), 1)
         self.assertEqual(self.window.page.state["installation"], self.state["installation"])
         self.assertFalse(self.window.page.connected)
+
+    def test_verify_conflict_does_not_offer_overwrite(self):
+        self.export()
+        dialog = self.click("restoreBackup")
+        dialog.file.setText(str(self.archive))
+        dialog.password.setText(self.password)
+        dialog.submit.click()
+        self.wait(lambda: not self.window.busy)
+        self.assertTrue(dialog.message.isVisible())
+        self.assertIsNone(dialog.preview)
+        self.assertNotIn(self.password, dialog.message.text())
+        dialog.reject()
+
+    def test_verify_connection_duplicate_cancel_switch_and_close(self):
+        def blocked(state, cancel, phrase):
+            if not cancel.wait(5):
+                raise AssertionError("Cancellation missing")
+            return "ssh"
+
+        with patch.object(self.window.backend, "verify_connection", side_effect=blocked) as verify:
+            dialog = self.click("verifyConnection")
+            self.assertFalse(self.window.profiles.isEnabled())
+            dialog.submit.click()
+            self.window.verify_connection(self.window.page.state)
+            self.assertIs(dialog, self.window.active_file_dialog)
+            dialog.reject()
+            self.wait(lambda: not self.window.busy)
+            self.assertEqual(verify.call_count, 1)
+            self.assertTrue(verify.call_args.args[1].is_set())
+            self.assertIsNone(self.window.active_file_dialog)
+            self.click("verifyConnection")
+            self.window.close()
+            self.wait(lambda: self.window.closed)
+            self.assertTrue(verify.call_args.args[1].is_set())
+
+    def test_unrecognized_diagnostic_result_cannot_confirm_ssh(self):
+        with patch.object(self.window.backend, "verify_connection", return_value=None):
+            dialog = self.click("verifyConnection")
+            self.wait(lambda: not self.window.busy)
+            self.assertTrue(dialog.message.isVisible())
+            self.assertTrue(dialog.submit.isEnabled())
+            self.assertEqual(dialog.info.text(), self.selected["alias"])
+            dialog.reject()
+
+    def test_verify_passphrase_retry_and_profile_switch(self):
+        from setupvps.desktop import archive
+        from setupvps.desktop.forms import panel_access_title
+
+        with patch.object(self.window.backend, "verify_connection",
+                          side_effect=[archive.PassphraseRequired("phrase"), "rejected"]):
+            dialog = self.click("verifyConnection")
+            self.wait(lambda: not self.window.busy)
+            self.assertTrue(dialog.phrase.isVisible())
+            dialog.phrase.setText(self.phrase)
+            dialog.submit.click()
+            self.wait(lambda: not self.window.busy)
+            self.assertFalse(dialog.phrase.text())
+            self.assertIn(panel_access_title(), dialog.info.text())
+            self.assertNotIn(self.phrase, dialog.info.text())
+            self.window.new_wizard()
+            self.assertIsNone(self.window.active_file_dialog)
+
+    def test_wide_action_labels_wrap_in_a_narrow_window(self):
+        from PySide6.QtWidgets import QPushButton
+
+        page = self.window.page
+        page.tabs.setCurrentWidget(page.credentials_page)
+        self.window.resize(730, 540)
+        self.app.processEvents()
+        buttons = [page.findChild(QPushButton, name) for name in ("createBackup", "verifyConnection")]
+        viewport = self.window.scroll.viewport()
+        for action in buttons:
+            action.setFixedWidth(viewport.width() * 3 // 5)
+        self.app.processEvents()
+        self.assertGreater(buttons[1].y(), buttons[0].geometry().bottom())
+        for action in [*buttons, page.findChild(QPushButton, "copyReceipt")]:
+            self.assertTrue(viewport.rect().contains(action.mapTo(viewport, action.rect().topRight())))

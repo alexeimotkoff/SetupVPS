@@ -240,6 +240,79 @@ def panel_snapshot(state, *, seed=False):
                 vps_trojan.panel_template(panel).get("routing"), state["panel_path"], state["db"], stack)
 
 
+def recovery_fingerprint(state):
+    """Compare persistent state, excluding live counters, sessions and audit logs."""
+    command = (
+        "sha256sum /var/lib/setup-vps/{installation,username,applications.json,ports.json} "
+        "/etc/setup-vps-install-id /home/vpsuser/.ssh/authorized_keys /etc/ssh/ssh_host_ed25519_key.pub "
+        "/etc/ufw/user{,6}.rules /etc/ssh/sshd_config && "
+        "nft -s list table inet setup_vps && "
+        "find /usr/local/libexec/setup-vps -type f -name '*.py' -exec sha256sum {} + | sort"
+    )
+    if "speedtest" in state["apps"]:
+        command += " && dpkg-query -W speedtest && sha256sum /usr/bin/speedtest"
+    if "3x-ui" in state["apps"]:
+        command += (
+            " && sha256sum /root/3x-ui/{compose.yaml,.env} && "
+            "docker inspect -f '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}} "
+            "{{json .HostConfig.PortBindings}}' 3xui_app 3xui_postgres && "
+            "docker exec 3xui_postgres psql -XAtq -v ON_ERROR_STOP=1 -U xui -d xui "
+            "-c 'SELECT id, username, password FROM users ORDER BY id'"
+        )
+    digest = console("set -o pipefail; { " + command + "; } | sha256sum && echo OK", timeout=30)
+    require(re.fullmatch(r"[0-9a-f]{64}  -\nOK", digest), "guest state fingerprint")
+    return digest
+
+
+def recovery_drill(state, panel=None, *, rotate=False):
+    from setupvps.desktop import archive, restore
+    from tests.integration.recovery import fresh_workstation, wait_for_tunnel
+
+    path, password = HOME / "guest.setupvps", profiles.password()
+
+    def export():
+        archive.export_profile(SSH, dict(state, alias="guest"), path, password)
+        saved = archive._open(path.read_bytes(), password)
+        expected = state.copy()
+        if "desktop" in state:
+            expected["desktop"] = state["desktop"].copy()
+            for field in ("bootstrap_key", *archive.OPTIONAL):
+                expected["desktop"].pop(field, None)
+            if "remember" in expected["desktop"]:
+                expected["desktop"]["remember"] = False
+        key = SSH / profiles.identity_relative("guest", state)
+        require(saved["profile"] == expected and saved["private"].encode() == key.read_bytes()
+                and saved["pins"] == archive._pins(key.with_name("known_hosts"), state),
+                "backup matches original settings, identity and server key")
+        check = restore.preview(SSH, path, password)
+        require(check.alias == "guest" and check.conflict, "offline verification with source conflict")
+
+    def recover(*, stale=False):
+        if panel:
+            wait_for_tunnel(state["ports"]["local"])
+        before = recovery_fingerprint(state)
+        original = identity(state), STATE.read_bytes(), (SSH / "config").read_bytes()
+        expected = ("rejected" if stale else "panel") if panel else "ssh"
+        fresh_workstation(path, password, expected)
+        require(before == recovery_fingerprint(state), "unchanged guest after restore and access check")
+        require(original == (identity(profiles.read_state(STATE)), STATE.read_bytes(), (SSH / "config").read_bytes()),
+                "unchanged original workstation")
+        require(login("guest", "id -un && cat /etc/setup-vps-install-id") ==
+                [state["username"], state["installation"]], "working original after restore")
+        if panel:
+            require(panel_snapshot(state) == panel, "unchanged client, assignments and routing after restore")
+        report("Recovery passed: clean keyring, restart, alias, " + expected +
+               ", unchanged VM and original workstation" + (" (pre-rotation backup)" if stale else ""))
+
+    export()
+    if rotate:
+        state = verify_password_changes(panel)
+        recover(stale=True)
+        export()
+    recover()
+    return state
+
+
 def verify_speedtest(state, *, failed=False):
     record = json.loads(console("cat /var/lib/setup-vps/applications.json"))
     require(state["verified"] and state["base_verified"] and record["base_verified"], "base still verified")
@@ -314,7 +387,7 @@ def exercise_speedtest(scenario, state):
             report("Recovered panel details over SSH without changing the stack or client")
         finally:
             backend.close()
-        state = verify_password_changes(panel)
+        state = recovery_drill(state, panel, rotate=True)
         original = identity(state)
     before = listeners()
     if scenario in ("panel", "retry"):
@@ -343,6 +416,7 @@ def exercise_speedtest(scenario, state):
             and listeners() == before, "repeat keeps binary, identity and listeners")
     if panel:
         require(panel_snapshot(state) == panel, "panel preserved on repeat")
+    recovery_drill(state, panel)
     report("Verified Ookla package, retry, ports and credentials, rebooting guest")
     require(console("systemctl reboot --no-block && echo OK") == "OK", "schedule second reboot")
     deadline = time.monotonic() + 180
@@ -483,7 +557,7 @@ def smoke(distro, port, scenario):
     verify(state, original, host_key, boot, selected)
     verify_health(selected)
     if scenario == "ssh":
-        verify_password_changes()
+        recovery_drill(state, rotate=True)
     else:
         exercise_speedtest(scenario, state)
 
