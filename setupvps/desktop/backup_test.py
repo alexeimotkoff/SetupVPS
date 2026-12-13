@@ -1,0 +1,37 @@
+"""Frozen package smoke check. Only disposable test accounts use the system keyring."""
+
+import os
+import uuid
+from pathlib import Path
+
+from .. import profiles
+from . import archive as backup
+
+
+def exercise(temp):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    password = profiles.password()
+    pair = Ed25519PrivateKey.generate()
+    raw = pair.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                             serialization.BestAvailableEncryption(password.encode()))
+    public = backup._encoded(pair.public_key())
+    backup.check_key(raw, public, password)
+    if os.name != "nt" and os.environ.get("SETUPVPS_TEST_KEYRING") != "1":
+        if backup._open(backup._seal({"key": public}, password), password) != {"key": public}:
+            raise RuntimeError("Backup codec self-test failed")
+        return
+    sshdir = temp / "source"
+    state = dict(installation=str(uuid.uuid4()), layout=4, host="192.0.2.1", key=public,
+                 root=profiles.password(), username="example", user_password=profiles.password(),
+                 apps=[], base_verified=True, verified=True, ports={"ssh": 22001})
+    path = sshdir / profiles.identity_relative("demo", state)
+    path.parent.mkdir(parents=True, mode=0o700)
+    profiles.atomic(path, raw)
+    profiles.atomic(Path(str(path) + ".pub"), public.encode())
+    pin = backup._encoded(Ed25519PrivateKey.generate().public_key())
+    profiles.atomic(path.with_name("known_hosts"), f"[192.0.2.1]:22001 {pin}\n".encode())
+    profiles.save_state(sshdir / "vps-setup/demo.state", state)
+    archive = temp / "demo.setupvps"
+    backup.export_profile(sshdir, dict(state, alias="demo"), archive, password, phrase=password)

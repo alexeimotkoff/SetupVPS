@@ -1,0 +1,313 @@
+"""Synthetic, local-only Ed25519 profiles under a disposable SSH root."""
+
+import errno
+import importlib.util
+import os
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from setupvps import profiles
+from tests.profile_store import use_test_keyring
+
+AVAILABLE = importlib.util.find_spec("cryptography") and importlib.util.find_spec("bcrypt")
+if AVAILABLE:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from setupvps.desktop import archive as backup
+
+
+class ProfileCase(unittest.TestCase):
+    def setUp(self):
+        self.keys = use_test_keyring(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.ssh = self.root / "source"
+        self.store = self.ssh / "vps-setup"
+        self.statefile = self.store / "demo.state"
+        self.archive = self.root / "demo.setupvps"
+        self.password = profiles.password()
+        self.phrase = profiles.password()
+        self.pair = Ed25519PrivateKey.generate()
+        self.pin = backup._encoded(Ed25519PrivateKey.generate().public_key())
+        self.state = dict(host="203.0.113.10", username="operator", installation=str(uuid.uuid4()),
+                          key=backup._encoded(self.pair.public_key()), layout=4, strict_ssh=True, description="Тест",
+                          ports={"ssh": 22001}, root=profiles.password(), user_password=profiles.password(),
+                          apps=[], app_status={}, base_verified=True, verified=True, cutover=True, ssh_secured=True)
+        self.key = self.ssh / profiles.identity_relative("demo", self.state)
+        self.key.parent.mkdir(parents=True)
+        self.write_pair()
+        self.hosts = self.key.with_name("known_hosts")
+        self.hosts.write_text(f"[203.0.113.10]:22001 {self.pin}\n192.0.2.42 {self.state['key']}\n")
+
+    def write_pair(self, protected=False):
+        cipher = (serialization.BestAvailableEncryption(self.phrase.encode()) if protected
+                  else serialization.NoEncryption())
+        profiles.atomic(self.key, self.pair.private_bytes(serialization.Encoding.PEM,
+                                                         serialization.PrivateFormat.OpenSSH, cipher))
+        self.pub = Path(str(self.key) + ".pub")
+        self.pub.write_text(self.state["key"] + " workstation comment\n")
+
+    def panel(self):
+        self.state.update(db=profiles.password(), panel_password=profiles.password(), panel_path="/changed/",
+                          app_settings={"3x-ui": {"panel_path": "/changed/"}})
+        self.state["apps"].insert(0, "3x-ui")
+        self.state["app_status"]["3x-ui"] = "verified"
+        self.state["ports"].update(panel=31234, inbound=10443, local=28443)
+
+    def save(self):
+        profiles.save_state(self.statefile, self.state)
+        self.selected = dict(self.state, alias="demo")
+
+    def export(self, **options):
+        return backup.export_profile(self.ssh, self.selected, self.archive, self.password, **options)
+
+    def opened(self):
+        return backup._open(self.archive.read_bytes(), self.password)
+
+
+@unittest.skipUnless(AVAILABLE, "Desktop encryption dependencies required")
+class ExportTests(ProfileCase):
+    def test_application_plans_changes_and_pending_checkpoints_offline(self):
+        with patch("socket.create_connection", side_effect=AssertionError), patch("subprocess.Popen", side_effect=AssertionError):
+            for step in ("ssh", "speedtest", "both", "panel", "adding", "installing", "legacy", "changing"):
+                with self.subTest(step=step):
+                    if step == "speedtest":
+                        self.state.update(apps=["speedtest"], app_status={"speedtest": "verified"})
+                    if step == "both":
+                        self.panel()
+                    if step == "panel":
+                        self.state["apps"].remove("speedtest")
+                        self.state["app_status"].pop("speedtest")
+                        self.state["root"] = profiles.password()
+                    if step == "adding":
+                        self.state["app_status"]["3x-ui"] = "installed"
+                    if step == "installing":
+                        self.state.update(verified=False, base_verified=False, os_reboot_from=str(uuid.uuid4()))
+                    if step == "legacy":
+                        for name in ("panel_password", "apps", "base_verified", "app_status", "os_reboot_from"):
+                            self.state.pop(name)
+                        self.state.update(verified=True, layout=2)
+                    if step == "changing":
+                        self.state["password_change"] = dict(target="user_password", password=profiles.password())
+                    self.save()
+                    original = self.statefile.read_bytes()
+                    self.export()
+                    self.assertEqual(self.opened()["profile"], self.state)
+                    self.assertEqual(self.statefile.read_bytes(), original)
+                    self.assertEqual(profiles.read_state(self.statefile, allow_pending=True), self.state)
+
+    def test_fresh_authenticated_archives_only_include_selected_material(self):
+        self.write_pair(True)
+        self.state["desktop"] = dict(remember=True, auth="key", bootstrap_key="C:/provider-file",
+                                     bootstrap_key_passphrase=profiles.password(), key_passphrase=self.phrase)
+        self.save()
+        self.assertEqual(self.export(), (False, True))
+        first = self.archive.read_bytes()
+        for value in (self.password, self.state["root"], self.phrase, self.pin, self.state["host"],
+                      self.state["username"], "PRIVATE KEY", "demo"):
+            self.assertNotIn(value.encode(), first)
+        saved = self.opened()
+        self.assertEqual(saved["profile"]["desktop"], {"remember": False, "auth": "key"})
+        self.assertEqual(saved["pins"], {"[203.0.113.10]:22001": self.pin})
+        self.assertEqual(saved["private"].encode(), self.key.read_bytes())
+        self.export()
+        second = self.archive.read_bytes()
+        for offset in (-1, -2):
+            self.assertNotEqual(backup.HEADER.unpack_from(first)[offset], backup.HEADER.unpack_from(second)[offset])
+        self.assertEqual(self.export(include=backup.OPTIONAL), (False, False))
+        self.assertEqual(self.opened()["profile"]["desktop"],
+                         {k: v for k, v in self.state["desktop"].items() if k != "bootstrap_key"})
+        self.state["desktop"] = dict(remember=True, bootstrap_password=profiles.password())
+        self.save()
+        with self.assertRaises(backup.PassphraseRequired):
+            self.export()
+        self.export(include=["bootstrap_password"], phrase=self.phrase)
+        self.assertEqual(self.opened()["profile"]["desktop"], self.state["desktop"])
+
+    def test_never_copy_shared_private_key_or_global_trust(self):
+        self.key = self.key.rename(self.ssh / "ssh_demo")
+        self.pub.rename(self.ssh / "ssh_demo.pub")
+        self.state["layout"] = 3
+        self.save()
+        self.assertEqual(self.export(), (True, False))
+        self.assertIsNone(self.opened()["private"])
+        self.hosts.rename(self.ssh / "known_hosts")
+        self.state.pop("layout")
+        self.save()
+        self.export()
+        self.assertIsNone(self.opened()["private"])
+        self.assertEqual(len(self.opened()["pins"]), 1)
+
+    def test_require_portable_openssh_framing_and_matching_public_key(self):
+        raw = self.key.read_bytes()
+        self.save()
+        for contents in (raw.rstrip(), raw.replace(b"\n", b"\r\n")):
+            profiles.atomic(self.key, contents)
+            with self.assertRaises(backup.BackupError):
+                self.export()
+        self.assertFalse(self.archive.exists())
+
+    def test_refuse_public_identity_reused_in_another_instance(self):
+        self.save()
+        other = self.key.parent.parent / str(uuid.uuid4())
+        other.mkdir()
+        (other / "ssh_second.pub").write_text(self.state["key"] + " different comment\n")
+        with self.assertRaises(backup.BackupError):
+            self.export()
+        self.assertFalse(self.archive.exists())
+
+    def test_multiple_host_labels_and_revocations_do_not_expand_trust(self):
+        self.save()
+        record = f"192.0.2.1,[203.0.113.10]:22001 {self.pin}\n"
+        self.hosts.write_text(record)
+        self.export()
+        self.assertEqual(self.opened()["pins"], {"[203.0.113.10]:22001": self.pin})
+        previous = self.archive.read_bytes()
+        for extra in (f"@revoked [203.0.113.10]:22001 {self.pin}\n",
+                      f"@revoked * {self.pin}\n", f"other,[203.0.113.10]:22001 {self.state['key']}\n"):
+            self.hosts.write_text(f"[203.0.113.10]:22001 {self.pin}\n" + extra)
+            with self.assertRaises(backup.BackupError):
+                self.export()
+            self.assertEqual(self.archive.read_bytes(), previous)
+
+    def test_pending_ports_before_managed_host_key_is_recorded(self):
+        self.state.update(verified=False, base_verified=False, ssh_secured=False, cutover=False,
+                          desktop={"initial_port": 2222})
+        self.hosts.write_text(f"[203.0.113.10]:2222 {self.pin}\n")
+        self.save()
+        self.export()
+        self.assertEqual(self.opened()["pins"], {"[203.0.113.10]:2222": self.pin})
+        self.state["cutover"] = True
+        self.save()
+        with self.assertRaises(backup.BackupError):
+            self.export()
+
+    def test_installed_panel_requires_all_assigned_ports(self):
+        self.panel()
+        self.state["app_status"]["3x-ui"] = "installed"
+        self.state["ports"] = {"ssh": 22001}
+        self.save()
+        with self.assertRaises(backup.BackupError):
+            self.export()
+
+    @unittest.skipIf(os.name == "nt", "POSIX symbolic links")
+    def test_export_rejects_redirected_locks(self):
+        self.save()
+        target = self.root / "other"
+        target.write_bytes(b"keep")
+        (self.store / "ssh-config.lock").symlink_to(target)
+        with self.assertRaises(backup.BackupError):
+            self.export()
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_refuse_damaged_mismatched_and_referenced_keys(self):
+        self.save()
+        (self.ssh / "config").write_text(f"Host other\n IdentityFile {self.key.as_posix()}\n")
+        with self.assertRaises(backup.BackupError):
+            self.export()
+        (self.ssh / "config").unlink()
+        for file in (self.key, self.pub, self.hosts):
+            original = file.read_bytes()
+            for corrupt in (None, b"wrong", self.pin.encode()):
+                file.unlink(missing_ok=True)
+                if corrupt:
+                    file.write_bytes(corrupt)
+                with self.assertRaises(backup.BackupError):
+                    self.export()
+                file.write_bytes(original)
+        self.assertFalse(self.archive.exists())
+
+    def test_errors_cancel_locks_and_stale_selection_preserve_previous_backup(self):
+        self.save()
+        self.archive.write_bytes(b"previous")
+        with profiles.alias_lock(self.store, "demo"), self.assertRaises(backup.BackupError):
+            self.export()
+        for target in ("os.fsync", "os.replace", "setupvps.desktop.archive._open", "setupvps.profiles.read_state"):
+            with patch(target, side_effect=OSError(errno.ENOSPC, self.password)):
+                with self.assertRaises(backup.BackupError) as problem:
+                    self.export()
+                self.assertNotIn(self.password, str(problem.exception))
+                self.assertEqual(self.archive.read_bytes(), b"previous")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(backup.BackupError):
+            self.export(cancel=cancel)
+        profiles.save_state(self.statefile, dict(self.state, root=profiles.password()))
+        with self.assertRaises(backup.BackupError):
+            self.export()
+        self.assertEqual(self.archive.read_bytes(), b"previous")
+        self.assertEqual(set(self.root.iterdir()), {self.archive, self.ssh})
+
+
+@unittest.skipUnless(AVAILABLE and importlib.util.find_spec("PySide6"), "Desktop dependencies required")
+class BackupUiTests(ProfileCase):
+    def setUp(self):
+        super().setUp()
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from setupvps.desktop.backend import DesktopBackend
+        from setupvps.desktop.ui import MainWindow
+
+        self.app = QApplication.instance() or QApplication([])
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        self.state["desktop"] = dict(remember=True, bootstrap_password=profiles.password(), key_passphrase=self.phrase)
+        self.save()
+        self.window = MainWindow(DesktopBackend(self.ssh))
+        self.window.show()
+        self.wait(lambda: not self.window.busy)
+
+    def tearDown(self):
+        from tests.desktop import delete_widget
+
+        self.window.close()
+        self.wait(lambda: self.window.closed and not self.window.busy)
+        delete_widget(self.window)
+
+    def wait(self, condition):
+        import time
+        from PySide6.QtTest import QTest
+
+        end = time.monotonic() + 10
+        while not condition() and time.monotonic() < end:
+            QTest.qWait(10)
+        self.assertTrue(condition())
+
+    def click(self, name):
+        from PySide6.QtWidgets import QPushButton
+
+        self.window.findChild(QPushButton, name).click()
+        self.app.processEvents()
+        return self.window.active_file_dialog
+
+    def test_password_mismatch_cancel_and_worker(self):
+        from PySide6.QtWidgets import QLineEdit
+
+        dialog = self.click("createBackup")
+        self.assertEqual(len(dialog.options), 2)
+        self.assertFalse(any(c.isChecked() for c in dialog.options.values()))
+        dialog.file.setText(str(self.archive))
+        dialog.password.setText(self.password)
+        self.assertEqual(dialog.password.echoMode(), QLineEdit.EchoMode.Password)
+        dialog.submit.click()
+        self.assertTrue(dialog.message.isVisible())
+        self.assertFalse(self.archive.exists())
+        dialog.reject()
+        self.assertFalse(self.archive.exists())
+        dialog = self.click("createBackup")
+        dialog.file.setText(str(self.archive))
+        dialog.password.setText(self.password)
+        dialog.repeat.setText(self.password)
+        dialog.submit.click()
+        self.assertTrue(self.window.busy)
+        self.assertFalse(dialog.submit.isEnabled())
+        self.wait(lambda: not self.window.busy)
+        self.assertTrue(self.archive.is_file())
+        self.assertIsNone(self.window.active_file_dialog)

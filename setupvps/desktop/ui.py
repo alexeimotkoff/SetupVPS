@@ -492,6 +492,9 @@ class ProfilePage(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         body.addWidget(scroll, 1)
+        export = button(tr("Создать резервную копию", "Create backup"), "createBackup",
+                        lambda: self.owner.create_backup(self.state))
+        body.addWidget(export, 0, Qt.AlignmentFlag.AlignLeft)
         inner = QWidget()
         inner.setObjectName("scrollBody")
         scroll.setWidget(inner)
@@ -824,6 +827,7 @@ class MainWindow(QMainWindow):
         self.backend = backend
         self.notification_clicked.connect(self.open_from_notification, Qt.ConnectionType.QueuedConnection)
         self.job = None
+        self.active_file_dialog = None
         self.disconnect_job = None
         self.health_dialog = None
         self.switching_profile = False
@@ -1476,6 +1480,16 @@ class MainWindow(QMainWindow):
                       lambda _: self.backend.open_console(alias, expected_installation=installation),
                       lambda _: self.notice(tr("SSH-консоль открыта.", "SSH console opened.")), unlock_state=state)
 
+    def create_backup(self, state):
+        from .backup import ExportDialog
+
+        self.file_dialog(ExportDialog(self, state))
+
+    def file_dialog(self, widget):
+        self.active_file_dialog = widget
+        widget.finished.connect(lambda: setattr(self, "active_file_dialog", None))
+        self.dialog(widget)
+
     def show_health(self):
         if self.health_dialog:
             self.health_dialog.raise_()
@@ -1865,6 +1879,8 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.closing_after_job = True
+        if self.active_file_dialog:
+            self.active_file_dialog.reject()
         if self.health_dialog:
             self.health_dialog.reject()
         if isinstance(self.page, InstallProgress):

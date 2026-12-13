@@ -15,6 +15,8 @@ cleanup() {
     rm -rf -- "$XDG_RUNTIME_DIR"
 }
 trap cleanup EXIT
+export SETUPVPS_TEST_KEYRING=1
+printf "%s" disposable | gnome-keyring-daemon --unlock --components=secrets > "$XDG_RUNTIME_DIR/keyring.log" 2>&1
 xvfb-run -a env QT_QPA_PLATFORM=xcb setupvps --self-test
 weston --backend=headless-backend.so --socket=wayland-test --idle-time=0 --log="$XDG_RUNTIME_DIR/weston.log" &
 compositor=$!

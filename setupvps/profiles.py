@@ -139,7 +139,7 @@ def password():
     return "".join(chars)
 
 
-def atomic(path, data, mode=0o600):
+def atomic(path, data, mode=0o600, *, before_publish=None):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -148,6 +148,8 @@ def atomic(path, data, mode=0o600):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish(Path(tmp))
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -386,12 +388,16 @@ def lock_file(path):
         yield
 
 
-def alias_lock(private, alias):
+def alias_lock_path(private, alias):
     name = alias.lower()
     # Keep the existing locks for ordinary aliases and reserve the two shared locks.
     if name in ("ssh-config", "known-hosts"):
         name = "." + name
-    return lock_file(private / (name + ".lock"))
+    return private / (name + ".lock")
+
+
+def alias_lock(private, alias):
+    return lock_file(alias_lock_path(private, alias))
 
 
 def ssh_options(options):

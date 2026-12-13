@@ -127,6 +127,8 @@ def main():
             generate_key(temp / "self-test-key", Fernet.generate_key().decode("ascii"))
         else:
             helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
+        from .backup_test import exercise
+        exercise(temp)
         app_files = [
             item for module in applications.APPLICATIONS.values() if module.server_module
             for item in (module.server_module + ".py", *module.server_assets)

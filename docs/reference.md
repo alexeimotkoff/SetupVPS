@@ -5,6 +5,7 @@
 - [Requirements](#requirements)
 - [Command-line options](#cli)
 - [Add applications to a configured VPS](#add-apps)
+- [Profile backup](#backup)
 - [If installation is interrupted](#recovery)
 - [Connect to the VPS and open the panel](#panel)
 - [Update the server tools](#server-tools)
@@ -89,6 +90,23 @@ The first opens the catalog. Press **Enter** for an empty selection and exit wit
 Speedtest needs no panel, Docker, extra ports, tunnels or services. A connected desktop checks `speedtest --version` and recognises an existing Ookla CLI, including manual installations. Offline it shows saved verification results. Setup never accepts a license or starts a speed measurement. If verification fails, SSH and the panel remain available. Retry with **Add applications** or `--add-apps speedtest`.
 
 If interrupted, repeat the addition for the same alias. The wizard checks what was installed, reuses the saved ports and credentials, and completes pending checks. After 3x-ui is verified, reconnect with `ssh my-vps` to use its panel forward, and find the URL in **Login details**. Existing application data and SSH access are preserved.
+
+<a name="backup"></a>
+
+## Profile backup
+
+Create the backup **in advance**, while your Windows account or unlocked Linux keyring can still open the source profile. An encrypted `.state` file alone cannot restore access after an OS reinstall. Back up the database, panel clients and files on the VPS separately.
+
+1. Select one VPS and open **Login details → Create backup**. This works offline.
+2. Choose a `.setupvps` file outside `.ssh`. Enter a unique password of at least 12 characters twice. Store it separately in a password manager. A forgotten backup password cannot be recovered.
+3. Optionally select the remembered provider password, provider key passphrase or VPS key passphrase. All start unchecked. If prompted, enter the SSH key passphrase to validate the key. Entering it for validation leaves it out of the archive.
+4. Click **Create backup**. Keep the file on separate, protected storage. Repeat after changing credentials, panel path or keys, adding apps or completing an interrupted operation.
+
+The archive contains the alias, description, address, installation UUID, OS login, user and root passwords, available panel password and path, PostgreSQL password, app settings, ports and tunnel parameters, setup and verification checkpoints, original dedicated Ed25519 pair and saved server identity. A pending password change retains both values. Legacy shared passwords stay shared.
+
+Keep the original OpenSSH file intact, including its LF line endings and final newline. The exporter checks for duplicate public identities in other instance directories and refuses revoked server keys. During setup, before SSH cutover, only the provider host key may have been recorded.
+
+Provider key files, workstation paths, unrelated keys, full SSH configuration, logs and system encryption keys stay out. Supply any provider key separately when resuming. For early or shared keys (layout 3), transfer the original pair separately to `~/.ssh` with owner-only access. If the keys or server pin are missing, recover the originals from a trusted source before retrying export.
 
 <a name="recovery"></a>
 
