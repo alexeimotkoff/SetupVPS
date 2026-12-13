@@ -412,3 +412,19 @@ class BackupUiTests(ProfileCase):
             self.assertNotIn(self.phrase, dialog.info.text())
             self.window.new_wizard()
             self.assertIsNone(self.window.active_file_dialog)
+
+    def test_wide_action_labels_wrap_in_a_narrow_window(self):
+        from PySide6.QtWidgets import QPushButton
+
+        page = self.window.page
+        page.tabs.setCurrentWidget(page.credentials_page)
+        self.window.resize(730, 540)
+        self.app.processEvents()
+        buttons = [page.findChild(QPushButton, name) for name in ("createBackup", "verifyConnection")]
+        viewport = self.window.scroll.viewport()
+        for action in buttons:
+            action.setFixedWidth(viewport.width() * 3 // 5)
+        self.app.processEvents()
+        self.assertGreater(buttons[1].y(), buttons[0].geometry().bottom())
+        for action in [*buttons, page.findChild(QPushButton, "copyReceipt")]:
+            self.assertTrue(viewport.rect().contains(action.mapTo(viewport, action.rect().topRight())))

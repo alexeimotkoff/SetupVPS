@@ -21,7 +21,7 @@ from .install import InstallRequest, KeyUnlockRequired, install_phases, install_
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, PasswordDialog, inbound_title, label, line, panel_access_title, password_title, wrap_name,
+    PanelAccessDialog, PasswordDialog, fields, inbound_title, label, line, panel_access_title, password_title, wrap_name,
 )
 from . import health
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
@@ -494,13 +494,16 @@ class ProfilePage(QWidget):
         body.addWidget(scroll, 1)
         export = button(tr("Создать резервную копию", "Create backup"), "createBackup",
                         lambda: self.owner.create_backup(self.state))
-        actions = QHBoxLayout()
-        actions.addWidget(export)
         if self.ready and "password_change" not in self.state:
-            actions.addWidget(button(tr("Проверить подключение", "Verify connection"), "verifyConnection",
-                                     lambda: self.owner.verify_connection(self.state)))
-        actions.addStretch()
-        body.addLayout(actions)
+            verify = button(tr("Проверить подключение", "Verify connection"), "verifyConnection",
+                            lambda: self.owner.verify_connection(self.state))
+            verify.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            actions = fields()
+            actions.setHorizontalSpacing(6)
+            actions.addRow(export, verify)
+            body.addLayout(actions)
+        else:
+            body.addWidget(export, 0, Qt.AlignmentFlag.AlignLeft)
         inner = QWidget()
         inner.setObjectName("scrollBody")
         scroll.setWidget(inner)
