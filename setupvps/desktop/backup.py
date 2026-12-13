@@ -6,8 +6,8 @@ from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
-    QBoxLayout, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QProgressBar, QPushButton, QScrollArea, QVBoxLayout,
-    QWidget,
+    QBoxLayout, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
 from . import archive as backup
@@ -75,9 +75,18 @@ class TaskDialog(FormDialog):
         screen = self.screen().availableGeometry().adjusted(12, 12, -12, -12)
         screen.setHeight(screen.height() - max(0, self.frameGeometry().height() - self.height()))
         width = min(screen.width(), max(520, self.fontMetrics().averageCharWidth() * 74))
+        if width < 420 or screen.height() < 360:
+            self.body.setContentsMargins(8, 8, 8, 8)
+            self.body.setSpacing(6)
+            self.scroll.setMinimumHeight(self.fontMetrics().height() + 14)
         margins = self.body.contentsMargins()
         space = width - margins.left() - margins.right()
         available = space - self.scroll.verticalScrollBar().sizeHint().width() - 2 * self.scroll.frameWidth()
+        for caption in self.scroll.widget().findChildren(QLabel):
+            if not caption.wordWrap():
+                _fit_caption(caption, available)
+            elif caption.minimumSizeHint().width() > available:
+                caption.setText(wrap_name(caption.text()))
         for option in self.inputs.findChildren(QCheckBox):
             _fit_caption(option, available)
         # A form with a nested file row can compress Browse before wrapping.
@@ -85,12 +94,13 @@ class TaskDialog(FormDialog):
         if self.rows.sizeHint().width() > available:
             self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         _fit_caption(self.submit, space)
+        self.submit.setMinimumHeight(self.submit.sizeHint().height())
         self.button_row.setDirection(QBoxLayout.Direction.LeftToRight)
         if self.button_row.minimumSize().width() > space:
             self.button_row.setDirection(QBoxLayout.Direction.TopToBottom)
         self.setMinimumWidth(min(width, self.button_row.minimumSize().width() + margins.left() + margins.right()))
         height = self.content.totalHeightForWidth(space)
-        fixed = self.body.minimumSize().height() - self.scroll.minimumSizeHint().height()
+        fixed = self.body.minimumSize().height() - (self.scroll.minimumHeight() or self.scroll.minimumSizeHint().height())
         self.resize(width, min(screen.height(), fixed + height))
         frame = self.frameGeometry()
         self.move(max(screen.left(), min(frame.left(), screen.right() - frame.width() + 1)),
@@ -102,8 +112,6 @@ class TaskDialog(FormDialog):
 
     def error(self, text):
         self.message.setText(text)
-        if self.message.minimumSizeHint().width() > self.scroll.viewport().width():
-            self.message.setText(wrap_name(text))
         self.message.show()
         self.fit()
         # A newly shown row may not have its final position until layout runs.

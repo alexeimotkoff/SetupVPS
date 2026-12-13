@@ -532,7 +532,11 @@ class BackupUiTests(ProfileCase):
                                *getattr(dialog, "options", {}).values()):
                     self.assertGreaterEqual(button.width(), button.sizeHint().width(), button.text())
                     self.assertGreaterEqual(button.height(), button.sizeHint().height(), button.text())
-                self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0)
+                    if button.parentWidget() is dialog:
+                        self.assertTrue(dialog.rect().contains(button.geometry()), button.text())
+                self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0,
+                                 (name, dialog.scroll.viewport().size(), dialog.content.minimumSize(),
+                                  dialog.rows.minimumSize(), dialog.message.minimumSizeHint()))
                 if count == 60:
                     self.assertGreater(dialog.findChild(QScrollArea).verticalScrollBar().maximum(), 0)
                 self.assertTrue(dialog.screen().availableGeometry().contains(dialog.frameGeometry()))
