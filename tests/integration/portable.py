@@ -8,6 +8,7 @@ from pathlib import Path
 
 from setupvps import profiles
 from setupvps.desktop import archive, restore
+from tests.integration.desktop_recovery import run_desktop
 from tests.test_backup import ProfileCase
 
 # Public test vector input. Only the four synthetic ciphertexts cross the CI job boundary.
@@ -42,7 +43,7 @@ def export(name, path):
 
 
 def check(name, path):
-    with tempfile.TemporaryDirectory() as root:
+    with tempfile.TemporaryDirectory(prefix="setupvps-pc-") as root:
         ssh = Path(root) / ".ssh"
         preview = restore.preview(ssh, path, VECTOR)
         assert not ssh.exists() and not preview.conflict
@@ -63,6 +64,15 @@ def check(name, path):
             pub = subprocess.check_output(["ssh-keygen", "-y", "-f", key], stdin=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL, timeout=15)
             assert pub.split()[:2] == state["key"].encode().split()
+        if name in ("ssh", "panel"):
+            for entry in ("header", "menu"):
+                new = Path(root) / (entry + ".setupvps")
+                run_desktop(ssh, entry, new, VECTOR)
+                assert not active.exists()
+                run_desktop(ssh, "restore", new, VECTOR)
+                run_desktop(ssh, "reopen", new, VECTOR)
+                assert profiles.read_state(active) == state and key.read_bytes() == data["private"].encode()
+            print(f"{sys.platform} {name} Qt export, removal, restart, restore and reopen passed twice", flush=True)
 
 
 def run(mode):

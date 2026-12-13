@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import applications
+from .backup import create_title
 from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, UnconfirmedResult, validate_snapshot
 from .install import InstallRequest, KeyUnlockRequired, install_phases, install_progress
 from . import send_windows_notification
@@ -312,10 +313,19 @@ class ProfilePage(QWidget):
         self.header_buttons.append(remove)
         heading.addWidget(remove)
         heading.addStretch(1)
+        export = button(create_title(), "createBackup", lambda: owner.create_backup(state))
+        self.header_buttons.append(export)
         if self.ready:
             check = button(health.title(), "serverHealth", owner.show_health)
             self.header_buttons.append(check)
-            heading.addWidget(check)
+            actions = fields()
+            actions.setHorizontalSpacing(6)
+            actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            actions.addRow(export, check)
+            heading.addLayout(actions)
+        else:
+            heading.addWidget(export)
         layers.addLayout(heading, 0, 0)
         self.content = QWidget()
         self.profile_busy = ProfileBusyOverlay()
@@ -492,18 +502,10 @@ class ProfilePage(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         body.addWidget(scroll, 1)
-        export = button(tr("Создать резервную копию", "Create backup"), "createBackup",
-                        lambda: self.owner.create_backup(self.state))
         if self.ready and "password_change" not in self.state:
             verify = button(tr("Проверить подключение", "Verify connection"), "verifyConnection",
                             lambda: self.owner.verify_connection(self.state))
-            verify.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            actions = fields()
-            actions.setHorizontalSpacing(6)
-            actions.addRow(export, verify)
-            body.addLayout(actions)
-        else:
-            body.addWidget(export, 0, Qt.AlignmentFlag.AlignLeft)
+            body.addWidget(verify, 0, Qt.AlignmentFlag.AlignLeft)
         inner = QWidget()
         inner.setObjectName("scrollBody")
         scroll.setWidget(inner)
@@ -1221,12 +1223,19 @@ class MainWindow(QMainWindow):
     def profile_context_menu(self, pos):
         index = QPersistentModelIndex(self.profiles.indexAt(pos))
         summary = index.data(Qt.ItemDataRole.UserRole)
-        if self.busy or not summary or not summary.get("verified"):
+        if self.busy or self.active_file_dialog or not summary or summary.get("error"):
             return
-        state = self.profile_states[summary["alias"]]
+        alias = summary["alias"]
+        state = self.profile_states.get(alias)
+        if not state:
+            return
+
+        def current():
+            return (index.isValid() and self.profile_states.get(alias) is state and not self.busy
+                    and not self.closing_after_job and not self.active_file_dialog)
 
         def connect():
-            if self.busy or not index.isValid():
+            if not current():
                 return
             self.profiles.setCurrentIndex(index)
             self.reopen_profile(self.profiles.currentItem())
@@ -1236,9 +1245,12 @@ class MainWindow(QMainWindow):
                 self.connect_profile()
 
         menu = QMenu(self.profiles)
-        action = menu.addAction(tr("Подключиться", "Connect"), connect)
-        action.setEnabled(not self.backend.is_connected(state["alias"], state.get("installation")))
-        menu.addAction(tr("Удалить VPS…", "Remove VPS…"), lambda: self.delete_profile(state))
+        if state.get("verified"):
+            action = menu.addAction(tr("Подключиться", "Connect"), connect)
+            action.setEnabled(not self.backend.is_connected(alias, state.get("installation")))
+        menu.addAction(create_title(), lambda: current() and self.create_backup(state))
+        if state.get("verified"):
+            menu.addAction(tr("Удалить VPS…", "Remove VPS…"), lambda: current() and self.delete_profile(state))
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(self.profiles.viewport().mapToGlobal(pos))
 

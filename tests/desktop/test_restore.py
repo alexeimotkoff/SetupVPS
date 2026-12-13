@@ -37,6 +37,124 @@ class RestoreTests(ProfileCase):
     def apply(self, checked, **kwargs):
         return restore.restore_profile(self.target, self.archive, self.password, checked.digest, **kwargs)
 
+    def remove_here(self):
+        self.target = self.ssh
+        backend = DesktopBackend(self.ssh)
+        try:
+            return backend.delete_profile(backend.profile("demo"), lambda _: None)
+        finally:
+            backend.close()
+
+    def test_completed_removal_preserves_each_archive_and_newer_credentials(self):
+        self.state["config_existed"] = True
+        config = self.ssh / "config"
+        original = b"Host other\r\n    HostName 192.0.2.3\r\n"
+        config.write_bytes(original)
+        profiles.add_alias(config, "demo", self.state["host"], profiles.identity_relative("demo", self.state),
+                           self.state["ports"], self.state)
+        other = self.store / "other.state"
+        profiles.save_state(other, dict(self.state, host="192.0.2.3", installation=str(uuid.uuid4()), key=self.pin))
+        untouched = other.read_bytes()
+        history = {}
+        self.prepare()
+        for cycle in range(2):
+            newer = dict(self.state, root=profiles.password())
+            profiles.save_state(self.statefile, newer)
+            path = self.remove_here()
+            self.assertEqual(config.read_bytes(), original)
+            saved = path / "demo.state"
+            history[saved.read_bytes()] = {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+            result = self.preview()
+            self.assertFalse(result.conflict)
+            self.assertEqual(profiles.read_state(saved), newer)
+            self.assertFalse(self.statefile.exists())
+            self.apply(result)
+            self.assertFalse(path.exists())
+            self.assertEqual(other.read_bytes(), untouched)
+            self.assertTrue(config.read_bytes().endswith(original))
+            found = list(path.parent.rglob("demo.state"))
+            self.assertEqual(len(found), cycle + 1)
+            for record in found:
+                for relative, contents in history[record.read_bytes()].items():
+                    self.assertEqual((record.parent / relative).read_bytes(), contents)
+            backend = DesktopBackend(self.ssh)
+            try:
+                self.assertEqual(backend._configured("demo"), self.selected)
+                self.assertTrue(self.preview().conflict)
+                self.export()
+            finally:
+                backend.close()
+
+    def test_rollback_completion_must_be_proven_again_before_activation(self):
+        self.prepare()
+        path = self.remove_here()
+        saved = path / "demo.state"
+        original = saved.read_bytes()
+        checked = self.preview()
+        self.assertFalse(checked.conflict)
+        saved.unlink()
+        for reason in ("partial", "damaged", "uuid", "host", "key", "redirected"):
+            with self.subTest(reason=reason):
+                if reason == "damaged":
+                    saved.write_bytes(b"invalid")
+                elif reason in ("uuid", "host", "key"):
+                    profiles.save_state(saved, dict(self.state, **{
+                        "uuid": dict(installation=str(uuid.uuid4())), "host": dict(host="192.0.2.3"),
+                        "key": dict(key=self.pin),
+                    }[reason]))
+                elif reason == "redirected":
+                    if os.name == "nt":
+                        continue
+                    saved.symlink_to(self.archive)
+                self.assertTrue(self.preview().conflict)
+                with self.assertRaises(archive.BackupError):
+                    self.apply(checked)
+                self.assertTrue(path.exists())
+                self.assertFalse(self.statefile.exists())
+                saved.unlink(missing_ok=True)
+        saved.write_bytes(original)
+        archived_hosts = path / "ssh/known_hosts"
+        pins = archived_hosts.read_bytes()
+        archived_hosts.write_text(f"[203.0.113.10]:22001 {self.state['key']}\n")
+        self.assertTrue(self.preview().conflict)
+        archived_hosts.write_bytes(pins)
+        if sys.platform == "linux":
+            with patch.object(profiles, "_secret_tool", side_effect=ValueError("locked")):
+                self.assertTrue(self.preview().conflict)
+        with patch.object(restore.tempfile, "mkdtemp", side_effect=PermissionError), self.assertRaises(archive.BackupError):
+            self.apply(checked)
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertFalse(self.statefile.exists())
+        self.apply(checked)
+
+    def test_cancel_or_publish_failure_after_removal_then_retry(self):
+        self.prepare()
+        path = self.remove_here()
+        original = (path / "demo.state").read_bytes()
+        checked = self.preview()
+        self.assertFalse(checked.conflict)
+        publish = openssh.publish_new_key_file
+        cancel = threading.Event()
+
+        def interrupt(staged, dest):
+            if dest == self.statefile:
+                raise PermissionError
+            publish(staged, dest)
+            if dest.name == "config":
+                cancel.set()
+
+        with patch.object(openssh, "publish_new_key_file", interrupt):
+            for event in (cancel, None):
+                with self.assertRaises(archive.BackupError):
+                    self.apply(checked, cancel=event)
+                self.assertFalse(self.statefile.exists())
+                self.assertFalse(self.key.exists())
+                self.assertFalse((self.ssh / "config").exists())
+                self.assertEqual([p.read_bytes() for p in path.parent.rglob("demo.state")], [original])
+        self.assertTrue(cancel.is_set())
+        self.apply(self.preview())
+        self.assertTrue(self.statefile.exists())
+
     def test_round_trip_restart_and_unchanged_source(self):
         for step in ("ssh", "speedtest", "both", "panel", "pending", "adding", "password", "legacy"):
             with self.subTest(step=step):

@@ -264,6 +264,39 @@ def recovery_fingerprint(state):
     return digest
 
 
+def desktop_recovery(state, panel, baseline):
+    from tests.integration.desktop_recovery import run_desktop
+    from tests.integration.recovery import wait_for_tunnel
+
+    for entry in ("old", "menu", "header"):
+        if panel:
+            wait_for_tunnel(state["ports"]["local"])
+        path, password = HOME / (entry + ".setupvps"), profiles.password()
+        before = recovery_fingerprint(state)
+        saved = STATE.read_bytes()
+        key = SSH / profiles.identity_relative("guest", state)
+        original = key.read_bytes()
+        run_desktop(SSH, entry, path, password, source=baseline if entry == "old" else None)
+        require(not STATE.exists(), "desktop removal")
+        if panel:
+            wait_for_tunnel(state["ports"]["local"])
+        run_desktop(SSH, "restore", path, password)
+        require(key.read_bytes() == original and profiles.read_state(STATE)["installation"] == state["installation"],
+                "recovered key and installation")
+        require(any(p.read_bytes() == saved for p in (STATE.parent / "rollback").rglob("guest.state")),
+                "preserved rollback")
+        require(before == recovery_fingerprint(state), "unchanged VM after offline steps")
+        run_desktop(SSH, "verify", path, password)
+        require(before == recovery_fingerprint(state), "unchanged VM after explicit access verification")
+        report(f"Qt {entry} backup, removal, restart, restore and separate access verification passed")
+        run_desktop(SSH, "connect", path, password)
+        if panel:
+            require(panel_snapshot(state) == panel, "unchanged client, routing and containers after reconnect")
+        report("Qt connect, server health, disconnect and reconnect passed" +
+               (" with refreshed inbounds, clients, ports and tunnel" if panel else ""))
+    return profiles.read_state(STATE)
+
+
 def recovery_drill(state, panel=None, *, rotate=False):
     from setupvps.desktop import archive, restore
     from tests.integration.recovery import fresh_workstation, wait_for_tunnel
@@ -310,6 +343,8 @@ def recovery_drill(state, panel=None, *, rotate=False):
         recover(stale=True)
         export()
     recover()
+    if rotate and "SETUPVPS_TEST_BASELINE" in os.environ:
+        state = desktop_recovery(state, panel, os.environ["SETUPVPS_TEST_BASELINE"])
     return state
 
 
