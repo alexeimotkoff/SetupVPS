@@ -405,6 +405,19 @@ def _undo(path, expected, original=None, *, record=None):
             profiles.atomic(path, original)
 
 
+def _discard_cancelled(plan, cancel, folder):
+    # Only a fresh, cooperatively cancelled attempt owns an empty directory.
+    # A retry may have inherited files and must keep its original checkpoint.
+    if not cancel.is_set() or plan.file.exists():
+        return
+    profiles.plain_path(plan.folder)
+    profiles.plain_path(plan.journal)
+    require(os.path.samestat(folder, plan.folder.stat()) and _config_bytes(plan.config) == plan.original
+            and profiles.read_state(plan.journal) == plan.record)
+    plan.folder.rmdir()
+    plan.journal.unlink()
+
+
 def _apply(plan, cancel, phrase):
     if not plan.retry:
         record = profiles.protected_state(plan.journal, plan.record)
@@ -414,6 +427,8 @@ def _apply(plan, cancel, phrase):
     plan.folder.parent.mkdir(mode=0o700, exist_ok=True)
     _private_directory(plan.folder, plan.retry)
     with contextlib.ExitStack() as undo:
+        if not plan.retry and cancel is not None:
+            undo.callback(_discard_cancelled, plan, cancel, plan.folder.stat())
         for path, contents in plan.files.items():
             check_cancel(cancel)
             if not plan.retry or not path.exists():

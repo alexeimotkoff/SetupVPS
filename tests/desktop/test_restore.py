@@ -151,9 +151,24 @@ class RestoreTests(ProfileCase):
                 self.assertFalse(self.key.exists())
                 self.assertFalse((self.ssh / "config").exists())
                 self.assertEqual([p.read_bytes() for p in path.parent.rglob("demo.state")], [original])
+                if event is not None:
+                    self.assertFalse((self.store / ".demo.restore").exists())
+                    self.assertFalse(self.key.parent.exists())
         self.assertTrue(cancel.is_set())
         self.apply(self.preview())
         self.assertTrue(self.statefile.exists())
+
+    def test_reserved_tunnel_port_in_another_pending_profile_blocks_restore(self):
+        self.panel()
+        self.prepare()
+        self.store2.mkdir(parents=True)
+        other = self.store2 / "other.state"
+        profiles.save_state(other, dict(self.state, installation=str(uuid.uuid4()), host="192.0.2.3",
+                                        verified=False, key=self.pin))
+        original = other.read_bytes()
+        self.assertIn(str(self.state["ports"]["local"]), self.preview().conflict)
+        self.assertEqual(other.read_bytes(), original)
+        self.assertFalse(self.active.exists())
 
     def test_round_trip_restart_and_unchanged_source(self):
         for step in ("ssh", "speedtest", "both", "panel", "pending", "adding", "password", "legacy"):

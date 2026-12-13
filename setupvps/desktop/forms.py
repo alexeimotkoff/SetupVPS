@@ -497,6 +497,7 @@ class FormDialog(QDialog):
         self.submit.setDefault(True)
         row.addWidget(self.submit)
         self.body.addLayout(row)
+        return row
 
 
 def password_title(state):

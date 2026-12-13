@@ -275,7 +275,7 @@ class ProfilePage(QWidget):
         super().__init__()
         self.owner = owner
         self.state = state
-        self.ready = bool(state.get("verified"))
+        self.ready = state.get("verified") is True
         self.management_actions = {action for app in applications.installed_apps(state)
                                    for action in applications.APPLICATIONS[app].management_actions}
         self.has_panel = "panel" in self.management_actions
@@ -1245,11 +1245,12 @@ class MainWindow(QMainWindow):
                 self.connect_profile()
 
         menu = QMenu(self.profiles)
-        if state.get("verified"):
+        ready = summary.get("verified") is True and state.get("verified") is True
+        if ready:
             action = menu.addAction(tr("Подключиться", "Connect"), connect)
             action.setEnabled(not self.backend.is_connected(alias, state.get("installation")))
         menu.addAction(create_title(), lambda: current() and self.create_backup(state))
-        if state.get("verified"):
+        if ready:
             menu.addAction(tr("Удалить VPS…", "Remove VPS…"), lambda: current() and self.delete_profile(state))
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(self.profiles.viewport().mapToGlobal(pos))

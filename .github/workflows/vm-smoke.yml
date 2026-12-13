@@ -30,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
-        if: matrix.guest == 'debian' && (matrix.scenario == 'ssh' || matrix.scenario == 'panel')
+        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel'
         with:
           ref: 344601aa26de73047a2a0b69234059f2883ff9af
           path: pre-fix
@@ -43,7 +43,7 @@ jobs:
           test -c /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
       - name: Prepare the desktop recovery drill
-        if: matrix.guest == 'debian' && (matrix.scenario == 'ssh' || matrix.scenario == 'panel')
+        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel'
         run: |
           sudo apt-get install -y --no-install-recommends python3-venv libegl1 libgl1 libxkbcommon0
           /usr/bin/python3 -m venv "$RUNNER_TEMP/desktop"

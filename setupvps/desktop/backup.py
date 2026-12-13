@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QHBoxLayout, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QBoxLayout, QCheckBox, QFileDialog, QHBoxLayout, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from . import archive as backup
@@ -63,9 +63,19 @@ class TaskDialog(FormDialog):
 
     def fit(self):
         screen = self.screen().availableGeometry().adjusted(12, 12, -12, -12)
+        screen.setHeight(screen.height() - max(0, self.frameGeometry().height() - self.height()))
         width = min(screen.width(), max(520, self.fontMetrics().averageCharWidth() * 74))
         margins = self.body.contentsMargins()
-        height = self.content.totalHeightForWidth(width - margins.left() - margins.right())
+        space = width - margins.left() - margins.right()
+        self.button_row.setDirection(QBoxLayout.Direction.LeftToRight)
+        title = self.submit.text().replace("\n", " ")
+        self.submit.setText(title)
+        if self.button_row.minimumSize().width() > space:
+            self.button_row.setDirection(QBoxLayout.Direction.TopToBottom)
+            if self.submit.sizeHint().width() > space:
+                self.submit.setText(title.replace(" ", "\n", 1))
+        self.setMinimumWidth(min(width, self.button_row.minimumSize().width() + margins.left() + margins.right()))
+        height = self.content.totalHeightForWidth(space)
         fixed = self.body.minimumSize().height() - self.scroll.minimumSizeHint().height()
         self.resize(width, min(screen.height(), fixed + height))
         frame = self.frameGeometry()
@@ -78,6 +88,8 @@ class TaskDialog(FormDialog):
 
     def error(self, text):
         self.message.setText(text)
+        if self.message.minimumSizeHint().width() > self.scroll.viewport().width():
+            self.message.setText(wrap_name(text))
         self.message.show()
         self.fit()
         # A newly shown row may not have its final position until layout runs.
@@ -179,7 +191,7 @@ class ExportDialog(FileDialog):
         else:
             hint = shared_key_hint()
         self.content.addWidget(label(hint, "hint"))
-        self.add_buttons(create_title(), self.save)
+        self.button_row = self.add_buttons(create_title(), self.save)
         self.finished.connect(self.repeat.clear)
 
     def browse(self):
@@ -234,7 +246,7 @@ class RestoreDialog(FileDialog):
         ), "hint")
         self.content.insertWidget(0, self.info)
         self.preview = None
-        self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
+        self.button_row = self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
         self.initial = self.info.text(), self.submit.text()
 
     def error(self, text):
@@ -319,7 +331,7 @@ class ConnectionDialog(TaskDialog):
             "Пароли root и пользователя ОС не проверяются. Они могут быть устаревшими.",
             "Root and OS user passwords are not checked and may be out of date.",
         ), "hint"))
-        self.add_buttons(tr("Повторить", "Retry"), self.check)
+        self.button_row = self.add_buttons(tr("Повторить", "Retry"), self.check)
 
     def check(self):
         owner = self.parent()

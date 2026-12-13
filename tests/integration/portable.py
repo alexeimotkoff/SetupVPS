@@ -42,6 +42,25 @@ def export(name, path):
         case.doCleanups()
 
 
+def add_spare(ssh):
+    """Keep a working, independently encrypted profile beside the restore target."""
+    case = ProfileCase()
+    try:
+        case.setUp(system_store=True)
+        state = dict(case.state, host="192.0.2.2", config_existed=True)
+        relative = profiles.identity_relative("spare", state)
+        key = ssh / relative
+        key.parent.mkdir(mode=0o700)
+        profiles.atomic(key, case.key.read_bytes())
+        profiles.atomic(Path(str(key) + ".pub"), case.pub.read_bytes())
+        profiles.atomic(key.with_name("known_hosts"), f"[192.0.2.2]:22001 {case.pin}\n".encode())
+        profiles.add_alias(ssh / "config", "spare", state["host"], relative, state["ports"], state)
+        profiles.save_state(ssh / "vps-setup/spare.state", state)
+        return dict(state, alias="spare")
+    finally:
+        case.doCleanups()
+
+
 def check(name, path):
     with tempfile.TemporaryDirectory(prefix="setupvps-pc-") as root:
         ssh = Path(root) / ".ssh"
@@ -65,13 +84,20 @@ def check(name, path):
                                           stderr=subprocess.DEVNULL, timeout=15)
             assert pub.split()[:2] == state["key"].encode().split()
         if name in ("ssh", "panel"):
+            spare = add_spare(ssh)
+            other = ssh / "vps-setup/spare.state"
+            original = other.read_bytes()
+            unrelated, _ = profiles.split_managed_block((ssh / "config").read_bytes(), "demo", state)
             for entry in ("header", "menu"):
                 new = Path(root) / (entry + ".setupvps")
                 run_desktop(ssh, entry, new, VECTOR)
-                assert not active.exists()
+                assert not active.exists() and (ssh / "config").read_bytes() == unrelated
                 run_desktop(ssh, "restore", new, VECTOR)
                 run_desktop(ssh, "reopen", new, VECTOR)
-                assert profiles.read_state(active) == state and key.read_bytes() == data["private"].encode()
+                assert profiles.read_state(active) == dict(state, config_existed=True)
+                assert key.read_bytes() == data["private"].encode() and other.read_bytes() == original
+                assert (ssh / "config").read_bytes().endswith(unrelated)
+            archive.export_profile(ssh, spare, Path(root) / "spare.setupvps", VECTOR)
             print(f"{sys.platform} {name} Qt export, removal, restart, restore and reopen passed twice", flush=True)
 
 

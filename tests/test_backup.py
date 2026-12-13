@@ -375,6 +375,42 @@ class BackupUiTests(ProfileCase):
         self.assertNotIn(self.password, dialog.message.text())
         dialog.reject()
 
+    def test_close_during_restore_waits_for_cleanup_and_allows_retry(self):
+        from setupvps.desktop import restore
+
+        self.export()
+        self.window.backend.delete_profile(self.selected, lambda _: None)
+        self.window.reload_profiles()
+        self.wait(lambda: not self.window.busy)
+        dialog = self.click("restoreBackup")
+        dialog.file.setText(str(self.archive))
+        dialog.password.setText(self.password)
+        dialog.submit.click()
+        self.wait(lambda: not self.window.busy)
+        checked = dialog.preview
+        self.assertIsNotNone(checked)
+        written = threading.Event()
+        cancel = dialog.cancel
+        write_new = restore._write_new
+
+        def wait_for_close(*args):
+            write_new(*args)
+            written.set()
+            cancel.wait(5)
+
+        with patch.object(restore, "_write_new", wait_for_close):
+            dialog.submit.click()
+            dialog.submit.click()
+            self.wait(written.is_set)
+            self.window.close()
+            self.wait(lambda: self.window.closed and not self.window.busy)
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(self.statefile.exists())
+        self.assertFalse(self.key.parent.exists())
+        self.assertFalse((self.store / ".demo.restore").exists())
+        restore.restore_profile(self.ssh, self.archive, self.password, checked.digest)
+        self.assertEqual(profiles.read_state(self.statefile)["installation"], self.state["installation"])
+
     def test_verify_connection_duplicate_cancel_switch_and_close(self):
         def blocked(state, cancel, phrase):
             if not cancel.wait(5):
@@ -462,6 +498,12 @@ class BackupUiTests(ProfileCase):
                 self.window.set_theme(theme)
                 with self.subTest(language=language, theme=theme):
                     self.check_dialog_geometry()
+        apply_language("ru")
+        font = self.app.font()
+        self.addCleanup(self.app.setFont, self.app.font())
+        font.setPointSize(15)
+        self.app.setFont(font)
+        self.check_dialog_geometry()
 
     def check_dialog_geometry(self):
         from PySide6.QtCore import Qt
@@ -476,7 +518,7 @@ class BackupUiTests(ProfileCase):
             browse = dialog.findChild(QPushButton, "browse")
             for count in (2, 60, 1):
                 dialog.rows.setRowVisible(dialog.phrase, True)
-                dialog.error("An error occurred while checking the profile. " * count)
+                dialog.error("An error occurred while checking the profile. " * count + "x" * 100)
                 QTest.qWait(20)
                 for field in fields:
                     self.assertGreaterEqual(field.height(), field.sizeHint().height())
@@ -486,7 +528,9 @@ class BackupUiTests(ProfileCase):
                 self.assertGreaterEqual(dialog.message.height(), dialog.message.heightForWidth(dialog.message.width()))
                 self.assertEqual(dialog.file.toolTip(), path)
                 self.assertEqual(dialog.phrase.echoMode(), QLineEdit.EchoMode.Password)
-                self.assertGreaterEqual(dialog.submit.width(), dialog.submit.minimumSizeHint().width())
+                for button in (dialog.submit, dialog.findChild(QPushButton, "cancel"), browse):
+                    self.assertGreaterEqual(button.width(), button.sizeHint().width())
+                    self.assertGreaterEqual(button.height(), button.sizeHint().height())
                 self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0)
                 if count == 60:
                     self.assertGreater(dialog.findChild(QScrollArea).verticalScrollBar().maximum(), 0)
