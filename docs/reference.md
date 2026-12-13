@@ -117,6 +117,8 @@ Provider key files, workstation paths, unrelated keys, full SSH configuration, l
 3. Review the alias and apps. Click **Restore**. SetupVPS rechecks the file, rebuilds the managed SSH section and protects the profile with the destination account’s DPAPI or Secret Service. Connections, setup and unfinished operations require separate actions. An installation interrupted before writing its alias stays at that checkpoint.
 4. A matching name, UUID, server address, SSH alias, key or file blocks restoration. Keep a newer profile safe from an older backup. Use a clean account or keep the existing profile. For a tunnel conflict, close the program using the port and review `LocalForward` and `DynamicForward`, including in included files. Finish other profile operations. After interruption, retry with the same file. If files changed in the meantime, investigate before removing anything.
 
+The encrypted restore record ties each new file to its local file ID. After a sudden stop, SetupVPS can finish a partial key only if the ID and every byte already written match. If it cannot prove ownership, it leaves the file alone. A local host-key revocation also blocks import. Verify the server identity with your provider before proceeding.
+
 A legacy profile without an instance key directory needs the original pair in `~/.ssh`. SetupVPS checks the saved public identity and creates a dedicated host pin. If setup stopped before saving a key and server identity, first recover that material on the original PC.
 
 <a name="recovery"></a>

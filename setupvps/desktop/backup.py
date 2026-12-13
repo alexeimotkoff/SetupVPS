@@ -189,7 +189,19 @@ class RestoreDialog(FileDialog):
         self.body.insertWidget(1, self.info)
         self.preview = None
         self.add_buttons(tr("Открыть копию", "Open backup"), self.proceed)
+        self.initial = self.info.text(), self.submit.text()
         self.resize(520, self.body.totalHeightForWidth(520) + 10)
+
+    def error(self, text):
+        if self.preview:
+            self.preview = None
+            self.info.setText(self.initial[0])
+            self.submit.setText(self.initial[1])
+            self.password.clear()
+            self.phrase.clear()
+            self.inputs.show()
+            self.password.setFocus()
+        super().error(text)
 
     def browse(self):
         self.choose()

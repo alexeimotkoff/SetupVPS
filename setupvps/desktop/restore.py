@@ -1,6 +1,7 @@
 """Validate one untrusted backup and activate the local profile last."""
 
 import contextlib
+import errno
 import hashlib
 import os
 import re
@@ -40,11 +41,7 @@ def _decode(path, password, phrase, expected=None):
         require(isinstance(data, dict) and set(data) == {"alias", "profile", "private", "pins"})
         state = data["profile"]
         archive.check_profile(data["alias"], state)
-        labels = archive.pin_labels(state)
-        pins = data["pins"]
-        require(isinstance(pins, dict) and labels[0] in pins and set(pins) <= set(labels))
-        for public in pins.values():
-            archive._public(public)
+        archive.check_pins(state, data["pins"])
         if state.get("layout") in (2, 4):
             phrase = state.get("desktop", {}).get("key_passphrase") or phrase
             archive.check_key(data["private"].encode("ascii"), state["key"], phrase)
@@ -67,6 +64,28 @@ def _conflict():
     ))
 
 
+def _check_listener(state):
+    local = state.get("ports", {}).get("local")
+    if not local:
+        return
+    addresses = [(socket.AF_INET, "127.0.0.1")]
+    if socket.has_ipv6 and profiles.uses_reference_options(state):
+        addresses.append((socket.AF_INET6, "::1"))
+    for family, address in addresses:
+        try:
+            with socket.socket(family) as test:
+                test.bind((address, local))
+        except OSError as error:
+            if family == socket.AF_INET6 and error.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                continue
+            raise _busy_port(local) from None
+
+
+def _busy_port(local):
+    return BackupError(tr("Освободите локальный порт туннеля {} и повторите проверку.",
+                          "Free local tunnel port {} and check again.").format(local))
+
+
 def _check_destination(sshdir, alias, state, original):
     store = sshdir / "vps-setup"
     if profiles.backup_directory(store, alias, state).exists():
@@ -85,28 +104,25 @@ def _check_destination(sshdir, alias, state, original):
     if marked or alias.casefold() in profiles.configured_aliases(config, text):
         raise _conflict()
     local = state.get("ports", {}).get("local")
-    busy = False
     for kind, values in profiles.ssh_directives(config, text):
         if not values:
             continue
-        if kind == "hostname" and values[0] == state["host"]:
-            raise _conflict()
+        if kind == "hostname":
+            try:
+                host = profiles.normalize_ip(values[0].strip("[]"))
+            except ValueError:
+                continue  # Do not resolve DNS during offline restore.
+            if host == state["host"]:
+                raise _conflict()
         if kind == "identityfile" and state.get("layout") in (2, 4):
             key = sshdir / profiles.identity_relative(alias, state)
             if profiles.ssh_path(values[0]).resolve() == key.resolve():
                 raise _conflict()
         if local and kind in ("localforward", "dynamicforward"):
             port = values[0].rsplit(":", 1)[-1]
-            busy |= port.isdecimal() and int(port) == local
-    if local:
-        try:
-            with socket.socket() as test:
-                test.bind(("127.0.0.1", local))
-        except OSError:
-            busy = True
-        if busy:
-            raise BackupError(tr("Освободите локальный порт туннеля {} и повторите проверку.",
-                                 "Free local tunnel port {} and check again.").format(local))
+            if port.isdecimal() and int(port) == local:
+                raise _busy_port(local)
+    _check_listener(state)
 
 
 def _shared(sshdir, alias, state, phrase):
@@ -127,6 +143,43 @@ def _config_bytes(path):
     return read_file(path, 4 * 1024 * 1024) if path.exists() else b""
 
 
+def _check_trust(sshdir, state, pins):
+    known_hosts = sshdir / "known_hosts"
+    profiles.plain_path(known_hosts)
+    if known_hosts.exists():
+        for label, key in archive._pins(known_hosts, state, expected=pins).items():
+            if pins.get(label) != key:
+                raise _conflict()
+
+
+def _file_id(stream):
+    info = os.fstat(stream.fileno())
+    require(info.st_nlink == 1)
+    if os.name != "nt":
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    return [info.st_dev, info.st_ino]
+
+
+def _written(path, contents, record, stream):
+    identity = _file_id(stream)
+    created = record.get("created", {}).get(path.name)
+    if created is not None and created != identity:
+        raise _conflict()
+    stream.seek(0)
+    saved = stream.read(len(contents) + 1)
+    # Older checkpoints recorded no file IDs and can only accept complete files.
+    if saved != contents and not (created and identity[1] and contents.startswith(saved)):
+        raise _conflict()
+    return len(saved)
+
+
+def _complete(path, contents, record):
+    profiles.plain_path(path)
+    require(path.is_file())
+    with path.open("rb") as stream:
+        return _written(path, contents, record, stream) == len(contents)
+
+
 class _Plan:
     def __init__(self, sshdir, data, digest, phrase):
         alias = data["alias"]
@@ -140,12 +193,8 @@ class _Plan:
         self.folder = store / "instances" / state["installation"]
         for path in (self.file, self.journal, self.folder.parent, self.folder, store / "rollback"):
             profiles.plain_path(path)
-        known_hosts = sshdir / "known_hosts"
-        profiles.plain_path(known_hosts)
-        if known_hosts.exists():
-            for label, key in archive._pins(known_hosts, state, required=False).items():
-                if data["pins"].get(label) != key:
-                    raise _conflict()
+        self.pins = data["pins"]
+        _check_trust(sshdir, state, self.pins)
         current = _config_bytes(self.config)
         self.retry = self.journal.exists()
         if self.retry:
@@ -163,7 +212,7 @@ class _Plan:
                 raise _conflict()
             self.existed = self.config.exists()
         self.original = current
-        self.record = dict(archive=digest, config=_digest(current), existed=self.existed)
+        self.record = record if self.retry else dict(archive=digest, config=_digest(current), existed=self.existed)
         _check_destination(sshdir, alias, state, current)
         known = "".join(f"{host} {key}\n" for host, key in data["pins"].items())
         self.files = {self.folder / "known_hosts": known.encode()}
@@ -172,6 +221,7 @@ class _Plan:
         else:
             relative = profiles.identity_relative(alias, state)
             key = sshdir / relative
+            archive.check_dedicated(sshdir, key, state)
             for name in (key.name, key.name + ".pub"):
                 profiles.plain_path(sshdir / name)
                 if (sshdir / name).exists():
@@ -180,8 +230,9 @@ class _Plan:
             self.files[key] = data["private"].encode("ascii")
         if self.folder.exists():
             for path in self.folder.iterdir():
-                if path not in self.files or path.stat().st_nlink != 1 or read_file(path) != self.files[path]:
+                if path not in self.files:
                     raise _conflict()
+                _complete(path, self.files[path], self.record)
         self.updated = current
         if state.get("verified") or "config_existed" in state:
             state["config_existed"] = self.existed
@@ -254,23 +305,43 @@ def _private_directory(folder, retry):
         require(folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077)
 
 
-def _write_new(path, contents):
+def _write_new(path, contents, plan):
     # Write directly to the private final location. Never stage an unprotected SSH key.
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
     complete = False
+    identity = None
     try:
         with os.fdopen(fd, "wb") as stream:
+            identity = _file_id(stream)
+            plan.record.setdefault("created", {})[path.name] = identity
+            profiles.save_state(plan.journal, plan.record)
             stream.write(contents)
             stream.flush()
             os.fsync(stream.fileno())
         complete = True
     finally:
-        if not complete:
-            path.unlink(missing_ok=True)
+        if not complete and identity and path.is_file():
+            profiles.plain_path(path)
+            with path.open("rb") as stream:
+                require(_file_id(stream) == identity)
+            path.unlink()
 
 
-def _undo(path, expected, original=None):
-    if path.exists() and _config_bytes(path) == expected:
+def _resume(path, contents, record):
+    # No creation or truncation. Recheck the opened file before appending.
+    profiles.plain_path(path)
+    flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "a+b") as stream:
+        offset = _written(path, contents, record, stream)
+        stream.seek(0, os.SEEK_END)
+        require(stream.tell() == offset)
+        stream.write(contents[offset:])
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _undo(path, expected, original=None, *, record=None):
+    if path.exists() and (_complete(path, expected, record) if record else _config_bytes(path) == expected):
         if original is None:
             path.unlink()
         else:
@@ -289,9 +360,11 @@ def _apply(plan, cancel, phrase):
         for path, contents in plan.files.items():
             check_cancel(cancel)
             if not plan.retry or not path.exists():
-                _write_new(path, contents)
-                undo.callback(_undo, path, contents)
-            require(read_file(path) == contents)
+                _write_new(path, contents, plan)
+                undo.callback(_undo, path, contents, record=plan.record)
+            elif not _complete(path, contents, plan.record):
+                _resume(path, contents, plan.record)
+            require(_complete(path, contents, plan.record))
         if plan.updated != plan.original and _config_bytes(plan.config) == plan.original:
             check_cancel(cancel)
             if plan.existed:
@@ -305,8 +378,10 @@ def _apply(plan, cancel, phrase):
         def ready(staged):
             require(profiles.read_state(staged, allow_pending=True) == plan.state)
             require(_config_bytes(plan.config) == plan.updated)
+            _check_trust(plan.config.parent, plan.state, plan.pins)
+            _check_listener(plan.state)
             for path, contents in plan.files.items():
-                require(read_file(path) == contents)
+                require(_complete(path, contents, plan.record))
             if plan.state["layout"] == 3:
                 _shared(plan.config.parent, plan.file.stem, plan.state, phrase)
             check_cancel(cancel)

@@ -33,6 +33,10 @@ def export(name, path):
         case.save()
         archive.export_profile(case.ssh, case.selected, path, VECTOR, include=["key_passphrase"])
         assert profiles.read_state(case.statefile) == case.state
+        data = archive._open(path.read_bytes(), VECTOR)
+        assert data["profile"] == case.state
+        assert data["private"].encode() == case.key.read_bytes()
+        assert data["pins"] == {"[203.0.113.10]:22001": case.pin}
     finally:
         case.doCleanups()
 

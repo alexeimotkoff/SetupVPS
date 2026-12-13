@@ -436,6 +436,8 @@ def alias_block(alias, host, key, ports, state):
             f"{options}{pin}    BatchMode yes\n    GatewayPorts no\n    ExitOnForwardFailure yes\n"
             f"{forwards}Host *\n# End SetupVPS {alias}\n"
         )
+    if trust and state.get("strict_ssh") is True:
+        pin += "    GlobalKnownHostsFile none\n    HostKeyAlgorithms ssh-ed25519\n"
     return (
         f"# SetupVPS {alias}\nHost {alias}\n    HostName {host}\n    User {username}\n"
         f"    Port {ports['ssh']}\n    IdentityFile ~/.ssh/{key}\n    IdentitiesOnly yes\n"

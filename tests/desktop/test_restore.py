@@ -73,6 +73,8 @@ class RestoreTests(ProfileCase):
                     expected["config_existed"] = False
                     text = config.read_text()
                     self.assertIn("StrictHostKeyChecking yes", text)
+                    self.assertIn("GlobalKnownHostsFile none", text)
+                    self.assertIn("HostKeyAlgorithms ssh-ed25519", text)
                     self.assertEqual("LocalForward" in text, step in ("both", "panel", "password", "legacy"))
                 else:
                     self.assertFalse(config.exists())
@@ -203,6 +205,30 @@ class RestoreTests(ProfileCase):
             self.apply(result)
         self.assertFalse(self.active.exists())
 
+    def test_listener_taken_during_keyring_access_prevents_activation(self):
+        self.panel()
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            self.state["ports"]["local"] = available.getsockname()[1]
+        self.prepare()
+        checked = self.preview()
+        self.assertFalse(checked.conflict)
+        protect = profiles.protected_state
+
+        def claim_port(path, data):
+            if "installation" in data:
+                listener.bind(("127.0.0.1", self.state["ports"]["local"]))
+                listener.listen()
+            return protect(path, data)
+
+        with socket.socket() as listener, patch.object(profiles, "protected_state", claim_port), \
+                self.assertRaises(archive.BackupError):
+            self.apply(checked)
+        self.assertFalse(self.active.exists())
+        self.assertFalse(self.config.exists())
+        self.apply(checked)
+        self.assertTrue(self.active.exists())
+
     def test_rollback_at_each_write_and_safe_retry(self):
         self.prepare()
         self.store2.mkdir(parents=True)
@@ -283,6 +309,100 @@ class RestoreTests(ProfileCase):
         self.apply(self.preview())
         self.assertEqual(self.config.read_bytes().count(b"# SetupVPS demo"), 1)
         self.assertEqual(profiles.read_state(self.active)["installation"], self.state["installation"])
+
+    def test_retry_after_a_partial_key_only_completes_the_original_file(self):
+        self.prepare()
+        checked = self.preview()
+        key = self.target / self.key.relative_to(self.ssh)
+        write = restore._write_new
+
+        def interrupt(path, contents, *args):
+            if path == key:
+                write(path, contents[:80], *args)
+                raise InterruptedError
+            write(path, contents, *args)
+
+        with patch.object(restore, "_write_new", interrupt), patch.object(restore, "_undo"), \
+                self.assertRaises(archive.BackupError):
+            self.apply(checked)
+        self.assertFalse(self.active.exists())
+        partial = self.key.read_bytes()[:80]
+        self.assertEqual(key.read_bytes(), partial)
+        saved = self.root / "interrupted"
+        key.rename(saved)
+        profiles.atomic(key, partial)
+        self.assertTrue(self.preview().conflict)
+        with self.assertRaises(archive.BackupError):
+            self.apply(checked)
+        self.assertEqual(key.read_bytes(), partial)
+        saved.replace(key)
+        key.write_bytes(b"changed")
+        self.assertTrue(self.preview().conflict)
+        key.write_bytes(partial)
+        if os.name != "nt":
+            key.chmod(0o644)
+            self.assertTrue(self.preview().conflict)
+            key.chmod(0o600)
+        self.assertFalse(self.preview().conflict)
+        self.apply(checked)
+        self.assertEqual(key.read_bytes(), self.key.read_bytes())
+        self.assertTrue(self.active.is_file())
+
+    def test_revoked_destination_host_key_blocks_restore_without_modifying_trust(self):
+        self.prepare()
+        checked = self.preview()
+        self.target.mkdir()
+        known = self.target / "known_hosts"
+        known.write_text(f"@revoked * {self.pin}\n")
+        original = known.read_bytes()
+        self.assertTrue(self.preview().conflict)
+        with self.assertRaises(archive.BackupError):
+            self.apply(checked)
+        self.assertEqual(known.read_bytes(), original)
+        self.assertFalse(self.active.exists())
+
+    def test_provider_pin_checkpoint_remains_pending(self):
+        self.state.update(verified=False, base_verified=False, ssh_secured=False, cutover=False,
+                          desktop={"initial_port": 2222})
+        self.hosts.write_text(f"[203.0.113.10]:2222 {self.pin}\n")
+        self.prepare()
+        result = self.preview()
+        self.assertTrue(result.pending)
+        self.apply(result)
+        self.assertFalse(self.config.exists())
+        self.assertEqual(profiles.read_state(self.active), self.state)
+        self.assertEqual((self.target / self.hosts.relative_to(self.ssh)).read_text(), self.hosts.read_text())
+
+    def test_do_not_create_a_second_copy_of_an_existing_identity(self):
+        self.prepare()
+        self.target.mkdir()
+        other = self.target / "other.pub"
+        other.write_text(self.state["key"] + " workstation key\n")
+        original = other.read_bytes()
+        self.assertTrue(self.preview().conflict)
+        self.assertEqual(other.read_bytes(), original)
+        self.assertFalse(self.store2.exists())
+
+    def test_same_ipv6_address_in_another_spelling_conflicts(self):
+        self.state["host"] = "2001:db8::1"
+        self.hosts.write_text(f"[2001:db8::1]:22001 {self.pin}\n")
+        self.prepare()
+        self.target.mkdir()
+        self.config.write_text("Host different\n HostName 2001:0db8:0:0:0:0:0:1\n")
+        self.assertTrue(self.preview().conflict)
+
+    def test_ipv6_listener_conflicts_with_dual_stack_tunnel(self):
+        self.panel()
+        try:
+            listener = socket.socket(socket.AF_INET6)
+            self.addCleanup(listener.close)
+            listener.bind(("::1", 0))
+            listener.listen()
+        except OSError:
+            self.skipTest("IPv6 loopback is unavailable")
+        self.state["ports"]["local"] = listener.getsockname()[1]
+        self.prepare()
+        self.assertTrue(self.preview().conflict)
 
     def test_existing_different_pin_and_wrong_destination_keyring(self):
         self.prepare()

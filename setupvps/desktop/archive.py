@@ -277,7 +277,7 @@ def _matches(word, label, revoked):
     return hmac.compare_digest(actual, base64.b64decode(digest, validate=True))
 
 
-def _pins(path, state, *, required=True):
+def _pins(path, state, *, expected=None):
     labels = pin_labels(state)
     pins, revoked = {}, set()
     for line in read_file(path, 4 * 1024 * 1024).splitlines():
@@ -297,9 +297,12 @@ def _pins(path, state, *, required=True):
                     revoked.add((label, public))
                 else:
                     require(pins.setdefault(label, public) == public)
-    if required:
+    if expected is None:
         check_pins(state, pins)
-    require(revoked.isdisjoint(pins.items()))
+        expected = pins
+    if not revoked.isdisjoint(expected.items()):
+        raise BackupError(tr("Ключ SSH-сервера отозван. Проверьте идентичность сервера у провайдера.",
+                             "The SSH host key was revoked. Verify the server identity with your provider."))
     return pins
 
 
@@ -315,13 +318,16 @@ def key_files(sshdir, relative, state, phrase):
     return raw, encrypted
 
 
-def _check_dedicated(sshdir, key, state, provider):
+def check_dedicated(sshdir, key, state, provider=None):
     require(not provider or key.resolve() != Path(provider).resolve())
     # Compare public material only. Another instance can have a copy under
     # a different filename even without an SSH alias or a hard link.
     expected = state["key"].encode().split()
     own = Path(str(key) + ".pub")
-    for folder in (sshdir, *key.parent.parent.iterdir()):
+    folders = [sshdir]
+    if key.parent.parent.is_dir():
+        folders.extend(key.parent.parent.iterdir())
+    for folder in folders:
         profiles.plain_path(folder)
         if folder.is_dir():
             for public in folder.glob("*.pub"):
@@ -362,7 +368,7 @@ def _snapshot(sshdir, selected, include, phrase):
         dedicated = state.get("layout") in (2, 4)
         if dedicated:
             key = sshdir / relative
-            _check_dedicated(sshdir, key, state, provider)
+            check_dedicated(sshdir, key, state, provider)
             config = sshdir / "config"
             original = read_file(config, 4 * 1024 * 1024) if config.exists() else b""
             other, _ = profiles.split_managed_block(original, alias, state)

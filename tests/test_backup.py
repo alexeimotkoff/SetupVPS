@@ -313,6 +313,25 @@ class BackupUiTests(ProfileCase):
         self.assertTrue(self.archive.is_file())
         self.assertIsNone(self.window.active_file_dialog)
 
+    def test_changed_backup_returns_to_file_selection(self):
+        self.export()
+        self.window.backend.sshdir = self.root / "clean"
+        dialog = self.click("restoreBackup")
+        dialog.file.setText(str(self.archive))
+        dialog.password.setText(self.password)
+        dialog.submit.click()
+        self.wait(lambda: not self.window.busy)
+        self.assertIsNotNone(dialog.preview)
+        self.export()
+        dialog.submit.click()
+        self.wait(lambda: not self.window.busy)
+        self.assertTrue(dialog.message.isVisible())
+        self.assertIsNone(dialog.preview)
+        self.assertTrue(dialog.inputs.isVisible())
+        self.assertFalse(dialog.password.text())
+        self.assertFalse(self.window.backend.sshdir.exists())
+        dialog.reject()
+
     def test_restore_empty_sidebar_confirmation_and_no_connection(self):
         self.export()
         clean = self.root / "workstation"
