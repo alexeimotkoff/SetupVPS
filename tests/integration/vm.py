@@ -105,7 +105,7 @@ def cancel(*_):
     raise SystemExit(143)
 
 
-def exercise(home, distro, cancellation, scenario):
+def exercise(home, distro, cancellation, scenario, desktop_baseline=None):
     panel = scenario in ("panel", "both", "add-both", "add-panel")
     prepare(home, distro, panel)
     with socket.socket() as sock:
@@ -132,8 +132,11 @@ def exercise(home, distro, cancellation, scenario):
         session = """set -eu
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 exec "$@" """
+        env = environment(home)
+        if desktop_baseline:
+            env["SETUPVPS_TEST_BASELINE"] = str(desktop_baseline.resolve(strict=True))
         with process(["dbus-run-session", "--", "sh", "-ec", session, "sh", sys.executable, "-B", "-m",
-                      "tests.integration.vm_controller", distro, port, scenario], env=environment(home)) as controller:
+                      "tests.integration.vm_controller", distro, port, scenario], env=env) as controller:
             if controller.wait(timeout=3000 if panel else 1200) or guest.poll() is not None:
                 raise RuntimeError("Guest verification failed")
 
@@ -144,13 +147,14 @@ def main():
     parser.add_argument("--scenario", default="ssh",
                         choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel"))
     parser.add_argument("--cancel", action="store_true", help="Exercise SIGTERM cleanup with a live VM")
+    parser.add_argument("--desktop-baseline", type=Path, help="Pre-fix source tree for the SSH and panel Qt drills")
     args = parser.parse_args()
     if os.getuid() == 0:
         parser.error("Use an unprivileged user with KVM access")
     os.umask(0o077)
     signal.signal(signal.SIGTERM, cancel)
     with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
-        exercise(Path(directory), args.guest, args.cancel, args.scenario)
+        exercise(Path(directory), args.guest, args.cancel, args.scenario, args.desktop_baseline)
 
 
 if __name__ == "__main__":

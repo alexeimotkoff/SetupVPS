@@ -8,6 +8,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import NamedTuple
@@ -57,11 +58,52 @@ def _decode(path, password, phrase, expected=None):
 
 def _conflict():
     return BackupError(tr(
-        "Профиль, адрес, UUID, SSH-алиас или файлы уже заняты. Проверьте локальные данные. "
-        "Используйте чистую учётную запись, чтобы сохранить текущий профиль.",
-        "A profile, address, UUID, SSH alias or file is already in use. Review local files. "
-        "Use a clean account to keep your current profile.",
+        "Файлы SSH уже существуют или изменились. Сверьте их с исходными, не удаляйте их.",
+        "SSH files already exist or have changed. Compare them with the originals before proceeding.",
     ))
+
+
+def _completed_rollback(folder, alias, state, pins):
+    # rollback_local moves the encrypted state last, also in earlier releases.
+    # Credentials may be newer than the backup. Never replace or import them here.
+    try:
+        profiles.plain_path(folder.parent)
+        profiles.plain_path(folder)
+        if not folder.exists():
+            return None
+        saved = folder / (alias + ".state")
+        if os.name != "nt":
+            require(folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o022)
+        for item in folder.iterdir():
+            profiles.plain_path(item)
+            if item.name == "ssh":
+                for key in item.iterdir():
+                    profiles.plain_path(key)
+                    require(key.is_file() and key.stat().st_nlink == 1 and os.access(key, os.R_OK))
+                    if key.name == "known_hosts":
+                        known = archive._pins(key, state, expected=pins)
+                        if state.get("verified"):
+                            require(known == pins)
+                        else:
+                            # A later installation step can add the managed port.
+                            require(all(known[host] == pins[host] for host in known.keys() & pins.keys()))
+                    elif key.name == f"ssh_{alias}.pub":
+                        require(read_file(key, 16384).split()[:2] == state["key"].encode().split())
+            else:
+                require(item.is_file() and item.stat().st_nlink == 1 and os.access(item, os.R_OK))
+        raw = read_file(saved)
+        require(raw.startswith(b"DPAPI\n" if os.name == "nt" else profiles.LINUX_PROFILE_HEADER))
+        removed = profiles.read_state(saved, expected_installation=state["installation"], expected_host=state["host"])
+        require(removed["username"] == state["username"] and removed["key"] == state["key"])
+        require(removed.get("desktop", {}).get("alias", alias) == alias)
+        return _digest(raw)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise BackupError(tr(
+            "Не удалось подтвердить завершение локального отката этой установки. "
+            "Проверьте архив отката и доступ к хранилищу паролей. Завершите прерванный откат.",
+            "Cannot confirm a completed local rollback for this installation. "
+            "Check the rollback archive and credential store access. Finish any interrupted rollback.",
+        )) from None
 
 
 def _check_listener(state):
@@ -88,22 +130,25 @@ def _busy_port(local):
 
 def _check_destination(sshdir, alias, state, original):
     store = sshdir / "vps-setup"
-    if profiles.backup_directory(store, alias, state).exists():
-        raise _conflict()
+    local = state.get("ports", {}).get("local")
     for path in store.glob("*.state"):
         profiles.plain_path(path)
         if path.stem.casefold() == alias.casefold():
-            raise _conflict()
+            raise BackupError(tr("Профиль с таким именем уже есть на этом ПК. Откройте его в списке VPS.",
+                                 "This profile name is already in use. Open the existing profile in My VPS."))
         other = profiles.read_state(path, allow_pending=True)
         if (str(uuid.UUID(other["installation"])) == state["installation"]
                 or profiles.normalize_ip(other["host"]) == state["host"]):
-            raise _conflict()
+            raise BackupError(tr("UUID или IP уже есть в другом профиле. Проверьте список VPS.",
+                                 "Another profile has this installation ID or IP address. Review My VPS."))
+        if local and other.get("ports", {}).get("local") == local:
+            raise _busy_port(local)
     config = sshdir / "config"
     text = original.decode()
     _, marked = profiles.split_managed_block(original, alias, state)
     if marked or alias.casefold() in profiles.configured_aliases(config, text):
-        raise _conflict()
-    local = state.get("ports", {}).get("local")
+        raise BackupError(tr("SSH-алиас занят. Проверьте Host в конфигурации SSH и включённых файлах.",
+                             "SSH alias in use. Check Host entries in SSH config and included files."))
     for kind, values in profiles.ssh_directives(config, text):
         if not values:
             continue
@@ -113,11 +158,13 @@ def _check_destination(sshdir, alias, state, original):
             except ValueError:
                 continue  # Do not resolve DNS during offline restore.
             if host == state["host"]:
-                raise _conflict()
+                raise BackupError(tr("Адрес VPS уже используется. Проверьте HostName в конфигурации SSH.",
+                                     "VPS address in use. Check HostName entries in SSH config."))
         if kind == "identityfile" and state.get("layout") in (2, 4):
             key = sshdir / profiles.identity_relative(alias, state)
             if profiles.ssh_path(values[0]).resolve() == key.resolve():
-                raise _conflict()
+                raise BackupError(tr("Путь к ключу уже используется. Проверьте IdentityFile в конфигурации SSH.",
+                                     "Key path in use. Check IdentityFile entries in SSH config."))
         if local and kind in ("localforward", "dynamicforward"):
             port = values[0].rsplit(":", 1)[-1]
             if port.isdecimal() and int(port) == local:
@@ -153,7 +200,8 @@ def _check_trust(sshdir, state, pins):
     if known_hosts.exists():
         for label, key in archive._pins(known_hosts, state, expected=pins).items():
             if pins.get(label) != key:
-                raise _conflict()
+                raise BackupError(tr("Ключ сервера отличается от записи в known_hosts. Сверьте его у провайдера.",
+                                     "Host key differs from known_hosts. Verify it with your provider."))
 
 
 def _file_id(stream):
@@ -195,7 +243,7 @@ class _Plan:
         self.config = sshdir / "config"
         self.journal = store / ("." + alias + ".restore")
         self.folder = store / "instances" / state["installation"]
-        for path in (self.file, self.journal, self.folder.parent, self.folder, store / "rollback"):
+        for path in (self.file, self.journal, self.folder.parent, self.folder):
             profiles.plain_path(path)
         self.pins = data["pins"]
         _check_trust(sshdir, state, self.pins)
@@ -206,18 +254,22 @@ class _Plan:
             prefix = b"DPAPI\n" if os.name == "nt" else profiles.LINUX_PROFILE_HEADER
             require(read_file(self.journal).startswith(prefix))
             record = profiles.read_state(self.journal)
-            require(record["archive"] == digest)
+            if record["archive"] != digest:
+                raise BackupError(tr("Прервано другое восстановление. Повторите его с исходным файлом.",
+                                     "Another restore was interrupted. Retry it with the original file."))
             self.existed = record["existed"]
             if _digest(current) != record["config"]:
                 current, block = profiles.split_managed_block(current, alias, state)
                 require(block and _digest(current) == record["config"])
         else:
-            if self.folder.exists():
-                raise _conflict()
             self.existed = self.config.exists()
         self.original = current
         self.record = record if self.retry else dict(archive=digest, config=_digest(current), existed=self.existed)
         _check_destination(sshdir, alias, state, current)
+        if not self.retry and self.folder.exists():
+            raise _conflict()
+        self.rollback = profiles.backup_directory(store, alias, state)
+        self.removed = _completed_rollback(self.rollback, alias, state, self.pins)
         known = "".join(f"{host} {key}\n" for host, key in data["pins"].items())
         self.files = {self.folder / "known_hosts": known.encode()}
         if data["private"] is None:
@@ -357,6 +409,19 @@ def _undo(path, expected, original=None, *, record=None):
             profiles.atomic(path, original)
 
 
+def _discard_cancelled(plan, cancel, folder):
+    # Only a fresh, cooperatively cancelled attempt owns an empty directory.
+    # A retry may have inherited files and must keep its original checkpoint.
+    if not cancel.is_set() or plan.file.exists():
+        return
+    profiles.plain_path(plan.folder)
+    profiles.plain_path(plan.journal)
+    require(os.path.samestat(folder, plan.folder.stat()) and _config_bytes(plan.config) == plan.original
+            and profiles.read_state(plan.journal) == plan.record)
+    plan.folder.rmdir()
+    plan.journal.unlink()
+
+
 def _apply(plan, cancel, phrase):
     if not plan.retry:
         record = profiles.protected_state(plan.journal, plan.record)
@@ -366,6 +431,8 @@ def _apply(plan, cancel, phrase):
     plan.folder.parent.mkdir(mode=0o700, exist_ok=True)
     _private_directory(plan.folder, plan.retry)
     with contextlib.ExitStack() as undo:
+        if not plan.retry and cancel is not None:
+            undo.callback(_discard_cancelled, plan, cancel, plan.folder.stat())
         for path, contents in plan.files.items():
             check_cancel(cancel)
             if not plan.retry or not path.exists():
@@ -393,7 +460,14 @@ def _apply(plan, cancel, phrase):
                 require(_complete(path, contents, plan.record))
             if plan.state["layout"] == 3:
                 _shared(plan.config.parent, plan.file.stem, plan.state, phrase)
+            if _completed_rollback(plan.rollback, plan.file.stem, plan.state, plan.pins) != plan.removed:
+                raise _conflict()
             check_cancel(cancel)
+            if plan.removed:
+                # Reserve a fresh, private parent. A crash here leaves the entire
+                # archive intact and the restore journal resumable at its old path.
+                history = Path(tempfile.mkdtemp(prefix="completed-", dir=plan.rollback.parent))
+                plan.rollback.rename(history / plan.rollback.name)
 
         profiles.atomic(plan.file, encrypted, before_publish=ready, publish=openssh.publish_new_key_file)
         undo.pop_all()
@@ -406,6 +480,8 @@ def restore_profile(sshdir, path, password, expected, *, phrase="", cancel=None)
     data, digest = _decode(path, password, phrase, expected)
     check_cancel(cancel)
     with _locked(sshdir, data["alias"], writing=True):
+        if _digest(read_file(path)) != digest:
+            raise BackupError(tr("Файл изменился. Откройте его заново.", "File changed. Reopen the backup."))
         plan = _Plan(sshdir, data, digest, phrase)
         check_cancel(cancel)
         _apply(plan, cancel, phrase)

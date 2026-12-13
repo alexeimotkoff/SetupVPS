@@ -44,3 +44,15 @@ def exercise(temp):
     actual = profiles.read_state(destination / "vps-setup/demo.state")
     if actual != dict(state, strict_ssh=True, config_existed=False) or (destination / path.relative_to(sshdir)).read_bytes() != raw:
         raise RuntimeError("Backup restore failed")
+    from .backend import DesktopBackend
+    backend = DesktopBackend(destination)
+    try:
+        backend.delete_profile(backend.profile("demo"), lambda _: None)
+        preview = restore.preview(destination, archive, password, phrase=password)
+        if preview.conflict:
+            raise RuntimeError("Backup blocked after local removal")
+        restore.restore_profile(destination, archive, password, preview.digest, phrase=password)
+        if backend._configured("demo") != dict(actual, alias="demo"):
+            raise RuntimeError("Restored profile unavailable")
+    finally:
+        backend.close()

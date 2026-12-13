@@ -97,7 +97,7 @@ If interrupted, repeat the addition for the same alias. The wizard checks what w
 
 Create the backup **in advance**, while your Windows account or unlocked Linux keyring can still open the source profile. An encrypted `.state` file alone cannot restore access after an OS reinstall. Back up the database, panel clients and files on the VPS separately.
 
-1. Select one VPS and open **Login details → Create backup**. This works offline.
+1. Select **Create backup** at the top of the profile on any tab, or right-click the VPS in **My VPS** and choose the same action. Both work offline.
 2. Choose a `.setupvps` file outside `.ssh`. Enter a unique password of at least 12 characters twice. Store it separately in a password manager. A forgotten backup password cannot be recovered.
 3. Optionally select the remembered provider password, provider key passphrase or VPS key passphrase. All start unchecked. If prompted, enter the SSH key passphrase to validate the key. Entering it for validation leaves it out of the archive.
 4. Click **Create backup**. Keep the file on separate, protected storage. Repeat after changing credentials, panel path or keys, adding apps or completing an interrupted operation.
@@ -118,7 +118,9 @@ On the original PC, a conflict with the existing profile is expected. A successf
 
 <a name="restore"></a>
 
-### Restore on a new computer
+### Restore on the same or a new computer
+
+After **Remove from this PC**, use the original backup in the same account, even if an older version created the file and removed the profile. Start at step 2. Verification and cancellation leave the local archive in place. On confirmation, SetupVPS preserves each completed removal under `~/.ssh/vps-setup/rollback/completed-*/`, including credentials newer than the backup. The restored profile uses the credentials in the selected file. If SetupVPS cannot confirm a completed removal, check access to the original credential store and finish any interrupted rollback. Keep the recovery files intact.
 
 1. After an OS reinstall or a move, install a current SetupVPS desktop on the replacement computer. The same procedure works within Windows or Linux and in both directions between them. Unlock Secret Service on Linux. Keep the original profile until you have checked the new one.
 2. Transfer the trusted `.setupvps` file. Choose **Restore from file** in the sidebar, even when the list is empty. Select the file, enter its password and click **Verify backup**. Enter the SSH key passphrase separately if prompted. For a password error, check the keyboard layout and file. If the file is damaged or the password is lost, create a fresh backup on the original PC.

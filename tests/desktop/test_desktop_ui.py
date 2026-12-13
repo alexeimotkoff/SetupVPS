@@ -605,8 +605,9 @@ class DesktopUiTests(DesktopUiCase):
         menu = self.open_profile_context(1)
         self.assertIsNotNone(menu)
         self.assertFalse(self.backend.network)
-        connect, remove = menu.actions()
+        connect, backup, remove = menu.actions()
         self.assertEqual(connect.text(), "Подключиться")
+        self.assertEqual(backup.text(), "Создать резервную копию")
         self.assertIn("Удалить", remove.text())
         QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(connect).center())
         self.until(lambda: self.window.job is None and self.window.page.connected)
@@ -620,7 +621,7 @@ class DesktopUiTests(DesktopUiCase):
         self.until(lambda: not self.window.busy)
         menu = self.open_profile_context(1)
         self.assertIsNotNone(menu)
-        connect, remove = menu.actions()
+        connect, _, remove = menu.actions()
         self.assertFalse(connect.isEnabled())
         self.assertFalse(self.backend.network)
         QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(remove).center())
@@ -632,8 +633,27 @@ class DesktopUiTests(DesktopUiCase):
         self.confirm_deletion(dialog)
         self.assertEqual(set(self.backend.states), {"demo"})
 
-    def test_unfinished_profile_has_no_connection_context_menu(self):
-        self.assertIsNone(self.open_profile_context(1))
+    def test_backup_targets_unfinished_row_without_enabling_connect(self):
+        menu = self.open_profile_context(1)
+        self.assertEqual([a.text() for a in menu.actions()], ["Создать резервную копию"])
+        self.assertEqual(self.window.page.state["alias"], "demo")
+        action = menu.actions()[0]
+        action.trigger()
+        first = self.window.active_file_dialog
+        self.assertEqual(first.state["alias"], "paused")
+        action.trigger()
+        self.assertIs(first, self.window.active_file_dialog)
+        menu.close()
+        first.reject()
+        self.assertFalse(self.backend.network)
+
+    def test_stale_menu_does_not_export_replaced_profile(self):
+        menu = self.open_profile_context(0)
+        action = next(a for a in menu.actions() if "резервную" in a.text())
+        self.window.profile_states["demo"] = dict(self.backend.states["demo"], installation="new")
+        action.trigger()
+        self.assertIsNone(self.window.active_file_dialog)
+        menu.close()
         self.assertFalse(self.backend.network)
 
     def confirm_deletion(self, dialog):

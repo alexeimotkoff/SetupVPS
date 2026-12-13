@@ -3,6 +3,8 @@
 import errno
 import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -373,6 +375,42 @@ class BackupUiTests(ProfileCase):
         self.assertNotIn(self.password, dialog.message.text())
         dialog.reject()
 
+    def test_close_during_restore_waits_for_cleanup_and_allows_retry(self):
+        from setupvps.desktop import restore
+
+        self.export()
+        self.window.backend.delete_profile(self.selected, lambda _: None)
+        self.window.reload_profiles()
+        self.wait(lambda: not self.window.busy)
+        dialog = self.click("restoreBackup")
+        dialog.file.setText(str(self.archive))
+        dialog.password.setText(self.password)
+        dialog.submit.click()
+        self.wait(lambda: not self.window.busy)
+        checked = dialog.preview
+        self.assertIsNotNone(checked)
+        written = threading.Event()
+        cancel = dialog.cancel
+        write_new = restore._write_new
+
+        def wait_for_close(*args):
+            write_new(*args)
+            written.set()
+            cancel.wait(5)
+
+        with patch.object(restore, "_write_new", wait_for_close):
+            dialog.submit.click()
+            dialog.submit.click()
+            self.wait(written.is_set)
+            self.window.close()
+            self.wait(lambda: self.window.closed and not self.window.busy)
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(self.statefile.exists())
+        self.assertFalse(self.key.parent.exists())
+        self.assertFalse((self.store / ".demo.restore").exists())
+        restore.restore_profile(self.ssh, self.archive, self.password, checked.digest)
+        self.assertEqual(profiles.read_state(self.statefile)["installation"], self.state["installation"])
+
     def test_verify_connection_duplicate_cancel_switch_and_close(self):
         def blocked(state, cancel, phrase):
             if not cancel.wait(5):
@@ -422,18 +460,87 @@ class BackupUiTests(ProfileCase):
             self.window.new_wizard()
             self.assertIsNone(self.window.active_file_dialog)
 
-    def test_wide_action_labels_wrap_in_a_narrow_window(self):
+    def test_backup_in_header_and_verify_in_credentials_at_narrow_width(self):
         from PySide6.QtWidgets import QPushButton
 
         page = self.window.page
         page.tabs.setCurrentWidget(page.credentials_page)
         self.window.resize(730, 540)
         self.app.processEvents()
-        buttons = [page.findChild(QPushButton, name) for name in ("createBackup", "verifyConnection")]
+        export = page.findChild(QPushButton, "createBackup")
+        verify = page.findChild(QPushButton, "verifyConnection")
+        self.assertTrue(page.credentials_page.isAncestorOf(verify))
+        self.assertFalse(page.tabs.isAncestorOf(export))
         viewport = self.window.scroll.viewport()
-        for action in buttons:
-            action.setFixedWidth(viewport.width() * 3 // 5)
+        export.setFixedWidth(viewport.width() * 3 // 5)
         self.app.processEvents()
-        self.assertGreater(buttons[1].y(), buttons[0].geometry().bottom())
-        for action in [*buttons, page.findChild(QPushButton, "copyReceipt")]:
+        self.assertLess(export.mapTo(page, export.rect().bottomLeft()).y(),
+                        page.tabs.mapTo(page, page.tabs.rect().topLeft()).y())
+        for action in (export, verify, page.findChild(QPushButton, "copyReceipt"),
+                       page.findChild(QPushButton, "serverHealth")):
             self.assertTrue(viewport.rect().contains(action.mapTo(viewport, action.rect().topRight())))
+
+    def test_scaled_backup_dialogs(self):
+        # Qt reads the scale factor before creating QApplication.
+        for factor in ("1", "1.25", "1.5", "2"):
+            with self.subTest(scale=factor):
+                subprocess.run([sys.executable, "-B", "-m", "unittest", "-q",
+                                "tests.test_backup.BackupUiTests.test_dynamic_dialog_rows_do_not_collapse_on_error_and_retry"],
+                               env=dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_SCALE_FACTOR=factor),
+                               check=True, timeout=60)
+
+    def test_dynamic_dialog_rows_do_not_collapse_on_error_and_retry(self):
+        from setupvps.desktop.ui import apply_language
+
+        for language in ("ru", "en"):
+            apply_language(language)
+            for theme in ("light", "dark"):
+                self.window.set_theme(theme)
+                with self.subTest(language=language, theme=theme):
+                    self.check_dialog_geometry()
+        apply_language("ru")
+        font = self.app.font()
+        self.addCleanup(self.app.setFont, self.app.font())
+        font.setPointSize(15)
+        self.app.setFont(font)
+        self.check_dialog_geometry()
+
+    def check_dialog_geometry(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLineEdit, QPushButton, QScrollArea
+
+        for name in ("restoreBackup", "createBackup"):
+            dialog = self.click(name)
+            path = "/very-long-directory" * 20 + "/file.setupvps"
+            dialog.file.setText(path)
+            fields = dialog.file, dialog.password, dialog.phrase
+            browse = dialog.findChild(QPushButton, "browse")
+            for count in (2, 60, 1):
+                dialog.rows.setRowVisible(dialog.phrase, True)
+                dialog.error("An error occurred while checking the profile. " * count + "x" * 100)
+                QTest.qWait(20)
+                for field in fields:
+                    self.assertGreaterEqual(field.height(), field.sizeHint().height())
+                self.assertLess(browse.geometry().bottom(), dialog.password.y())
+                self.assertLess(dialog.password.geometry().bottom(), dialog.phrase.y())
+                self.assertTrue(dialog.message.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse)
+                self.assertGreaterEqual(dialog.message.height(), dialog.message.heightForWidth(dialog.message.width()))
+                self.assertEqual(dialog.file.toolTip(), path)
+                self.assertEqual(dialog.phrase.echoMode(), QLineEdit.EchoMode.Password)
+                for button in (dialog.submit, dialog.findChild(QPushButton, "cancel"), browse,
+                               *getattr(dialog, "options", {}).values()):
+                    self.assertGreaterEqual(button.width(), button.sizeHint().width(), button.text())
+                    self.assertGreaterEqual(button.height(), button.sizeHint().height(), button.text())
+                    if button.parentWidget() is dialog:
+                        self.assertTrue(dialog.rect().contains(button.geometry()), button.text())
+                self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0,
+                                 (name, dialog.scroll.viewport().size(), dialog.content.minimumSize(),
+                                  dialog.rows.minimumSize(), dialog.message.minimumSizeHint()))
+                if count == 60:
+                    self.assertGreater(dialog.findChild(QScrollArea).verticalScrollBar().maximum(), 0)
+                self.assertTrue(dialog.screen().availableGeometry().contains(dialog.frameGeometry()))
+                dialog.message.hide()
+                dialog.rows.setRowVisible(dialog.phrase, False)
+                self.app.processEvents()
+            dialog.reject()

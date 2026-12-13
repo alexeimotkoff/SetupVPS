@@ -4,37 +4,107 @@ import threading
 from datetime import date
 from pathlib import Path, PureWindowsPath
 
-from PySide6.QtWidgets import QCheckBox, QFileDialog, QHBoxLayout, QProgressBar, QPushButton, QWidget
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtWidgets import (
+    QBoxLayout, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
+)
 
 from . import archive as backup
 from ..server.setup_i18n import tr
-from .forms import FormDialog, button, fields, label, line, panel_access_title
+from .forms import FormDialog, button, fields, label, line, panel_access_title, wrap_name
 
 
 def create_title():
     return tr("Создать резервную копию", "Create backup")
 
 
+def _fit_caption(control, width):
+    title = control.text().replace("\n", " ")
+    control.setText(title)
+    if control.sizeHint().width() > width:
+        control.setText(title.replace(" ", "\n", 1))
+        if control.sizeHint().width() > width:
+            control.setText(title.replace(" ", "\n"))
+
+
 class TaskDialog(FormDialog):
     def __init__(self, owner, title):
         super().__init__(owner, title)
+        self.setMinimumWidth(0)
+        # Keep the title and actions in reach even when the form must scroll.
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        inner = QWidget()
+        inner.setObjectName("scrollBody")
+        self.content = QVBoxLayout(inner)
+        self.content.setContentsMargins(0, 0, 0, 0)
+        self.content.setSpacing(self.body.spacing())
+        self.scroll.setWidget(inner)
+        self.body.addWidget(self.scroll, 1)
         self.cancel = threading.Event()
         self.inputs = QWidget()
         self.rows = fields()
         self.rows.setContentsMargins(0, 0, 0, 0)
         self.inputs.setLayout(self.rows)
-        self.body.addWidget(self.inputs)
+        self.content.addWidget(self.inputs)
         self.phrase = line(secret=True)
         self.rows.addRow(tr("Фраза SSH-ключа", "SSH key passphrase"), self.phrase)
         self.rows.setRowVisible(self.phrase, False)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
-        self.body.addWidget(self.progress)
+        self.content.addWidget(self.progress)
         self.message = label("", "error")
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                             Qt.TextInteractionFlag.TextSelectableByKeyboard)
         self.message.hide()
-        self.body.addWidget(self.message)
+        self.content.addWidget(self.message)
         self.finished.connect(self.clear_secrets)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and self.isVisible():
+            self.fit()
+
+    def fit(self):
+        screen = self.screen().availableGeometry().adjusted(12, 12, -12, -12)
+        screen.setHeight(screen.height() - max(0, self.frameGeometry().height() - self.height()))
+        width = min(screen.width(), max(520, self.fontMetrics().averageCharWidth() * 74))
+        if width < 420 or screen.height() < 360:
+            self.body.setContentsMargins(8, 8, 8, 8)
+            self.body.setSpacing(6)
+            self.scroll.setMinimumHeight(self.fontMetrics().height() + 14)
+        margins = self.body.contentsMargins()
+        space = width - margins.left() - margins.right()
+        available = space - self.scroll.verticalScrollBar().sizeHint().width() - 2 * self.scroll.frameWidth()
+        for caption in self.scroll.widget().findChildren(QLabel):
+            if not caption.wordWrap():
+                _fit_caption(caption, available)
+            elif caption.minimumSizeHint().width() > available:
+                caption.setText(wrap_name(caption.text()))
+        for option in self.inputs.findChildren(QCheckBox):
+            _fit_caption(option, available)
+        # A form with a nested file row can compress Browse before wrapping.
+        self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        if self.rows.sizeHint().width() > available:
+            self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        _fit_caption(self.submit, space)
+        self.submit.setMinimumHeight(self.submit.sizeHint().height())
+        self.button_row.setDirection(QBoxLayout.Direction.LeftToRight)
+        if self.button_row.minimumSize().width() > space:
+            self.button_row.setDirection(QBoxLayout.Direction.TopToBottom)
+        self.setMinimumWidth(min(width, self.button_row.minimumSize().width() + margins.left() + margins.right()))
+        height = self.content.totalHeightForWidth(space)
+        fixed = self.body.minimumSize().height() - (self.scroll.minimumHeight() or self.scroll.minimumSizeHint().height())
+        self.resize(width, min(screen.height(), fixed + height))
+        frame = self.frameGeometry()
+        self.move(max(screen.left(), min(frame.left(), screen.right() - frame.width() + 1)),
+                  max(screen.top(), min(frame.top(), screen.bottom() - frame.height() + 1)))
 
     def clear_secrets(self):
         self.cancel.set()
@@ -43,6 +113,9 @@ class TaskDialog(FormDialog):
     def error(self, text):
         self.message.setText(text)
         self.message.show()
+        self.fit()
+        # A newly shown row may not have its final position until layout runs.
+        QTimer.singleShot(0, self, lambda: self.scroll.verticalScrollBar().setValue(self.message.y()))
 
     def start(self, work, success):
         owner = self.parent()
@@ -52,6 +125,7 @@ class TaskDialog(FormDialog):
         self.inputs.setEnabled(False)
         self.submit.setEnabled(False)
         self.progress.show()
+        self.fit()
 
         def done(value=None, error=None):
             if self.cancel.is_set():
@@ -78,7 +152,9 @@ class FileDialog(TaskDialog):
         super().__init__(owner, title)
         self.file = line()
         self.file.setReadOnly(True)
+        self.file.textChanged.connect(self.file.setToolTip)
         browse = QHBoxLayout()
+        browse.setSpacing(6)
         browse.addWidget(self.file)
         browse.addWidget(button(tr("Выбрать…", "Browse…"), "browse", self.browse))
         self.rows.insertRow(0, tr("Файл", "File"), browse)
@@ -105,14 +181,14 @@ class ExportDialog(FileDialog):
     def __init__(self, owner, state):
         super().__init__(owner, create_title())
         self.state = state
-        self.body.insertWidget(1, label(tr(
-            "Файл содержит конфиденциальные данные профиля {} и доступа к VPS. "
+        self.content.insertWidget(0, label(tr(
+            "Копия содержит профиль {} и данные доступа. Файлы VPS, клиенты и базы данных в неё не входят. "
             "Храните пароль отдельно. Забытый пароль восстановить невозможно. "
             "После смены данных для входа создайте новую копию.",
-            "The file contains sensitive profile and VPS access details for {}. "
+            "This backup contains the {} profile and access details. VPS files, clients and databases are excluded. "
             "Store the password separately. A forgotten password cannot be recovered. "
             "Create a new backup after changing credentials.",
-        ).format(state["alias"])))
+        ).format(wrap_name(state["alias"]))))
         self.file.setPlaceholderText(tr("Выберите место сохранения", "Choose where to save"))
         self.password.setPlaceholderText(tr("От 12 символов", "At least 12 characters"))
         self.repeat = line(secret=True)
@@ -136,10 +212,9 @@ class ExportDialog(FileDialog):
                       "Transfer any provider key separately to resume setup.")
         else:
             hint = shared_key_hint()
-        self.body.addWidget(label(hint, "hint"))
-        self.add_buttons(create_title(), self.save)
+        self.content.addWidget(label(hint, "hint"))
+        self.button_row = self.add_buttons(create_title(), self.save)
         self.finished.connect(self.repeat.clear)
-        self.resize(520, self.body.totalHeightForWidth(520) + 10)
 
     def browse(self):
         alias = self.state["alias"]
@@ -186,16 +261,15 @@ class RestoreDialog(FileDialog):
         super().__init__(owner, restore_title())
         self.file.setPlaceholderText(tr("Выберите копию .setupvps", "Choose a .setupvps backup"))
         self.info = label(tr(
-            "Выберите доверенную копию. Проверка работает без интернета и не устанавливает профиль. "
-            "После проверки можно закрыть окно или продолжить восстановление.",
-            "Choose a trusted backup. Verification runs offline without installing the profile. "
-            "After the check, close this window or continue to restore.",
+            "Проверка доверенной копии выполняется без сети. Профиль появится только после подтверждения. "
+            "Для отдельной проверки доступа к VPS нажмите «Проверить подключение» после восстановления.",
+            "Verify a trusted backup offline. The profile is installed only after confirmation. "
+            "After restoring, select Verify connection to check VPS access separately.",
         ), "hint")
-        self.body.insertWidget(1, self.info)
+        self.content.insertWidget(0, self.info)
         self.preview = None
-        self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
+        self.button_row = self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
         self.initial = self.info.text(), self.submit.text()
-        self.resize(520, self.body.totalHeightForWidth(520) + 10)
 
     def error(self, text):
         if self.preview:
@@ -253,7 +327,7 @@ class RestoreDialog(FileDialog):
         self.preview = result
         self.inputs.hide()
         apps = ", ".join(["SSH", *(APPLICATIONS[app].name for app in result.apps)])
-        text = tr("Резервная копия исправна.", "Backup verified.") + f"  {result.alias}  ·  {apps}\n"
+        text = tr("Резервная копия исправна.", "Backup verified.") + f"  {wrap_name(result.alias)}  ·  {apps}\n"
         text += tr("Конфликтов нет. При восстановлении потребуется доступ к хранилищу паролей этого ПК. "
                    "VPS останется без изменений.",
                    "No local conflicts. Restore needs access to this account’s credential store. "
@@ -266,7 +340,7 @@ class RestoreDialog(FileDialog):
                        "\nKeep any original keys and passphrases omitted from the backup.")
         self.info.setText(text)
         self.submit.setText(tr("Восстановить", "Restore"))
-        self.resize(self.width(), self.body.totalHeightForWidth(self.width()) + 10)
+        self.fit()
 
 
 class ConnectionDialog(TaskDialog):
@@ -274,24 +348,23 @@ class ConnectionDialog(TaskDialog):
         super().__init__(owner, tr("Проверить подключение", "Verify connection"))
         self.state = state
         self.info = label("")
-        self.body.insertWidget(1, self.info)
-        self.body.addWidget(label(tr(
+        self.content.insertWidget(0, self.info)
+        self.content.addWidget(label(tr(
             "Пароли root и пользователя ОС не проверяются. Они могут быть устаревшими.",
             "Root and OS user passwords are not checked and may be out of date.",
         ), "hint"))
-        self.add_buttons(tr("Повторить", "Retry"), self.check)
-        self.resize(500, self.body.totalHeightForWidth(500) + 10)
+        self.button_row = self.add_buttons(tr("Повторить", "Retry"), self.check)
 
     def check(self):
         owner = self.parent()
         verify, state, cancel = owner.backend.verify_connection, self.state, self.cancel
         phrase = self.phrase.text()
         self.phrase.clear()
-        self.info.setText(tr("Проверка доступа к {} по SSH…", "Checking SSH access to {}…").format(state["alias"]))
+        self.info.setText(tr("Проверка доступа к {} по SSH…", "Checking SSH access to {}…").format(wrap_name(state["alias"])))
         self.start(lambda _: verify(state, cancel, phrase), self.result_ready)
 
     def error(self, text):
-        self.info.setText(self.state["alias"])
+        self.info.setText(wrap_name(self.state["alias"]))
         super().error(text)
 
     def result_ready(self, result):
@@ -316,5 +389,5 @@ class ConnectionDialog(TaskDialog):
                         if result == "rejected" else
                         tr("\nПуть к 3x-ui не подтверждён.", "\nCould not verify the 3x-ui path."))
             details += tr(" Выберите «{}».", " Select “{}”.").format(panel_access_title())
-        self.info.setText(self.state["alias"] + "\n" + details)
-        self.resize(self.width(), self.body.totalHeightForWidth(self.width()) + 10)
+        self.info.setText(wrap_name(self.state["alias"]) + "\n" + details)
+        self.fit()

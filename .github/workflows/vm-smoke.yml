@@ -29,6 +29,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel'
+        with:
+          ref: 344601aa26de73047a2a0b69234059f2883ff9af
+          path: pre-fix
+          persist-credentials: false
       - name: Prepare disposable KVM runner
         run: |
           sudo apt-get update -qq
@@ -36,6 +42,12 @@ jobs:
             libnss-wrapper openssh-client python3-cryptography python3-bcrypt gnome-keyring libsecret-tools dbus-daemon
           test -c /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
+      - name: Prepare the desktop recovery drill
+        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel'
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-venv libegl1 libgl1 libxkbcommon0
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/desktop"
+          "$RUNNER_TEMP/desktop/bin/python" -m pip install -r requirements-desktop.txt
       - name: Check cancellation cleanup with a live guest
         if: matrix.guest == 'debian' && matrix.scenario == 'ssh'
         run: |
@@ -51,5 +63,9 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/guests"
           # KVM may have recreated its device node since the cancellation test.
           sudo setfacl -m "u:$USER:rw" /dev/kvm
-          /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }}
+          if [ -d pre-fix ]; then
+            "$RUNNER_TEMP/desktop/bin/python" -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }} --desktop-baseline pre-fix
+          else
+            /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }}
+          fi
           test -z "$(ls -A "$TMPDIR")"
