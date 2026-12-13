@@ -107,6 +107,76 @@ def _connection_check(state):
             + "; then echo SETUPVPS-SPEEDTEST verified; else echo SETUPVPS-SPEEDTEST missing; fi; }")
 
 
+# Runs unprivileged, after checking the pinned login and installation. Only
+# credentials on the SSH pipe can reach the login endpoint, never a local listener.
+_LOGIN_READ = b"""
+try:
+    verify_login(*json.loads(sys.stdin.buffer.readline()))
+except PanelRejected:
+    print("rejected")
+except (ValueError, OSError, http.client.HTTPException):
+    print("unavailable")
+else:
+    print("panel")
+"""
+
+
+def _probe_access(ssh, env, state, cancel):
+    from .archive import BackupError, check_cancel
+
+    panel = applications.PANEL_APP in applications.installed_apps(state)
+    path = state.get("panel_path")
+    command = "/usr/bin/id -un && /bin/cat /etc/setup-vps-install-id"
+    if panel and path:
+        path = installer.normalize_panel_path(path)
+        ports = state["ports"]
+        target = f"127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']}"
+        ssh[-1:-1] = ["-o", "ExitOnForwardFailure=yes", "-L", target]
+        loader = ("import sys; r=sys.stdin.buffer; "
+                  "exec(compile(r.read(int(r.readline())), 'login', 'exec'), {'__name__':'diagnostic'})")
+        command += " && exec " + shlex.join(["/usr/bin/python3", "-IuB", "-c", loader])
+    check_cancel(cancel)
+    with subprocess.Popen([*ssh, command], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, creationflags=openssh.NO_WINDOW) as proc, \
+            openssh.ssh_deadline(proc, 40, cancel_event=cancel):
+        username = proc.stdout.readline(128).strip()
+        if not username:
+            errors = proc.stderr.read(8192).lower()
+            if b"host key" in errors or b"identification has changed" in errors:
+                raise BackupError(tr("Ключ SSH-сервера не подтверждён. Сверьте его у провайдера.",
+                                     "SSH host key not verified. Check it with your provider."))
+            if b"permission denied" in errors:
+                raise BackupError(tr("Сервер отклонил SSH-ключ.", "The server rejected the SSH key."))
+            if b"forward" in errors or b"address already in use" in errors:
+                raise BackupError(tr("Освободите локальный порт туннеля.", "Free the local tunnel port."))
+            raise ConnectionError
+        if (username != state["username"].encode() or
+                proc.stdout.readline(128).strip() != state["installation"].encode()):
+            raise BackupError(tr("Вход по SSH выполнен, но пользователь или UUID установки не совпадает.",
+                                 "SSH login succeeded but the user or installation UUID does not match."))
+        if not panel or not path:
+            if proc.wait() != 0:
+                raise ConnectionError
+            return "path" if panel else "ssh"
+        check_cancel(cancel)
+        try:
+            check_panel_token(ports["local"], path)
+        except ValueError:
+            return "path"
+        except OSError:
+            if proc.poll() is not None:
+                raise ConnectionError from None
+            return "unavailable"
+        check_cancel(cancel)
+        source = (server.DIRECTORY / "panel_api.py").read_bytes()
+        proc.stdin.write(installer.wire_script(source + _LOGIN_READ))
+        passwords.send(proc, [ports["panel"], path, state["username"], installer.panel_password(state)])
+        result = proc.stdout.readline(64).strip()
+        if proc.wait() or result not in (b"panel", b"rejected", b"unavailable"):
+            raise ConnectionError
+        return result.decode()
+
+
 class _RootAccessFailed(ValueError):
     """The pinned SSH user was verified but su did not reach the installation."""
 
@@ -797,6 +867,55 @@ class DesktopBackend:
             subprocess.Popen(["x-terminal-emulator", "-e", *ssh], start_new_session=True)
         else:
             subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+    def verify_connection(self, selected, cancel, phrase=""):
+        """Always use the saved key file, never an agent, control socket or management session."""
+        from . import archive
+        from .install import _askpass
+
+        alias = selected["alias"]
+        try:
+            archive.check_cancel(cancel)
+            with profiles.alias_lock(self.store, alias):
+                state = self._configured(alias, expected_installation=selected["installation"])
+                archive.require(state == selected)
+                profiles.validate_username(state["username"])
+                archive.require(str(uuid.UUID(state["installation"])) == state["installation"])
+                for port in state["ports"].values():
+                    archive.require(type(port) is int and 1 <= port <= 65535)
+                key, pin = self._identity(state)
+                archive._pins(pin, state)
+                phrase = phrase or state.get("desktop", {}).get("key_passphrase", "")
+                _, protected = archive.key_files(self.sshdir, key.relative_to(self.sshdir), state, phrase)
+                host = profiles.normalize_ip(state["host"])
+                ssh = openssh.pinned_connection(host, key, pin, state, forwarding=True)
+                ssh[1:1] = profiles.ssh_options(("IdentityAgent=none", "AddKeysToAgent=no", "ControlMaster=no",
+                                                 "CertificateFile=none", "PasswordAuthentication=no",
+                                                 "KbdInteractiveAuthentication=no", "NumberOfPasswordPrompts=1"))
+                auth = contextlib.nullcontext(None)
+                if protected:
+                    ssh[ssh.index("BatchMode=yes")] = "BatchMode=no"
+                    auth = _askpass("key", key, phrase)
+                with auth as env:
+                    result = _probe_access(ssh, env, state, cancel)
+                archive.check_cancel(cancel)
+                archive.require(self.profile(alias) == selected)
+                return result
+        except archive.BackupError:
+            raise
+        except TimeoutError:
+            archive.check_cancel(cancel)
+            raise archive.BackupError(tr("Время проверки истекло.", "Verification timed out.")) from None
+        except (OSError, subprocess.SubprocessError):
+            raise archive.BackupError(tr(
+                "SSH недоступен или соединение прервано. Проверьте сеть и повторите позже.",
+                "SSH is unavailable or the connection was interrupted. Check the network and retry later.",
+            )) from None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise archive.BackupError(tr(
+                "Проверьте локальный профиль, исходный SSH-ключ и сохранённую идентичность сервера.",
+                "Check the local profile, original SSH key and saved host identity.",
+            )) from None
 
     def server_health(self, selected, cancel):
         alias, installation = selected["alias"], selected["installation"]

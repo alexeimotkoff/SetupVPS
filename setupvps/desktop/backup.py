@@ -4,18 +4,18 @@ import threading
 from datetime import date
 from pathlib import Path, PureWindowsPath
 
-from PySide6.QtWidgets import QCheckBox, QFileDialog, QHBoxLayout, QProgressBar, QWidget
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QHBoxLayout, QProgressBar, QPushButton, QWidget
 
 from . import archive as backup
 from ..server.setup_i18n import tr
-from .forms import FormDialog, button, fields, label, line
+from .forms import FormDialog, button, fields, label, line, panel_access_title
 
 
 def create_title():
     return tr("Создать резервную копию", "Create backup")
 
 
-class FileDialog(FormDialog):
+class TaskDialog(FormDialog):
     def __init__(self, owner, title):
         super().__init__(owner, title)
         self.cancel = threading.Event()
@@ -24,14 +24,6 @@ class FileDialog(FormDialog):
         self.rows.setContentsMargins(0, 0, 0, 0)
         self.inputs.setLayout(self.rows)
         self.body.addWidget(self.inputs)
-        self.file = line()
-        self.file.setReadOnly(True)
-        browse = QHBoxLayout()
-        browse.addWidget(self.file)
-        browse.addWidget(button(tr("Выбрать…", "Browse…"), "browse", self.browse))
-        self.rows.addRow(tr("Файл", "File"), browse)
-        self.password = line(secret=True)
-        self.rows.addRow(tr("Пароль копии", "Backup password"), self.password)
         self.phrase = line(secret=True)
         self.rows.addRow(tr("Фраза SSH-ключа", "SSH key passphrase"), self.phrase)
         self.rows.setRowVisible(self.phrase, False)
@@ -44,23 +36,8 @@ class FileDialog(FormDialog):
         self.body.addWidget(self.message)
         self.finished.connect(self.clear_secrets)
 
-    def choose(self, filename=None):
-        picker = QFileDialog(self, self.windowTitle())
-        picker.setNameFilter("SetupVPS (*.setupvps)")
-        picker.setDefaultSuffix("setupvps")
-        if filename:
-            picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
-            picker.selectFile(filename)
-        else:
-            picker.setFileMode(QFileDialog.FileMode.ExistingFile)
-        if picker.exec():
-            self.file.setText(picker.selectedFiles()[0])
-            self.password.setFocus()
-        picker.deleteLater()
-
     def clear_secrets(self):
         self.cancel.set()
-        self.password.clear()
         self.phrase.clear()
 
     def error(self, text):
@@ -94,6 +71,34 @@ class FileDialog(FormDialog):
                           "Operation failed. Check the file and permissions."))
 
         owner.run_task("", work, done, lambda error: done(error=error))
+
+
+class FileDialog(TaskDialog):
+    def __init__(self, owner, title):
+        super().__init__(owner, title)
+        self.file = line()
+        self.file.setReadOnly(True)
+        browse = QHBoxLayout()
+        browse.addWidget(self.file)
+        browse.addWidget(button(tr("Выбрать…", "Browse…"), "browse", self.browse))
+        self.rows.insertRow(0, tr("Файл", "File"), browse)
+        self.password = line(secret=True)
+        self.rows.insertRow(1, tr("Пароль копии", "Backup password"), self.password)
+        self.finished.connect(self.password.clear)
+
+    def choose(self, filename=None):
+        picker = QFileDialog(self, self.windowTitle())
+        picker.setNameFilter("SetupVPS (*.setupvps)")
+        picker.setDefaultSuffix("setupvps")
+        if filename:
+            picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+            picker.selectFile(filename)
+        else:
+            picker.setFileMode(QFileDialog.FileMode.ExistingFile)
+        if picker.exec():
+            self.file.setText(picker.selectedFiles()[0])
+            self.password.setFocus()
+        picker.deleteLater()
 
 
 class ExportDialog(FileDialog):
@@ -181,14 +186,14 @@ class RestoreDialog(FileDialog):
         super().__init__(owner, restore_title())
         self.file.setPlaceholderText(tr("Выберите копию .setupvps", "Choose a .setupvps backup"))
         self.info = label(tr(
-            "Откройте доверенную копию. Сначала проверьте профиль и возможные конфликты. "
-            "Для восстановления подключение к VPS не требуется.",
-            "Choose a trusted backup. Review the profile and local conflicts before restoring. "
-            "The VPS can stay offline.",
+            "Выберите доверенную копию. Проверка работает без интернета и не устанавливает профиль. "
+            "После проверки можно закрыть окно или продолжить восстановление.",
+            "Choose a trusted backup. Verification runs offline without installing the profile. "
+            "After the check, close this window or continue to restore.",
         ), "hint")
         self.body.insertWidget(1, self.info)
         self.preview = None
-        self.add_buttons(tr("Открыть копию", "Open backup"), self.proceed)
+        self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
         self.initial = self.info.text(), self.submit.text()
         self.resize(520, self.body.totalHeightForWidth(520) + 10)
 
@@ -223,7 +228,17 @@ class RestoreDialog(FileDialog):
             self.accept()
             message = tr("Профиль восстановлен на этом ПК. Подключение к VPS ещё не проверено.",
                          "Profile restored on this computer. VPS access has not been checked yet.")
-            owner.reload_profiles(preferred=alias, after=lambda: owner.notice(message), offline=True)
+
+            def show_profile():
+                page = owner.page
+                if getattr(page, "state", {}).get("alias") != alias:
+                    return
+                page.tabs.setCurrentWidget(page.credentials_page)
+                offer = page.ready and "password_change" not in page.state
+                owner.notice(message + (tr(" Выберите «Проверить подключение».",
+                                           " Select Verify connection.") if offer else ""))
+
+            owner.reload_profiles(preferred=alias, after=show_profile, offline=True)
 
         self.start(lambda _: restore.restore_profile(sshdir, path, password, expected, phrase=phrase,
                                                      cancel=cancel), restored)
@@ -232,14 +247,17 @@ class RestoreDialog(FileDialog):
         from ..applications import APPLICATIONS
 
         if result.conflict:
-            self.error(result.conflict)
+            self.error(tr("Целостность файла подтверждена. Восстановление на этом ПК заблокировано. ",
+                          "File integrity verified. Restore is blocked on this computer. ") + result.conflict)
             return
         self.preview = result
         self.inputs.hide()
         apps = ", ".join(["SSH", *(APPLICATIONS[app].name for app in result.apps)])
-        text = f"{result.alias}  ·  {apps}\n"
-        text += tr("Профиль будет защищён учётной записью этого ПК. VPS останется без изменений.",
-                   "This account will protect the restored profile. The VPS will remain unchanged.")
+        text = tr("Резервная копия исправна.", "Backup verified.") + f"  {result.alias}  ·  {apps}\n"
+        text += tr("Конфликтов нет. При восстановлении потребуется доступ к хранилищу паролей этого ПК. "
+                   "VPS останется без изменений.",
+                   "No local conflicts. Restore needs access to this account’s credential store. "
+                   "The VPS will remain unchanged.")
         if result.pending:
             text += tr("\nЕсть незавершённые операции. Продолжите их отдельно.",
                        "\nPending operations will remain pending until you resume them.")
@@ -248,4 +266,51 @@ class RestoreDialog(FileDialog):
                        "\nKeep any original keys and passphrases omitted from the backup.")
         self.info.setText(text)
         self.submit.setText(tr("Восстановить", "Restore"))
+        self.resize(self.width(), self.body.totalHeightForWidth(self.width()) + 10)
+
+
+class ConnectionDialog(TaskDialog):
+    def __init__(self, owner, state):
+        super().__init__(owner, tr("Проверить подключение", "Verify connection"))
+        self.state = state
+        self.info = label("")
+        self.body.insertWidget(1, self.info)
+        self.body.addWidget(label(tr(
+            "Пароли root и пользователя ОС не проверяются. Они могут быть устаревшими.",
+            "Root and OS user passwords are not checked and may be out of date.",
+        ), "hint"))
+        self.add_buttons(tr("Повторить", "Retry"), self.check)
+        self.resize(500, self.body.totalHeightForWidth(500) + 10)
+
+    def check(self):
+        owner = self.parent()
+        verify, state, cancel = owner.backend.verify_connection, self.state, self.cancel
+        phrase = self.phrase.text()
+        self.phrase.clear()
+        self.info.setText(tr("Проверка доступа к {} по SSH…", "Checking SSH access to {}…").format(state["alias"]))
+        self.start(lambda _: verify(state, cancel, phrase), self.result_ready)
+
+    def error(self, text):
+        self.info.setText(self.state["alias"])
+        super().error(text)
+
+    def result_ready(self, result):
+        self.inputs.hide()
+        self.submit.hide()
+        self.findChild(QPushButton, "cancel").setText(tr("Закрыть", "Close"))
+        details = tr("SSH-ключ, идентичность сервера, пользователь и UUID установки подтверждены.",
+                     "SSH key, host identity, OS user and installation UUID verified.")
+        if result == "panel":
+            details += tr("\nТуннель работает. Вход в 3x-ui подтверждён.",
+                          "\nThe tunnel works. 3x-ui login verified.")
+        elif result == "unavailable":
+            details += tr("\nДоступ к 3x-ui не подтверждён. Повторите проверку позже.",
+                          "\nCould not verify 3x-ui access. Try again later.")
+        elif result in ("rejected", "path"):
+            details += (tr("\n3x-ui отклонила вход. Пароль мог измениться.",
+                           "\n3x-ui rejected the login. The password may have changed.")
+                        if result == "rejected" else
+                        tr("\nПуть к 3x-ui не подтверждён.", "\nCould not verify the 3x-ui path."))
+            details += tr(" Выберите «{}».", " Select “{}”.").format(panel_access_title())
+        self.info.setText(self.state["alias"] + "\n" + details)
         self.resize(self.width(), self.body.totalHeightForWidth(self.width()) + 10)

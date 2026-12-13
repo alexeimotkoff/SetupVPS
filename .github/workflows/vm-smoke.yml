@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils cloud-image-utils \
-            libnss-wrapper openssh-client python3-cryptography gnome-keyring libsecret-tools dbus-daemon
+            libnss-wrapper openssh-client python3-cryptography python3-bcrypt gnome-keyring libsecret-tools dbus-daemon
           test -c /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
       - name: Check cancellation cleanup with a live guest
