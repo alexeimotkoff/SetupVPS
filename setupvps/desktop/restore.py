@@ -130,12 +130,16 @@ def _shared(sshdir, alias, state, phrase):
     try:
         relative = profiles.identity_relative(alias, state, sshdir=sshdir)
         archive.key_files(sshdir, relative, state, state.get("desktop", {}).get("key_passphrase") or phrase)
-        return relative
+        info = (sshdir / relative).stat()
     except archive.PassphraseRequired:
         raise
     except (OSError, ValueError):
         raise BackupError(tr("Для проверки перенесите исходный общий ключ и его .pub в ~/.ssh.",
                              "Transfer the original shared key and its .pub file to ~/.ssh for verification.")) from None
+    if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise BackupError(tr("Общий закрытый ключ должен принадлежать вам и быть доступен только вам.",
+                             "The shared private key must belong to you and be accessible only to you."))
+    return relative
 
 
 def _config_bytes(path):

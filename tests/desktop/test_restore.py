@@ -103,6 +103,14 @@ class RestoreTests(ProfileCase):
         profiles.atomic(key, (self.ssh / "existing").read_bytes())
         result = self.preview()
         self.assertFalse(result.conflict)
+        if os.name != "nt":
+            key.chmod(0o644)
+            self.assertTrue(self.preview().conflict)
+            with self.assertRaises(archive.BackupError):
+                self.apply(result)
+            self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o644)
+            self.assertFalse(self.active.exists())
+            key.chmod(0o600)
         self.apply(result)
         self.assertIn("IdentityFile ~/.ssh/shared", self.config.read_text())
         self.assertEqual(key.read_bytes(), (self.ssh / "existing").read_bytes())
