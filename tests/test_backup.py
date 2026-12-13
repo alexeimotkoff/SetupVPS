@@ -395,6 +395,15 @@ class BackupUiTests(ProfileCase):
             self.wait(lambda: self.window.closed)
             self.assertTrue(verify.call_args.args[1].is_set())
 
+    def test_unrecognized_diagnostic_result_cannot_confirm_ssh(self):
+        with patch.object(self.window.backend, "verify_connection", return_value=None):
+            dialog = self.click("verifyConnection")
+            self.wait(lambda: not self.window.busy)
+            self.assertTrue(dialog.message.isVisible())
+            self.assertTrue(dialog.submit.isEnabled())
+            self.assertEqual(dialog.info.text(), self.selected["alias"])
+            dialog.reject()
+
     def test_verify_passphrase_retry_and_profile_switch(self):
         from setupvps.desktop import archive
         from setupvps.desktop.forms import panel_access_title

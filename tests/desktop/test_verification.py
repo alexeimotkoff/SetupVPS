@@ -1,6 +1,7 @@
 """Verify local backups and exercise the diagnostic SSH protocol without a network."""
 
 import hashlib
+import http.client
 import os
 import subprocess
 import sys
@@ -31,6 +32,14 @@ if mode in ('user', 'uuid', 'ssh'):
     sys.exit(0)
 reader = sys.stdin.buffer
 source = reader.read(int(reader.readline()))
+if b'verify_login(*json.loads' not in source:
+    if mode == 'lost':
+        sys.exit(255)
+    if mode == 'silent':
+        sys.exit(0)
+    assert source == b"print('alive')"
+    print('alive')
+    sys.exit(0)
 assert b'verify_login(*json.loads' in source
 port, path, user, password = json.loads(reader.readline())
 assert (port, path, user) == (31234, '/changed/', 'operator')
@@ -123,6 +132,37 @@ class VerificationTests(ProfileCase):
             self.verify("lost")
         with self.assertRaisesRegex(archive.BackupError, "UUID"):
             self.verify("uuid")
+
+    def test_tunnel_error_must_not_hide_lost_ssh_or_send_a_password(self):
+        self.panel()
+        self.save()
+        with patch("setupvps.desktop.passwords.send", side_effect=AssertionError):
+            for mode in ("silent", "lost"):
+                for error in (ValueError, ConnectionRefusedError):
+                    with self.subTest(mode=mode, cause=error), self.assertRaisesRegex(archive.BackupError, "interrupted"):
+                        self.verify(mode, error)
+
+    def test_disconnected_http_peer_is_not_a_changed_path(self):
+        self.panel()
+        self.save()
+
+        def disconnected(*args):
+            raise ValueError from http.client.RemoteDisconnected()
+
+        with patch("setupvps.desktop.passwords.send", side_effect=AssertionError):
+            self.assertEqual(self.verify("panel", disconnected), "unavailable")
+
+    @unittest.skipIf(os.name == "nt", "POSIX symbolic links")
+    def test_redirected_lock_blocks_verification(self):
+        self.save()
+        other = self.root / "unrelated"
+        other.write_bytes(b"untouched")
+        profiles.alias_lock_path(self.store, "demo").symlink_to(other)
+        with patch("setupvps.desktop.backend._probe_access", return_value="ssh") as probe, \
+                self.assertRaises(archive.BackupError):
+            self.backend.verify_connection(self.selected, self.cancel)
+        probe.assert_not_called()
+        self.assertEqual(other.read_bytes(), b"untouched")
 
     def test_cancel_during_ssh_kills_peer_and_keeps_profile(self):
         self.save()

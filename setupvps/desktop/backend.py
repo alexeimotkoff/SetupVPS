@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import re
@@ -159,15 +160,22 @@ def _probe_access(ssh, env, state, cancel):
                 raise ConnectionError
             return "path" if panel else "ssh"
         check_cancel(cancel)
+        problem = None
         try:
             check_panel_token(ports["local"], path)
-        except ValueError:
-            return "path"
+        except ValueError as error:
+            problem = "unavailable" if isinstance(error.__cause__, http.client.HTTPException) else "path"
         except OSError:
-            if proc.poll() is not None:
-                raise ConnectionError from None
-            return "unavailable"
+            problem = "unavailable"
         check_cancel(cancel)
+        if problem:
+            # A broken tunnel can mean the entire SSH connection was lost.
+            # Require a fresh reply from the same session without sending credentials.
+            proc.stdin.write(installer.wire_script(b"print('alive')"))
+            proc.stdin.flush()
+            if proc.stdout.readline(64).strip() != b"alive" or proc.wait():
+                raise ConnectionError
+            return problem
         source = (server.DIRECTORY / "panel_api.py").read_bytes()
         proc.stdin.write(installer.wire_script(source + _LOGIN_READ))
         passwords.send(proc, [ports["panel"], path, state["username"], installer.panel_password(state)])
@@ -873,9 +881,12 @@ class DesktopBackend:
         from . import archive
         from .install import _askpass
 
-        alias = selected["alias"]
         try:
             archive.check_cancel(cancel)
+            alias = selected["alias"]
+            archive.require(profiles.SAFE_ALIAS.fullmatch(alias))
+            for path in (self.sshdir, self.store, profiles.alias_lock_path(self.store, alias)):
+                profiles.plain_path(path)
             with profiles.alias_lock(self.store, alias):
                 state = self._configured(alias, expected_installation=selected["installation"])
                 archive.require(state == selected)

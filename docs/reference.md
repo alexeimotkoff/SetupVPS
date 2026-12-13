@@ -134,7 +134,7 @@ A legacy profile without an instance key directory needs the original pair in `~
 For a completed installation, use **Login details → Verify connection**. First resolve any pending password change separately. Close other tunnels on the saved port. This optional diagnostic starts fresh SSH with the saved key, verifies the host key, OS username and installation UUID and, for 3x-ui, tests the tunnel and a fresh panel login. Normal SSH and panel access logs or a short-lived login session may be created. The diagnostic does not update tools or change server settings.
 
 - If the host key or installation differs, stop and check the identity with the provider. Keep the original pins and keys.
-- If SSH or 3x-ui is unavailable, keep the profile and retry later. A network failure says nothing about file integrity.
+- If SSH or 3x-ui is unavailable, keep the profile and retry later. A network failure says nothing about file integrity. When the tunnel check fails, SetupVPS requires a fresh reply from the same SSH session before confirming SSH access. It sends no panel password in this case.
 - After a panel rejection or a path change, use [Update 3x-ui connection details](#panel-access) with the current values. Create a new backup afterwards.
 - A successful key login leaves the root and OS user passwords unverified. An older backup can also predate changes to apps or ports. Prefer a fresh export from the current workstation.
 

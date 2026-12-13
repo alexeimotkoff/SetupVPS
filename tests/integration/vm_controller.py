@@ -272,6 +272,18 @@ def recovery_drill(state, panel=None, *, rotate=False):
 
     def export():
         archive.export_profile(SSH, dict(state, alias="guest"), path, password)
+        saved = archive._open(path.read_bytes(), password)
+        expected = state.copy()
+        if "desktop" in state:
+            expected["desktop"] = state["desktop"].copy()
+            for field in ("bootstrap_key", *archive.OPTIONAL):
+                expected["desktop"].pop(field, None)
+            if "remember" in expected["desktop"]:
+                expected["desktop"]["remember"] = False
+        key = SSH / profiles.identity_relative("guest", state)
+        require(saved["profile"] == expected and saved["private"].encode() == key.read_bytes()
+                and saved["pins"] == archive._pins(key.with_name("known_hosts"), state),
+                "backup matches original settings, identity and server key")
         check = restore.preview(SSH, path, password)
         require(check.alias == "guest" and check.conflict, "offline verification with source conflict")
 

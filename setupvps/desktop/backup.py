@@ -295,6 +295,10 @@ class ConnectionDialog(TaskDialog):
         super().error(text)
 
     def result_ready(self, result):
+        if result not in ("ssh", "panel", "unavailable", "rejected", "path"):
+            self.error(tr("Не удалось подтвердить подключение. Повторите проверку.",
+                          "Could not verify the connection. Please retry."))
+            return
         self.inputs.hide()
         self.submit.hide()
         self.findChild(QPushButton, "cancel").setText(tr("Закрыть", "Close"))
