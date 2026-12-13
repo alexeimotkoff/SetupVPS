@@ -1,6 +1,7 @@
 """One offline profile. No archive paths, remote commands or workstation encryption keys."""
 
 import base64
+import fnmatch
 import hashlib
 import hmac
 import io
@@ -112,10 +113,13 @@ def _encoded(public):
 
 def check_key(raw, expected, phrase):
     # Bound bcrypt work *before* handing the private key to the OpenSSH decoder.
+    encrypted = False
     try:
+        # OpenSSH rejects CRLF armor and an unterminated final line even when
+        # the cryptography decoder can recover the private key.
+        require(len(raw) <= 16384 and raw.startswith(b"-----BEGIN OPENSSH PRIVATE KEY-----\n")
+                and raw.endswith(b"-----END OPENSSH PRIVATE KEY-----\n") and b"\r" not in raw)
         lines = raw.splitlines()
-        require(len(raw) <= 16384 and lines[0] == b"-----BEGIN OPENSSH PRIVATE KEY-----"
-                and lines[-1] == b"-----END OPENSSH PRIVATE KEY-----")
         stream = io.BytesIO(base64.b64decode(b"".join(lines[1:-1]), validate=True))
 
         def field():
@@ -142,6 +146,9 @@ def check_key(raw, expected, phrase):
     except PassphraseRequired:
         raise
     except (ValueError, TypeError, IndexError, UnsupportedAlgorithm, OverflowError):
+        if not encrypted:
+            raise BackupError(tr("Проверьте формат и соответствие пары SSH-ключей.",
+                                 "Check the SSH key format and matching key pair.")) from None
         raise PassphraseRequired(tr("Проверьте исходную пару SSH-ключей и кодовую фразу.",
                                     "Check the original SSH key pair and passphrase.")) from None
 
@@ -171,7 +178,7 @@ def _check_apps(state):
             and len(ports) == len(set(ports.values())))
     if state.get("ssh_secured"):
         require(state.get("cutover"))
-    if ports or state.get("verified") or state.get("cutover"):
+    if ports or state.get("verified") or state.get("cutover") or "config_existed" in state:
         require("ssh" in ports)
     panel = "3x-ui" in planned
     panel_ports = {"local", "panel", "inbound"}
@@ -187,7 +194,9 @@ def _check_apps(state):
             require(state.get(name) == value)
     else:
         require(not {"db", "panel_password", "panel_path", "vpn_port"}.intersection(state))
-    if panel and ("3x-ui" in applications.installed_apps(state) or panel_ports.intersection(ports)):
+    initial_alias = "config_existed" in state and not state.get("verified")
+    if panel and ("3x-ui" in applications.installed_apps(state) or status.get("3x-ui") == "installed"
+                  or panel_ports.intersection(ports) or initial_alias):
         require(set(ports) == {"ssh", *panel_ports} and ports["inbound"] != installer.SUBSCRIPTION_PORT)
     else:
         require(set(ports) <= {"ssh"})
@@ -244,8 +253,23 @@ def pin_labels(state):
     return [host if p == 22 else f"[{host}]:{p}" for p in ports]
 
 
-def _matches(word, label):
+def check_pins(state, pins):
+    labels = pin_labels(state)
+    require(isinstance(pins, dict) and pins and set(pins) <= set(labels))
+    # The installer saves port assignments before it receives the managed
+    # host key. Only the original provider pin may exist at that checkpoint.
+    if state.get("verified") or state.get("cutover"):
+        require(labels[0] in pins)
+    for key in pins.values():
+        _public(key)
+
+
+def _matches(word, label, revoked):
     if not word.startswith("|1|"):
+        # Never turn broad patterns into new host pins. Respect revocations
+        # even when the file uses a wildcard, including for [ip]:port.
+        if revoked:
+            return fnmatch.fnmatchcase(label, word.replace("[", "[[]"))
         return word == label
     _, _, salt, digest = word.split("|")
     # OpenSSH's hashed known_hosts index, independent of archive encryption.
@@ -255,18 +279,26 @@ def _matches(word, label):
 
 def _pins(path, state):
     labels = pin_labels(state)
-    pins = {}
+    pins, revoked = {}, set()
     for line in read_file(path, 4 * 1024 * 1024).splitlines():
         words = line.split()
+        deny = words[:1] == [b"@revoked"]
+        if deny:
+            words = words[1:]
         if len(words) < 3 or words[1] != b"ssh-ed25519":
             continue
+        patterns = words[0].decode("ascii").split(",")
         for label in labels:
-            if _matches(words[0].decode("ascii"), label):
+            if any(w.startswith("!") and _matches(w[1:], label, True) for w in patterns):
+                continue
+            if any(_matches(w, label, deny) for w in patterns):
                 public = b" ".join(words[1:3]).decode("ascii")
-                require(pins.setdefault(label, public) == public)
-    require(labels[0] in pins)
-    for key in pins.values():
-        _public(key)
+                if deny:
+                    revoked.add((label, public))
+                else:
+                    require(pins.setdefault(label, public) == public)
+    check_pins(state, pins)
+    require(revoked.isdisjoint(pins.items()))
     return pins
 
 
@@ -282,11 +314,28 @@ def key_files(sshdir, relative, state, phrase):
     return raw, encrypted
 
 
+def _check_dedicated(sshdir, key, state, provider):
+    require(not provider or key.resolve() != Path(provider).resolve())
+    # Compare public material only. Another instance can have a copy under
+    # a different filename even without an SSH alias or a hard link.
+    expected = state["key"].encode().split()
+    own = Path(str(key) + ".pub")
+    for folder in (sshdir, *key.parent.parent.iterdir()):
+        profiles.plain_path(folder)
+        if folder.is_dir():
+            for public in folder.glob("*.pub"):
+                if public != own:
+                    if read_file(public, 16384).split()[:2] == expected:
+                        raise BackupError(tr("У другого ключа та же публичная часть. Проверьте принадлежность ключа.",
+                                             "Another key has the same public identity. Check key ownership."))
+
+
 def _snapshot(sshdir, selected, include, phrase):
     alias = selected["alias"]
     store = sshdir / "vps-setup"
     require(profiles.SAFE_ALIAS.fullmatch(alias) and set(include) <= set(OPTIONAL))
-    for path in (sshdir, store, sshdir / "config"):
+    for path in (sshdir, store, sshdir / "config", profiles.alias_lock_path(store, alias),
+                 store / "ssh-config.lock", store / "known-hosts.lock"):
         profiles.plain_path(path)
     with profiles.alias_lock(store, alias), profiles.lock_file(store / "ssh-config.lock"), \
             profiles.lock_file(store / "known-hosts.lock"):
@@ -311,16 +360,14 @@ def _snapshot(sshdir, selected, include, phrase):
         pins = _pins(profiles.local_known_hosts(sshdir, trust), state)
         dedicated = state.get("layout") in (2, 4)
         if dedicated:
-            key = (sshdir / relative).resolve()
-            require(not provider or key != Path(provider).resolve())
-            for public in sshdir.glob("*.pub"):
-                require(read_file(public, 16384).split()[:2] != state["key"].encode().split())
+            key = sshdir / relative
+            _check_dedicated(sshdir, key, state, provider)
             config = sshdir / "config"
-            original = config.read_bytes() if config.exists() else b""
+            original = read_file(config, 4 * 1024 * 1024) if config.exists() else b""
             other, _ = profiles.split_managed_block(original, alias, state)
             for kind, values in profiles.ssh_directives(config, other.decode()):
                 if kind == "identityfile" and values:
-                    require(profiles.ssh_path(values[0]).resolve() != key)
+                    require(profiles.ssh_path(values[0]).resolve() != key.resolve())
         return {"alias": alias, "profile": state, "private": raw.decode("ascii") if dedicated else None,
                 "pins": pins}, protected
 

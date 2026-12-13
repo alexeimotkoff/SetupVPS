@@ -104,6 +104,8 @@ Create the backup **in advance**, while your Windows account or unlocked Linux k
 
 The archive contains the alias, description, address, installation UUID, OS login, user and root passwords, available panel password and path, PostgreSQL password, app settings, ports and tunnel parameters, setup and verification checkpoints, original dedicated Ed25519 pair and saved server identity. A pending password change retains both values. Legacy shared passwords stay shared.
 
+Keep the original OpenSSH file intact, including its LF line endings and final newline. The exporter checks for duplicate public identities in other instance directories and refuses revoked server keys. During setup, before SSH cutover, only the provider host key may have been recorded.
+
 Provider key files, workstation paths, unrelated keys, full SSH configuration, logs and system encryption keys stay out. Supply any provider key separately when resuming. For early or shared keys (layout 3), transfer the original pair separately to `~/.ssh` with owner-only access. If the keys or server pin are missing, recover the originals from a trusted source before retrying export.
 
 <a name="recovery"></a>

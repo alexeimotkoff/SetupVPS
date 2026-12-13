@@ -388,12 +388,16 @@ def lock_file(path):
         yield
 
 
-def alias_lock(private, alias):
+def alias_lock_path(private, alias):
     name = alias.lower()
     # Keep the existing locks for ordinary aliases and reserve the two shared locks.
     if name in ("ssh-config", "known-hosts"):
         name = "." + name
-    return lock_file(private / (name + ".lock"))
+    return private / (name + ".lock")
+
+
+def alias_lock(private, alias):
+    return lock_file(alias_lock_path(private, alias))
 
 
 def ssh_options(options):

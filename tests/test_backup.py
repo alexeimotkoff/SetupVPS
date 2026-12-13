@@ -143,6 +143,69 @@ class ExportTests(ProfileCase):
         self.assertIsNone(self.opened()["private"])
         self.assertEqual(len(self.opened()["pins"]), 1)
 
+    def test_require_portable_openssh_framing_and_matching_public_key(self):
+        raw = self.key.read_bytes()
+        self.save()
+        for contents in (raw.rstrip(), raw.replace(b"\n", b"\r\n")):
+            profiles.atomic(self.key, contents)
+            with self.assertRaises(backup.BackupError):
+                self.export()
+        self.assertFalse(self.archive.exists())
+
+    def test_refuse_public_identity_reused_in_another_instance(self):
+        self.save()
+        other = self.key.parent.parent / str(uuid.uuid4())
+        other.mkdir()
+        (other / "ssh_second.pub").write_text(self.state["key"] + " different comment\n")
+        with self.assertRaises(backup.BackupError):
+            self.export()
+        self.assertFalse(self.archive.exists())
+
+    def test_multiple_host_labels_and_revocations_do_not_expand_trust(self):
+        self.save()
+        record = f"192.0.2.1,[203.0.113.10]:22001 {self.pin}\n"
+        self.hosts.write_text(record)
+        self.export()
+        self.assertEqual(self.opened()["pins"], {"[203.0.113.10]:22001": self.pin})
+        previous = self.archive.read_bytes()
+        for extra in (f"@revoked [203.0.113.10]:22001 {self.pin}\n",
+                      f"@revoked * {self.pin}\n", f"other,[203.0.113.10]:22001 {self.state['key']}\n"):
+            self.hosts.write_text(f"[203.0.113.10]:22001 {self.pin}\n" + extra)
+            with self.assertRaises(backup.BackupError):
+                self.export()
+            self.assertEqual(self.archive.read_bytes(), previous)
+
+    def test_pending_ports_before_managed_host_key_is_recorded(self):
+        self.state.update(verified=False, base_verified=False, ssh_secured=False, cutover=False,
+                          desktop={"initial_port": 2222})
+        self.hosts.write_text(f"[203.0.113.10]:2222 {self.pin}\n")
+        self.save()
+        self.export()
+        self.assertEqual(self.opened()["pins"], {"[203.0.113.10]:2222": self.pin})
+        self.state["cutover"] = True
+        self.save()
+        with self.assertRaises(backup.BackupError):
+            self.export()
+
+    def test_installed_panel_requires_all_assigned_ports(self):
+        self.panel()
+        self.state["app_status"]["3x-ui"] = "installed"
+        self.state["ports"] = {"ssh": 22001}
+        self.save()
+        with self.assertRaises(backup.BackupError):
+            self.export()
+
+    @unittest.skipIf(os.name == "nt", "POSIX symbolic links")
+    def test_export_rejects_redirected_locks(self):
+        self.save()
+        target = self.root / "other"
+        target.write_bytes(b"keep")
+        (self.store / "ssh-config.lock").symlink_to(target)
+        with self.assertRaises(backup.BackupError):
+            self.export()
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(target.read_bytes(), b"keep")
+
     def test_refuse_damaged_mismatched_and_referenced_keys(self):
         self.save()
         (self.ssh / "config").write_text(f"Host other\n IdentityFile {self.key.as_posix()}\n")
