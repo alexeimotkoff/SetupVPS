@@ -13,7 +13,8 @@ else:
     import vps_ports as ports
 
 
-EXCLUDED = {"client_change_logs", "inbound_client_ips", "node_client_ips"}
+EXCLUDED = {"client_change_logs", "inbound_client_ips", "node_client_ips",
+            "xray_traffic_receipts", "tuic_traffic_receipts"}
 REQUIRED = {"users", "clients", "client_inbounds", "inbounds", "settings"}
 LIMIT = 48 * 1024 * 1024
 

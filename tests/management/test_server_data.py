@@ -364,6 +364,30 @@ class RecoveryFailures(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "absent"):
                     self.call("undo")
 
+    def test_shutdown_chart_history_is_local_to_each_generation(self):
+        metrics = self.root / "db/system_metrics.gob"
+        metrics.write_bytes(b"old")
+        ready = self.call("plan").decode()
+        metrics.write_bytes(b"updated")
+        self.assertEqual(self.call("apply", ready), b"verified")
+        self.assertFalse(metrics.exists())
+        self.call("undo")
+        self.assertEqual(metrics.read_bytes(), b"updated")
+        self.unchanged()
+        with self.assertRaisesRegex(ValueError, "files"):
+            gen.filename("db/system_metrics.gob")
+
+    def test_settings_and_certificate_changes_invalidate_preview(self):
+        for name in ("db/settings", "cert/site.crt"):
+            with self.subTest(name=name):
+                ready = self.call("plan").decode()
+                (self.root / name).write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    self.call("apply", ready)
+                self.assertEqual((self.root / name).read_bytes(), b"changed")
+                (self.root / name).write_bytes(self.original[name])
+                self.unchanged()
+
     def test_unavailable_database_automatic_rollback_and_stale_preview(self):
         ready = self.call("plan").decode()
         with patch.object(records, "populate", side_effect=ConnectionError), \

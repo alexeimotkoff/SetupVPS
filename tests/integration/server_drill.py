@@ -27,6 +27,8 @@ ECHO = b"""
 import socket,threading
 def listen(udp):
     s=socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+    if not udp:
+        s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
     s.bind(('127.0.0.1',29992))
     s.settimeout(45)
     if udp:

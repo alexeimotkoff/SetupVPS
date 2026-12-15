@@ -32,12 +32,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def transient(name):
+    # 3x-ui rewrites its chart history on shutdown, including during a restore.
+    return (name == "db/system_metrics.gob" or name.rsplit("/", 1)[-1].startswith(".vps-port-")
+            or re.search(r"\.log(?:\.|$)", name) is not None
+            or name.endswith((".tmp", ".lock", ".pid", ".sock", "-shm", "-wal", "~")))
+
+
 def filename(name):
     check(isinstance(name, str) and len(name) <= 512 and "\\" not in name)
     parts = name.split("/")
     check(len(parts) <= 16 and all(part not in ("", ".", "..") and part.isprintable()
                                    and ":" not in part for part in parts))
     check(name in REQUIRED or re.fullmatch(OWNER, name) or (len(parts) > 1 and parts[0] in ("cert", "db")))
+    check(not transient(name), "files")
     return name
 
 
@@ -153,9 +161,10 @@ def read_files():
             check(not path.is_symlink(), "files")
             if path.is_dir():
                 walk(path)
-            elif (not path.name.startswith(".vps-port-") and not re.search(r"\.log(?:\.|$)", path.name)
-                  and not path.name.endswith((".tmp", ".lock", ".pid", ".sock", "-shm", "-wal", "~"))):
-                add(path.relative_to(PROJECT).as_posix(), path)
+            else:
+                name = path.relative_to(PROJECT).as_posix()
+                if not transient(name):
+                    add(name, path)
 
     for folder in ("cert", "db"):
         root = PROJECT / folder
