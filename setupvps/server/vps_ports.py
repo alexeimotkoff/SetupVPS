@@ -49,7 +49,7 @@ class PortInUse(OperatorError):
 
 
 @contextmanager
-def installation_lock(data, mode="a"):
+def installation_lock(data, mode="a", *, restoring=False):
     import fcntl
 
     with (data / "install.lock").open(mode) as handle:
@@ -60,6 +60,9 @@ def installation_lock(data, mode="a"):
                 "Сейчас работает установщик или другая команда VPS.",
                 "The installer or another VPS command is already running.",
             )) from None
+        if not restoring and (data / "server-restore.json").exists():
+            raise OperatorError(tr("Завершите восстановление данных сервера.",
+                                   "Complete server data recovery first."))
         yield
 
 

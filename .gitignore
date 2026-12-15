@@ -38,3 +38,4 @@ vps-setup/
 /setupvps/server/security/ports/
 
 *.setupvps
+*.svbackup

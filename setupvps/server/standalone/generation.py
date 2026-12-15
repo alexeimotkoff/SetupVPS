@@ -1,0 +1,209 @@
+"""Version 1 server generation. Shared by the isolated SSH helper and offline verifier."""
+
+import base64
+import hashlib
+import os
+import re
+import shutil
+import stat
+import time
+import uuid
+
+if __package__:
+    from .. import ingress, panel_api, vps_ports as ports
+    from . import records
+else:
+    import ingress
+    import panel_api
+    import vps_ports as ports
+    import records
+
+check = records.check
+PANEL = "3x-ui"
+DATA, PROJECT = ports.DATA, ports.PROJECT
+PUBLICATIONS = ports.PUBLISHED.as_posix()
+REQUIRED = {"compose.yaml", PUBLICATIONS, "ingress.nft", "postgres.json"}
+OWNER = r"trojan-([1-9][0-9]{0,4})\.json"
+ACTIVE = "server-restore.json"
+PREVIOUS = "server-previous.json"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def filename(name):
+    check(isinstance(name, str) and len(name) <= 512 and "\\" not in name)
+    parts = name.split("/")
+    check(len(parts) <= 16 and all(part not in ("", ".", "..") and part.isprintable()
+                                   and ":" not in part for part in parts))
+    check(name in REQUIRED or re.fullmatch(OWNER, name) or (len(parts) > 1 and parts[0] in ("cert", "db")))
+    return name
+
+
+def manifest(source, user, apps, versions, roles, files):
+    index = {name: [len(raw), digest(raw)] for name, raw in files.items()}
+    meta = dict(format=1, source=source, username=user, created=int(time.time()), apps=apps,
+                versions=versions, roles=roles, files=index)
+    raw = records.encode({"manifest": meta, "contents": {name: base64.b64encode(raw).decode()
+                                                        for name, raw in files.items()}})
+    check(len(raw) <= records.LIMIT, "size")
+    return raw
+
+
+def unpack(raw):
+    obj = records.decode(raw)
+    check(set(obj) == {"manifest", "contents"})
+    meta, payload = obj["manifest"], obj["contents"]
+    check(set(meta) == {"format", "source", "username", "created", "apps", "versions", "roles", "files"})
+    check(meta["format"] == 1 and str(uuid.UUID(meta["source"])) == meta["source"])
+    check(type(meta["created"]) is int and meta["created"] > 0 and
+          re.fullmatch("[a-z_][a-z0-9_-]{0,31}", meta["username"]))
+    roles, versions, apps = meta["roles"], meta["versions"], meta["apps"]
+    check(apps.keys() <= {PANEL, "speedtest"} and all(v == "verified" or (k == "speedtest" and v == "failed")
+                                                    for k, v in apps.items()))
+    expected = {"speedtest"} if apps.get("speedtest") == "verified" else set()
+    panel = PANEL in apps
+    if panel:
+        expected.update(("postgres", "docker", "xray", PANEL))
+        check(versions["postgres"].startswith("16.") and versions[PANEL] in ("3.12.0", "3.11.0"), "version")
+    check(versions.keys() == expected and all(re.fullmatch(r"[a-zA-Z0-9.+~:_-]{1,80}", v) for v in versions.values()))
+    check(set(roles) == ({"ssh", "panel", "inbound"} if panel else {"ssh"}))
+    check(len(set(roles.values())) == len(roles) and all(type(p) is int and 0 < p <= 65535 for p in roles.values()))
+    check(meta["files"].keys() == payload.keys() and len(payload) <= 4096)
+    files = {}
+    for name, value in payload.items():
+        data = base64.b64decode(value, validate=True)
+        check(meta["files"][name] == [len(data), digest(data)])
+        files[filename(name)] = data
+    if not panel:
+        check(not files)
+        return meta, {}, None, set()
+    check(REQUIRED <= files.keys())
+    managed = set(ports.Block(files["compose.yaml"], roles["inbound"]).ports)
+    check(not any(p in ports.reserved(roles) for p, _ in managed))
+    check(files[PUBLICATIONS] == ports.port_text(managed).encode())
+    check(files["ingress.nft"] == ingress.nft_rules(roles["ssh"], managed).encode())
+    db = records.decode(files.pop("postgres.json"))
+    records.validate(db)
+    check(any(row["username"] == meta["username"] for row in db["rows"]["users"]), "account")
+    for name in files:
+        match = re.fullmatch(OWNER, name)
+        if match:
+            owner = records.decode(files[name])
+            check(int(match[1]) <= 65535 and all(isinstance(owner[key], str) for key in ("address", "tag", "email")))
+    return meta, files, db, managed
+
+
+def no_follow(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW)
+
+
+def read_files():
+    files = {}
+    size = 0
+
+    def add(name, path):
+        nonlocal size
+        st = path.lstat()
+        check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "files")
+        size += st.st_size
+        check(size <= records.LIMIT // 2 and len(files) < 4095, "size")
+        with open(path, "rb", opener=no_follow) as stream:
+            raw = stream.read(st.st_size + 1)
+        check(len(raw) == st.st_size and st.st_mtime_ns == path.lstat().st_mtime_ns, "changed")
+        files[filename(name)] = raw
+
+    for folder in ("cert", "db"):
+        root = PROJECT / folder
+        check(root.is_dir() and not root.is_symlink(), "files")
+        for path in root.rglob("*"):
+            check(not path.is_symlink(), "files")
+            if not path.is_dir() and not path.name.endswith((".tmp", ".log", ".lock", ".pid", ".sock", "~")):
+                add(path.relative_to(PROJECT).as_posix(), path)
+    for path in DATA.glob("trojan-*.json"):
+        add(path.name, path)
+    add("compose.yaml", PROJECT / "compose.yaml")
+    add(PUBLICATIONS, PROJECT / PUBLICATIONS)
+    add("ingress.nft", ingress.CONFIG)
+    return files
+
+
+def resources(stack):
+    ident = stack.database()
+    size = int(records.sql(ident["container"], "xui", "SELECT pg_database_size(current_database());", readonly=True))
+    check(size <= 128 * 1024**2, "size")
+    for path in (PROJECT, DATA):
+        check(shutil.disk_usage(path).free >= 2 * size + 3 * records.LIMIT, "space")
+    return ident
+
+
+def components(request):
+    check(not any((DATA / path).exists() for path in ("access-rollback/pending.json", "initial-publication",
+              "trojan-routes-transaction.json", ports.JOURNAL, ACTIVE)) and
+          not any(DATA.glob("setup-vps-delete-*.json")), "pending")
+    check((DATA / "installation").read_text().strip() == request["installation"] and
+          (DATA / "username").read_text().strip() == request["username"], "changed")
+    plan = records.decode((DATA / "applications.json").read_bytes())
+    apps = plan["app_status"]
+    roles = records.decode((DATA / "ports.json").read_bytes())
+    check(set(plan["apps"]) == apps.keys() and apps == request["apps"] and roles == request["roles"], "changed")
+    versions = {}
+    if apps.get("speedtest") == "verified":
+        versions["speedtest"] = ports.command(["dpkg-query", "-W", "-f=${Version}", "speedtest"])
+    if PANEL not in apps:
+        return None, versions
+    check(ports.inspect_locked()["status"] == "clean", "pending")
+    stack = ports.Stack(PROJECT)
+    versions[PANEL] = stack.panel_version()
+    versions["xray"] = stack.compose("exec", "-T", "3xui", "sh", "-ec",
+                                     "/app/bin/xray-linux-* version").split()[1]
+    versions["docker"] = ports.command(["docker", "version", "--format", "{{.Server.Version}}"])
+    identity = resources(stack)
+    versions["postgres"] = records.sql(identity["container"], "xui", "SHOW server_version;", readonly=True).split()[0]
+    check(versions[PANEL] in ("3.12.0", "3.11.0") and versions["postgres"].startswith("16."), "version")
+    verify_panel(stack, request)
+    return stack, versions
+
+
+def verify_panel(stack, request):
+    roles = request["roles"].copy()
+    check(stack.settings(roles).strip("/") == request["path"].strip("/"), "account")
+    managed = ports.Block((PROJECT / "compose.yaml").read_bytes(), roles["inbound"]).ports
+    stack.app_bindings(stack.config(PROJECT / "compose.yaml", roles, managed))
+    ports.wait_panel(roles["panel"], request["path"])
+    panel_api.verify_login(roles["panel"], request["path"], request["username"], request["password"])
+    for _ in range(20):
+        processes = ports.command(["docker", "top", "3xui_app", "-eo", "pid,comm"])
+        if any(row.split()[-1].startswith("xray") for row in processes.splitlines() if row.strip()):
+            return
+        time.sleep(1)
+    raise ValueError("verify")
+
+
+def export(request):
+    stack, versions = components(request)
+    files = {}
+    if stack:
+        identity = stack.database()
+        app = stack.inspect("3xui")["id"]
+        # A detached deadline also covers SIGKILL or loss of the SSH interpreter.
+        unit = "setup-vps-start-" + uuid.uuid4().hex
+        ports.command(["systemd-run", "--quiet", "--collect", "--on-active=180", "--unit=" + unit,
+                       "/usr/bin/docker", "start", app])
+        try:
+            ports.command(["docker", "stop", "-t", "20", app], timeout=40)
+            files = read_files()
+            db = records.snapshot(identity["container"])
+            check(files == read_files() and ports.command(["docker", "inspect", "-f", "{{.State.Running}}", app])
+                  == "false", "changed")
+            stack.database(identity)
+            files["postgres.json"] = records.encode(db)
+        finally:
+            ports.command(["docker", "start", app], timeout=60)
+            ports.command(["systemctl", "stop", unit + ".timer"])
+        verify_panel(stack, request)
+        check(ports.inspect_locked()["status"] == "clean", "changed")
+    raw = manifest(request["installation"], request["username"], request["apps"], versions, request["roles"], files)
+    unpack(raw)
+    return raw

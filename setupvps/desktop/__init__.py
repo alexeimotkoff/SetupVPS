@@ -129,6 +129,15 @@ def main():
             helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
         from .backup_test import exercise
         exercise(temp)
+        from .backup import ServerDialog
+        from .recovery import RecoveryDialog
+        dialogs = (ServerDialog(window, None), RecoveryDialog(window, {"alias": "test"}))
+        for dialog in dialogs:
+            dialog.show()
+            app.processEvents()
+            if not dialog.isVisible() or not dialog.submit.isVisible():
+                raise RuntimeError("Server dialog did not open")
+            dialog.reject()
         app_files = [
             item for module in applications.APPLICATIONS.values() if module.server_module
             for item in (module.server_module + ".py", *module.server_assets)

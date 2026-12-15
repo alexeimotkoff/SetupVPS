@@ -105,8 +105,8 @@ def cancel(*_):
     raise SystemExit(143)
 
 
-def exercise(home, distro, cancellation, scenario, desktop_baseline=None):
-    panel = scenario in ("panel", "both", "add-both", "add-panel")
+def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchange=None):
+    panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target")
     prepare(home, distro, panel)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -133,6 +133,8 @@ def exercise(home, distro, cancellation, scenario, desktop_baseline=None):
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 exec "$@" """
         env = environment(home)
+        if exchange:
+            env["SETUPVPS_DRILL"] = str(exchange)
         if desktop_baseline:
             env["SETUPVPS_TEST_BASELINE"] = str(desktop_baseline.resolve(strict=True))
         with process(["dbus-run-session", "--", "sh", "-ec", session, "sh", sys.executable, "-B", "-m",
@@ -145,7 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", choices=IMAGES)
     parser.add_argument("--scenario", default="ssh",
-                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel"))
+                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel", "server"))
     parser.add_argument("--cancel", action="store_true", help="Exercise SIGTERM cleanup with a live VM")
     parser.add_argument("--desktop-baseline", type=Path, help="Pre-fix source tree for the SSH and panel Qt drills")
     args = parser.parse_args()
@@ -153,6 +155,13 @@ def main():
         parser.error("Use an unprivileged user with KVM access")
     os.umask(0o077)
     signal.signal(signal.SIGTERM, cancel)
+    if args.scenario == "server":
+        # A completely new disk, SSH identity and keyring for each side.
+        with tempfile.TemporaryDirectory(prefix="setupvps-transfer-") as shared:
+            for role in ("source", "target"):
+                with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
+                    exercise(Path(directory), args.guest, False, role, exchange=shared)
+        return
     with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
         exercise(Path(directory), args.guest, args.cancel, args.scenario, args.desktop_baseline)
 

@@ -75,13 +75,13 @@ def console(command, timeout=10, *, booting=False):
     raise TimeoutError("Guest console unavailable")
 
 
-def forward(port):
+def forward(port, proto="tcp"):
     # Forward exactly the port the real provisioner allocated.
     require(type(port) is int and 10001 <= port <= 65535, "allocated port")
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(5)
         channel.connect(str(HOME / "monitor"))
-        for command in ("", f"hostfwd_add lan tcp:{HOST}:{port}-:{port}\n"):
+        for command in ("", f"hostfwd_add lan {proto}:{HOST}:{port}-:{port}\n"):
             channel.sendall(command.encode())
             data = b""
             while b"(qemu) " not in data:
@@ -550,7 +550,7 @@ def smoke(distro, port, scenario):
     require(login(*provider) == [distro], "provider login")
     selected = list(applications.parse_app_ids({
         "ssh": "none", "speedtest": "speedtest", "retry": "none", "both": "speedtest,3x-ui",
-        "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest",
+        "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest", "source": "3x-ui", "target": "3x-ui",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
                            bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
@@ -637,6 +637,9 @@ def smoke(distro, port, scenario):
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
     verify_health(selected)
+    if scenario in ("source", "target"):
+        from .server_drill import drill
+        return drill(sys.modules[__name__], scenario, Path(os.environ["SETUPVPS_DRILL"]))
     if scenario == "panel":
         recovery_inspection()
     if scenario == "ssh":

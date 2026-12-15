@@ -6,11 +6,12 @@ from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
-    QBoxLayout, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+    QBoxLayout, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
     QVBoxLayout, QWidget,
 )
 
 from . import archive as backup
+from .. import applications
 from ..server.setup_i18n import tr
 from .forms import FormDialog, button, fields, label, line, panel_access_title, wrap_name
 
@@ -162,10 +163,10 @@ class FileDialog(TaskDialog):
         self.rows.insertRow(1, tr("Пароль копии", "Backup password"), self.password)
         self.finished.connect(self.password.clear)
 
-    def choose(self, filename=None):
+    def choose(self, filename=None, *, suffix="setupvps"):
         picker = QFileDialog(self, self.windowTitle())
-        picker.setNameFilter("SetupVPS (*.setupvps)")
-        picker.setDefaultSuffix("setupvps")
+        picker.setNameFilter(f"SetupVPS (*.{suffix})")
+        picker.setDefaultSuffix(suffix)
         if filename:
             picker.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
             picker.selectFile(filename)
@@ -267,9 +268,16 @@ class RestoreDialog(FileDialog):
             "After restoring, select Verify connection to check VPS access separately.",
         ), "hint")
         self.content.insertWidget(0, self.info)
+        self.offline = button(tr("Проверить .svbackup", "Check .svbackup"), "checkServerFile", self.server_file)
+        self.rows.addRow(self.offline)
         self.preview = None
         self.button_row = self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
         self.initial = self.info.text(), self.submit.text()
+
+    def server_file(self):
+        owner = self.parent()
+        self.reject()
+        owner.file_dialog(ServerDialog(owner, None))
 
     def error(self, text):
         if self.preview:
@@ -391,3 +399,158 @@ class ConnectionDialog(TaskDialog):
             details += tr(" Выберите «{}».", " Select “{}”.").format(panel_access_title())
         self.info.setText(wrap_name(self.state["alias"]) + "\n" + details)
         self.fit()
+
+
+def server_title():
+    return tr("Данные сервера", "Server data")
+
+
+def summary(info):
+    versions = ", ".join(f"{key} {value}" for key, value in info["versions"].items())
+    text = tr("Установка {}", "Installation {}").format(wrap_name(info["source"]))
+    text += "\n" + (versions or tr("Только SSH", "SSH only"))
+    if "3x-ui" in info["apps"]:
+        text += "\n" + tr("Входов {} · клиентов {}", "{} inbounds · {} clients").format(info["inbounds"], info["clients"])
+        text += "\n" + (", ".join(f"{p}/{proto}" for p, proto in info["ports"]) or tr("Нет портов VPN", "No VPN ports"))
+    else:
+        text += "\n" + tr("Только сведения об установке. Данных панели нет.",
+                          "Installation metadata only. No panel data.")
+    return text
+
+
+class ServerDialog(FileDialog):
+    def __init__(self, owner, state):
+        super().__init__(owner, server_title())
+        self.state, self.preview, self.writing = state, None, False
+        self.mode = QComboBox()
+        if state:
+            self.mode.addItem(tr("Создать копию", "Create backup"), "export")
+        self.mode.addItem(tr("Проверить без сети", "Verify offline"), "verify")
+        self.panel = state and applications.PANEL_APP in applications.installed_apps(state)
+        if self.panel:
+            self.mode.addItem(tr("Восстановить на VPS", "Restore to VPS"), "plan")
+            self.mode.addItem(tr("Откатить восстановление", "Undo restore"), "undo")
+            self.mode.addItem(tr("Оставить новые данные", "Keep new data"), "keep")
+        self.rows.insertRow(0, tr("Действие", "Action"), self.mode)
+        self.repeat = line(secret=True)
+        self.rows.insertRow(3, tr("Повторите пароль", "Repeat password"), self.repeat)
+        self.finished.connect(self.repeat.clear)
+        self.confirm = QCheckBox(tr("Подтверждаю", "I confirm"))
+        self.rows.addRow(self.confirm)
+        self.info = label("", "hint")
+        self.result = label("")
+        self.content.insertWidget(0, self.info)
+        self.content.insertWidget(1, self.result)
+        self.button_row = self.add_buttons("", self.proceed)
+        self.mode.currentIndexChanged.connect(self.reset)
+        self.reset()
+
+    def reset(self):
+        self.preview = None
+        self.unlock()
+        action = self.mode.currentData()
+        self.file.clear()
+        self.password.clear()
+        self.repeat.clear()
+        self.phrase.clear()
+        self.rows.setRowVisible(self.phrase, False)
+        self.rows.setRowVisible(1, action not in ("undo", "keep"))
+        self.rows.setRowVisible(self.password, action not in ("undo", "keep"))
+        self.rows.setRowVisible(self.repeat, action == "export")
+        self.rows.setRowVisible(self.confirm, action in ("undo", "keep") or (action == "export" and bool(self.panel)))
+        self.message.hide()
+        self.result.clear()
+        self.submit.setText(tr("Проверить", "Check") if action == "plan" else self.mode.currentText())
+        notice = {
+            "export": tr("Панель и VPN ненадолго остановятся. Сохраните пароль отдельно.",
+                         "Panel and VPN will stop briefly. Store the password separately.") if self.panel else
+                      tr("Только сведения об установке SSH и Speedtest.", "SSH and Speedtest metadata only."),
+            "verify": tr("Для проверки пароля и состава копии VPS не нужен.",
+                         "Check password and contents without contacting a VPS."),
+            "plan": tr("Выберите доверенную копию. Сначала проверим архив и целевой VPS без замены данных.",
+                       "Choose a trusted backup. Check the file and target VPS before replacement."),
+            "undo": tr("Вернуть прежнюю базу и файлы. Все изменения после восстановления будут потеряны. Возможен простой.",
+                       "Revert database and files. All changes since restore will be lost. Expect downtime."),
+            "keep": tr("Удалить прежнюю базу и файлы без возможности отката. Сначала проверьте новую установку.",
+                       "Permanently remove previous database and files. Test the new installation first."),
+        }
+        name = wrap_name(self.state["alias"]) + " · " if self.state and action != "verify" else ""
+        self.info.setText(name + tr("Архив .svbackup не содержит профиль SSH. ",
+                                    "The .svbackup file excludes the SSH profile. ") + notice[action])
+        if self.isVisible():
+            self.fit()
+
+    def browse(self):
+        filename = self.state["alias"] + ".svbackup" if self.mode.currentData() == "export" else None
+        self.choose(filename, suffix="svbackup")
+
+    def stage(self, message):
+        self.result.setText(message)
+        self.fit()
+
+    def reject(self):
+        if not self.writing or self.parent().closing_after_job:
+            super().reject()
+
+    def proceed(self):
+        from .server_archive import operate
+
+        if self.parent().busy:
+            return
+        action = "apply" if self.preview else self.mode.currentData()
+        if action not in ("keep", "undo") and not self.file.text():
+            return self.browse()
+        if not self.confirm.isHidden() and not self.confirm.isChecked():
+            return self.error(tr("Подтвердите выбранное действие.", "Confirm the selected action."))
+        if action == "export" and self.password.text() != self.repeat.text():
+            return self.error(tr("Пароли не совпадают.", "Passwords do not match."))
+        self.writing = action in ("apply", "undo", "keep", "export")
+        self.findChild(QPushButton, "cancel").setEnabled(not self.writing)
+        args = (self.parent().backend, self.state, action, self.file.text(),
+                self.password.text(), self.phrase.text(), self.cancel)
+        self.phrase.clear()
+        preview = self.preview
+        self.stage(tr("Проверка…", "Checking…"))
+        self.start(lambda progress: operate(*args, progress, preview), lambda info: self.done_task(action, info))
+
+    def unlock(self):
+        self.writing = False
+        self.findChild(QPushButton, "cancel").setEnabled(True)
+        self.confirm.setChecked(False)
+        self.file.setEnabled(True)
+        self.password.setEnabled(True)
+        self.findChild(QPushButton, "browse").setEnabled(True)
+
+    def error(self, text):
+        self.unlock()
+        self.result.clear()
+        if self.preview:
+            self.preview = None
+            self.rows.setRowVisible(self.confirm, False)
+            self.submit.setText(tr("Проверить", "Check"))
+        super().error(text)
+
+    def done_task(self, action, info):
+        self.unlock()
+        if action == "plan":
+            self.preview = info
+            self.rows.setRowVisible(self.confirm, True)
+            self.file.setEnabled(False)
+            self.password.setEnabled(False)
+            self.findChild(QPushButton, "browse").setEnabled(False)
+            self.submit.setText(tr("Восстановить", "Restore"))
+            return self.stage(summary(info) + "\n\n" + tr(
+                "База, файлы и порты VPN будут заменены. Панель и VPN остановятся. Доступ SSH и вход администратора "
+                "останутся прежними. До подтверждения результата доступен откат.",
+                "Replace database, files and VPN ports. Panel and VPN will stop. Keep SSH and administrator login. "
+                "Undo is available until you accept the result."))
+        messages = {
+            "verify": tr("Архив проверен без сети.", "Archive verified offline."),
+            "export": tr("Копия сохранена и проверена.", "Backup saved and verified."),
+            "apply": tr("Сервисы проверены. Проверьте подключения перед удалением прежней копии.",
+                        "Services verified. Test connections before removing previous data."),
+            "undo": tr("Прежние данные возвращены.", "Previous data restored."),
+            "keep": tr("Восстановление принято. Откат удалён.", "Restore accepted. Previous data removed."),
+        }
+        self.reset()
+        self.stage(messages[action] + ("\n" + summary(info) if info else ""))
