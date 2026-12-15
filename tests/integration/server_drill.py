@@ -74,17 +74,27 @@ def tunnel(vm, state):
         yield Panel(endpoint, state["username"], state["panel_password"], version=provision.VERSION)
 
 
-def traffic(vm):
-    code = base64.b64encode(ECHO).decode()
-    vm.require(vm.console("echo " + code + " | base64 -d | docker exec -i 3xui_app "
-                          "sh -c 'cat >/tmp/test-echo.py' && docker exec -d 3xui_app python3 /tmp/test-echo.py "
-                          "&& echo OK") == "OK", "private echo service")
-    time.sleep(2)
+def forward_traffic(vm):
+    # Reuse one QEMU mapping per transport across suspend/resume. A second
+    # forward to the same guest UDP socket leaves two possible return paths.
+    endpoints = []
     for proto, kind in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
         with socket.socket(type=kind) as reservation:
             reservation.bind((vm.HOST, 0))
             local = reservation.getsockname()[1]
         vm.forward(PORT, proto, host_port=local)
+        endpoints.append((proto, kind, local))
+    return endpoints
+
+
+def traffic(vm, endpoints):
+    code = base64.b64encode(ECHO).decode()
+    vm.require(vm.console("echo " + code + " | base64 -d | docker exec -i 3xui_app "
+                          "sh -c 'cat >/tmp/test-echo.py' && docker exec -d 3xui_app python3 /tmp/test-echo.py "
+                          "&& echo OK") == "OK", "private echo service")
+    time.sleep(2)
+    for proto, kind, local in endpoints:
+        vm.report("Checking Xray echo over " + proto)
         with socket.socket(type=kind) as client:
             client.settimeout(10)
             client.connect((vm.HOST, local))
@@ -245,7 +255,8 @@ def drill(vm, role, shared):
         observed = backend.recovery(state)
         vm.require(observed["status"] == "clean" and
                    observed["docker"] == [f"{p}/{t}" for p, t in sorted(managed)], "exact publications")
-        traffic(vm)
+        endpoints = forward_traffic(vm)
+        traffic(vm, endpoints)
         snapshot = backend.connect("guest", lambda _: None)
         vm.require(len(snapshot["clients"]) == 2, "desktop snapshot")
         if role == "target":
@@ -264,7 +275,7 @@ def drill(vm, role, shared):
             vm.require(vm.panel_snapshot(state)[:3] == before, "source after target restore")
             vm.require(backend.recovery(state)["status"] == "clean", "source final inspection")
             vm.require(info == run("verify"), "original backup unchanged")
-            traffic(vm)
+            traffic(vm, endpoints)
         vm.report("Server data " + role + " verified with fresh SSH and panel login")
     finally:
         backend.close()
