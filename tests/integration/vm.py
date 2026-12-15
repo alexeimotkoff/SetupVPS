@@ -108,6 +108,12 @@ def cancel(*_):
 def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchange=None):
     panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target")
     prepare(home, distro, panel)
+    if (scenario == "target" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and not os.access("/dev/kvm", os.R_OK | os.W_OK)):
+        # A runner can recreate the device after the first guest boots. Renew the
+        # same per-runner ACL as the workflow, keeping both guests unprivileged.
+        subprocess.run(["sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:rw", "/dev/kvm"],
+                       check=True, timeout=15)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])

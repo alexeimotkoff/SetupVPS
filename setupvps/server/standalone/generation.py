@@ -153,7 +153,8 @@ def read_files():
             check(not path.is_symlink(), "files")
             if path.is_dir():
                 walk(path)
-            elif not path.name.endswith((".tmp", ".log", ".lock", ".pid", ".sock", "~")):
+            elif (not path.name.startswith(".vps-port-") and not re.search(r"\.log(?:\.|$)", path.name)
+                  and not path.name.endswith((".tmp", ".lock", ".pid", ".sock", "-shm", "-wal", "~"))):
                 add(path.relative_to(PROJECT).as_posix(), path)
 
     for folder in ("cert", "db"):

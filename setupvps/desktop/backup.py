@@ -88,7 +88,8 @@ class TaskDialog(FormDialog):
                 _fit_caption(caption, available)
             elif caption.minimumSizeHint().width() > available:
                 caption.setText(wrap_name(caption.text()))
-        for option in self.inputs.findChildren(QCheckBox) + self.inputs.findChildren(QPushButton):
+        body = self.scroll.widget()
+        for option in body.findChildren(QCheckBox) + body.findChildren(QPushButton):
             _fit_caption(option, available)
         # A form with a nested file row can compress Browse before wrapping.
         self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
