@@ -23,7 +23,7 @@ class RecoveryDialog(TaskDialog):
         ), "hint"))
         self.report = label()
         self.content.insertWidget(2, self.report)
-        self.confirm = QCheckBox(tr("Разрешаю восстановление и перерыв VPN", "Allow recovery and VPN interruption"))
+        self.confirm = QCheckBox(tr("Разрешаю перерыв VPN", "Allow VPN interruption"))
         self.rows.addRow(self.confirm)
         self.confirm.hide()
         self.button_row = self.add_buttons("", self.check)

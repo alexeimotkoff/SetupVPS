@@ -323,6 +323,11 @@ class ProfilePage(QWidget):
             actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             actions.addRow(export, check)
+            if self.has_panel:
+                from .recovery import RecoveryDialog, title
+                inspect = button(title(), "inspectRecovery", lambda: owner.file_dialog(RecoveryDialog(owner, state)))
+                self.header_buttons.append(inspect)
+                actions.addRow(None, inspect)
             heading.addLayout(actions)
         else:
             heading.addWidget(export)
@@ -343,10 +348,6 @@ class ProfilePage(QWidget):
         address_row = QHBoxLayout()
         address_row.addWidget(label(address, "muted"), 1)
         if self.ready:
-            if self.has_panel:
-                from .recovery import RecoveryDialog, title
-                inspect = button(title(), "inspectRecovery", lambda: owner.file_dialog(RecoveryDialog(owner, state)))
-                address_row.addWidget(inspect)
             console = button(tr("SSH-консоль", "SSH console"), "openConsole", owner.open_console)
             self.online_buttons.append(console)
             address_row.addWidget(console)
