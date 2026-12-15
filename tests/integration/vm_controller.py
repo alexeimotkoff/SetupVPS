@@ -75,13 +75,13 @@ def console(command, timeout=10, *, booting=False):
     raise TimeoutError("Guest console unavailable")
 
 
-def forward(port, proto="tcp"):
+def forward(port, proto="tcp", host_port=None):
     # Forward exactly the port the real provisioner allocated.
     require(type(port) is int and 10001 <= port <= 65535, "allocated port")
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(5)
         channel.connect(str(HOME / "monitor"))
-        for command in ("", f"hostfwd_add lan {proto}:{HOST}:{port}-:{port}\n"):
+        for command in ("", f"hostfwd_add lan {proto}:{HOST}:{host_port or port}-:{port}\n"):
             channel.sendall(command.encode())
             data = b""
             while b"(qemu) " not in data:
@@ -640,6 +640,9 @@ def smoke(distro, port, scenario):
     if scenario in ("source", "target"):
         from .server_drill import drill
         return drill(sys.modules[__name__], scenario, Path(os.environ["SETUPVPS_DRILL"]))
+    if scenario in ("ssh", "speedtest"):
+        from .server_drill import metadata_only
+        metadata_only(sys.modules[__name__])
     if scenario == "panel":
         recovery_inspection()
     if scenario == "ssh":

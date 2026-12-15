@@ -96,6 +96,32 @@ class ServerArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "metadata"):
                 remote.preflight({}, raw)
 
+    def test_require_referenced_certificate_and_reject_pending_ownership(self):
+        data = database()
+        for path in ("/root/cert/missing.crt", "/tmp/bad", "/etc/x-ui/../../tmp/bad"):
+            data["rows"]["settings"].append({"key": "webCertFile", "value": path})
+            parts = {**files(), "postgres.json": records.encode(data)}
+            with self.assertRaises(ValueError):
+                gen.unpack(gen.manifest(ID, "operator", APPS, VERSIONS, ROLES, parts))
+            data["rows"]["settings"].pop()
+        parts = files()
+        parts["trojan-443.json"] = records.encode(dict(records.decode(parts["trojan-443.json"]), enabling=True))
+        with self.assertRaisesRegex(ValueError, "pending"):
+            gen.unpack(gen.manifest(ID, "operator", APPS, VERSIONS, ROLES, parts))
+
+    def test_lost_transfer_wrong_source_and_busy_session_preserve_old_file(self):
+        self.path.write_bytes(b"prior")
+        state = dict(installation=ID, username="different", alias="test")
+        backend = SimpleNamespace(sshdir=self.path.parent / "ssh", is_connected=lambda *a: False)
+        for error in (archive.failure("transfer"), None):
+            with patch.object(archive, "exchange", return_value=payload(), side_effect=error), \
+                    self.assertRaises(archive.BackupError):
+                archive.operate(backend, state, "export", self.path, self.password, "", None, lambda _: None)
+            self.assertEqual(self.path.read_bytes(), b"prior")
+        backend.is_connected = lambda *a: True
+        with patch.object(archive, "exchange", side_effect=AssertionError), self.assertRaises(archive.BackupError):
+            archive.operate(backend, state, "undo", "", "", "", None, lambda _: None)
+
     def test_existing_archive_survives_no_space_failed_publication_and_cancel(self):
         self.path.write_bytes(b"prior")
         cancel = threading.Event()
@@ -115,7 +141,9 @@ class ServerArchiveTests(unittest.TestCase):
         original = archive.save(self.path, self.password, payload())
         archive.save(self.path, self.password, payload())
         with patch.object(archive, "exchange", side_effect=AssertionError), self.assertRaises(archive.BackupError):
-            archive.operate(None, None, "apply", self.path, self.password, "", None, lambda _: None, original)
+            backend = SimpleNamespace(is_connected=lambda *a: False)
+            state = {"alias": "test", "installation": ID}
+            archive.operate(backend, state, "apply", self.path, self.password, "", None, lambda _: None, original)
 
     @unittest.skipUnless(os.name == "posix", "SSH helper runs on POSIX")
     def test_real_in_memory_reader_handles_truncated_input_without_dispatch(self):
@@ -129,6 +157,33 @@ class ServerArchiveTests(unittest.TestCase):
 
 
 class ServerDialogTests(DesktopUiCase):
+    def test_close_and_second_submit_during_export(self):
+        active, release = threading.Event(), threading.Event()
+
+        def working(*args):
+            active.set()
+            release.wait(5)
+            return {}
+
+        self.button(self.window.page, "serverData")
+        form = self.window.active_file_dialog
+        form.file.setText("test.svbackup")
+        form.confirm.setChecked(True)
+        with patch.object(archive, "operate", side_effect=working) as job:
+            form.submit.click()
+            try:
+                self.until(active.is_set)
+                form.submit.click()
+                form.reject()
+                self.assertTrue(form.isVisible())
+                self.window.close()
+                self.assertTrue(self.window.busy)
+                self.assertFalse(form.cancel.is_set())
+                job.assert_called_once()
+            finally:
+                release.set()
+            self.until(lambda: self.window.closed and not self.window.busy)
+
     def test_offline_file_and_narrow_dialog(self):
         from setupvps.desktop.backup import ServerDialog
         from PySide6.QtWidgets import QPushButton
@@ -152,6 +207,9 @@ class ServerDialogTests(DesktopUiCase):
             self.assertFalse(form.confirm.isHidden())
             self.assertFalse(form.confirm.isChecked())
             self.assertFalse(form.findChild(QPushButton, "browse").isEnabled())
+            form.mode.setCurrentIndex(form.mode.findData("verify"))
+            self.assertTrue(form.password.isEnabled())
+            self.assertTrue(form.findChild(QPushButton, "browse").isEnabled())
             form.reject()
         self.button(self.window, "restoreBackup")
         self.button(self.window.active_file_dialog, "checkServerFile")
@@ -160,3 +218,194 @@ class ServerDialogTests(DesktopUiCase):
         self.assertEqual(form.mode.currentData(), "verify")
         self.assertFalse(self.backend.network)
         form.reject()
+
+@unittest.skipUnless(os.name == "posix", "The server runs on POSIX")
+class RecoveryFailures(unittest.TestCase):
+    """Real file moves, flock and restart from disk. Stand-ins for Docker and the SQL catalog."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = root = Path(tmp.name)
+        self.request = dict(installation=ID, username="operator", roles=ROLES, apps=APPS, path="/test/")
+        self.active, self.previous = root / gen.ACTIVE, root / gen.PREVIOUS
+        self.catalog = {"xui": "1"}
+        self.ident = {"container": "postgres", "started": "now", "database": "123|1"}
+        self.started, self.cut = True, None
+        self.original = files()
+        self.original.pop("postgres.json")
+        self.original["db/settings"] = b"old"
+        self.original["cert/site.crt"] = b"old"
+        self.original["trojan-443.json"] = b'{"address":"192.0.2.9","tag":"old","email":"old"}'
+        for name, value in self.original.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(value)
+        (root / "install.lock").touch()
+        (root / "public-ip").write_text("192.0.2.11")
+        self.enter(patch.multiple(remote, DATA=root, PROJECT=root, ACTIVE=self.active, PREVIOUS=self.previous))
+        self.enter(patch.multiple(gen, DATA=root, PROJECT=root))
+        self.enter(patch.object(ingress, "CONFIG", root / "ingress.nft"))
+        self.enter(patch.object(ports, "Stack", return_value=self))
+        self.enter(patch.object(ports, "inspect_locked", return_value={"status": "clean"}))
+        self.enter(patch.object(gen, "components", return_value=(self, VERSIONS)))
+        self.enter(patch.object(gen, "verify_panel", side_effect=lambda *a: self.interrupt("verify")))
+        self.enter(patch.object(records, "sql", side_effect=self.query))
+        self.enter(patch.object(records, "populate", side_effect=lambda *a: self.interrupt("import")))
+        self.snapshot = self.enter(patch.object(records, "snapshot", return_value=database()))
+        rename = remote.rename
+
+        def replace(source, dest):
+            rename(source, dest)
+            self.interrupt(dest.name)
+
+        self.enter(patch.object(remote, "rename", side_effect=replace))
+
+    def enter(self, mock):
+        result = mock.start()
+        self.addCleanup(mock.stop)
+        return result
+
+    def interrupt(self, label):
+        if self.cut == label:
+            self.cut = None
+            raise SystemExit(75)
+
+    def query(self, container, database, query):
+        self.assertEqual((container, database), ("postgres", "postgres"))
+        parts = query.rstrip(";").split()
+        if query.startswith("SELECT system_identifier"):
+            return "123"
+        if query.startswith("SELECT oid"):
+            return self.catalog.get(query.split("'")[1], "")
+        if parts[0] == "CREATE":
+            self.catalog[parts[2]] = "2"
+            self.interrupt("create")
+        elif parts[0] == "ALTER":
+            self.assertNotIn(parts[-1], self.catalog)
+            self.catalog[parts[-1]] = self.catalog.pop(parts[2])
+            self.interrupt("switch" if parts[2] == "xui" else "activated")
+        elif parts[0] == "DROP":
+            self.assertNotEqual(parts[2], "xui")
+            self.catalog.pop(parts[2])
+        else:
+            self.fail("unexpected statement")
+
+    def inspect(self, name):
+        return {"id": name}
+
+    def database(self, expected=None):
+        value = dict(self.ident, database="123|" + self.catalog["xui"])
+        if expected is not None:
+            self.assertEqual(expected, value)
+        return value
+
+    def settings(self, roles):
+        return "/test/"
+
+    def ingress(self, action):
+        self.assertEqual(action, "--sync")
+
+    def compose(self, *args, **kwargs):
+        self.assertEqual(args[0], "stop")
+        self.started = False
+        self.interrupt("stop")
+
+    def up(self):
+        self.started = True
+        self.interrupt("start")
+
+    def health(self, port, path, managed):
+        self.assertTrue(self.started)
+        self.assertEqual((self.root / gen.PUBLICATIONS).read_bytes(), ports.port_text(managed).encode())
+
+    def call(self, action, expected=None):
+        return remote.execute(dict(self.request, action=action, expected=expected), payload())
+
+    def unchanged(self):
+        self.assertEqual(self.catalog, {"xui": "1"})
+        self.assertTrue(self.started)
+        self.assertEqual(gen.read_files(), self.original)
+        self.assertFalse(self.active.exists() or self.previous.exists() or list(self.root.glob(".restore-*")))
+        with ports.installation_lock(self.root, mode="rb"):
+            pass
+
+    def test_restart_after_each_destructive_step_and_during_rollback(self):
+        for step in ("stop", "create", "import", "prior-db", "db", "prior-cert", "cert",
+                     "switch", "activated", "start", "verify"):
+            with self.subTest(step=step):
+                ready = self.call("plan")
+                self.cut = step
+                with self.assertRaises(SystemExit):
+                    self.call("apply", ready.decode())
+                self.assertTrue(self.active.is_file())
+                with self.assertRaises(ports.OperatorError):
+                    self.call("export")
+                if step == "activated":
+                    self.cut = "failed-db"
+                    with self.assertRaises(SystemExit):
+                        self.call("undo")
+                self.assertEqual(self.call("undo"), b"rolled-back")
+                self.unchanged()
+
+    def test_successful_generation_retained_until_undo_or_keep(self):
+        for choice in ("undo", "keep"):
+            self.assertEqual(self.call("apply", self.call("plan").decode()), b"verified")
+            self.assertEqual(self.catalog["xui"], "2")
+            self.assertTrue(self.previous.is_file())
+            with self.assertRaisesRegex(ValueError, "previous"):
+                self.call("plan")
+            self.call(choice)
+            if choice == "undo":
+                self.unchanged()
+            else:
+                self.assertEqual(self.catalog, {"xui": "2"})
+                self.assertFalse(self.previous.exists())
+                self.assertEqual((self.root / "cert/site.crt").read_bytes(), b"private-cert")
+                with self.assertRaisesRegex(ValueError, "absent"):
+                    self.call("undo")
+
+    def test_unavailable_database_automatic_rollback_and_stale_preview(self):
+        ready = self.call("plan").decode()
+        with patch.object(records, "populate", side_effect=ConnectionError), self.assertRaisesRegex(ValueError, "reverted"):
+            self.call("apply", ready)
+        self.unchanged()
+        self.snapshot.return_value["rows"]["clients"][0]["email"] = "changed"
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.call("apply", ready)
+        self.unchanged()
+
+    def test_concurrent_operation_pending_journal_and_port_conflict(self):
+        with ports.installation_lock(self.root, mode="rb"), self.assertRaises(ports.OperatorError):
+            self.call("plan")
+        marker = self.root / ports.JOURNAL
+        marker.write_text("invalid")
+        with self.assertRaisesRegex(ValueError, "pending"):
+            self.call("undo")
+        self.assertEqual(marker.read_text(), "invalid")
+        self.request["roles"] = dict(ROLES, ssh=443)
+        with self.assertRaisesRegex(ValueError, "port"):
+            self.call("plan")
+        self.unchanged()
+
+    def test_export_restarts_after_failed_read_and_never_uses_pending_state(self):
+        with patch.object(ports, "command") as command, patch.object(records, "snapshot", side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                self.call("export")
+            commands = [c.args[0][:2] for c in command.call_args_list]
+            self.assertEqual(commands, [["systemd-run", "--quiet"], ["docker", "stop"],
+                                        ["docker", "start"], ["systemctl", "stop"]])
+        self.unchanged()
+        self.active.write_text("invalid")
+        with patch.object(ports, "DATA", self.root):
+            self.assertEqual(ports.diagnose(True), {"status": "restore"})
+        with self.assertRaises(ports.OperatorError):
+            self.call("export")
+        self.assertEqual(self.active.read_text(), "invalid")
+
+    def test_unavailable_docker_panel_and_postgres_do_not_stop_the_source(self):
+        for error in (OSError, TimeoutError, ConnectionError):
+            with patch.object(gen, "components", side_effect=error), patch.object(ports, "command") as command:
+                with self.assertRaises(error):
+                    self.call("export")
+                command.assert_not_called()
+                self.unchanged()

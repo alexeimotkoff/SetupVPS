@@ -139,6 +139,20 @@ exec "$@" """
             env["SETUPVPS_TEST_BASELINE"] = str(desktop_baseline.resolve(strict=True))
         with process(["dbus-run-session", "--", "sh", "-ec", session, "sh", sys.executable, "-B", "-m",
                       "tests.integration.vm_controller", distro, port, scenario], env=env) as controller:
+            if scenario == "source":
+                deadline = time.monotonic() + 2700
+                while not (Path(exchange) / "ready").exists():
+                    if controller.poll() is not None or guest.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError("Source verification failed")
+                    time.sleep(1)
+                # The target can only use the archive. Keep the original guest for a final check.
+                guest.send_signal(signal.SIGSTOP)
+                try:
+                    with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
+                        exercise(Path(directory), distro, False, "target", exchange=exchange)
+                finally:
+                    guest.send_signal(signal.SIGCONT)
+                (Path(exchange) / "restored").touch()
             if controller.wait(timeout=3000 if panel else 1200) or guest.poll() is not None:
                 raise RuntimeError("Guest verification failed")
 
@@ -158,9 +172,8 @@ def main():
     if args.scenario == "server":
         # A completely new disk, SSH identity and keyring for each side.
         with tempfile.TemporaryDirectory(prefix="setupvps-transfer-") as shared:
-            for role in ("source", "target"):
-                with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
-                    exercise(Path(directory), args.guest, False, role, exchange=shared)
+            with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
+                exercise(Path(directory), args.guest, False, "source", exchange=shared)
         return
     with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
         exercise(Path(directory), args.guest, args.cancel, args.scenario, args.desktop_baseline)

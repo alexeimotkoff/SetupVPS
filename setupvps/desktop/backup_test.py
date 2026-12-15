@@ -28,7 +28,7 @@ def exercise(temp):
     if os.name != "nt" and os.environ.get("SETUPVPS_TEST_KEYRING") != "1":
         if backup._open(backup._seal({"key": public}, password), password) != {"key": public}:
             raise RuntimeError("Backup codec self-test failed")
-        return
+        return server_file, password
     sshdir = temp / "source"
     state = dict(installation=str(uuid.uuid4()), layout=4, host="192.0.2.1", key=public,
                  root=profiles.password(), username="example", user_password=profiles.password(),
@@ -63,3 +63,4 @@ def exercise(temp):
             raise RuntimeError("Restored profile unavailable")
     finally:
         backend.close()
+    return server_file, password

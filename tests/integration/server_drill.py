@@ -1,13 +1,17 @@
-"""Two disposable guests. Only the encrypted generation and a random test passphrase survive the source."""
+"""Restore a disposable guest while the original is suspended, then recheck both."""
 
 import base64
 import contextlib
+import json
 import os
 import secrets
 import socket
 import subprocess
+import tempfile
 import threading
 import time
+from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 from setupvps import openssh
@@ -39,6 +43,24 @@ worker.join()
 """
 
 
+def metadata_only(vm):
+    backend = DesktopBackend()
+    try:
+        state = backend.profile("guest")
+        before = vm.recovery_fingerprint(state)
+        with tempfile.TemporaryDirectory(dir=vm.HOME) as folder:
+            path = Path(folder) / "test.svbackup"
+            password = secrets.token_hex(32)
+            info = archive.operate(backend, state, "export", path, password, "", None, lambda _: None)
+            data, checked = archive.read(path, password)
+            vm.require(info == checked and info["apps"] == state["app_status"] and
+                       generation.unpack(data)[1:] == ({}, None, set()), "metadata only")
+        vm.require(vm.recovery_fingerprint(state) == before, "unchanged SSH-only or Speedtest guest")
+        vm.report("Installation metadata exported and checked offline")
+    finally:
+        backend.close()
+
+
 @contextlib.contextmanager
 def tunnel(vm, state):
     with subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
@@ -56,10 +78,13 @@ def traffic(vm):
                           "&& echo OK") == "OK", "private echo service")
     time.sleep(2)
     for proto, kind in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
-        vm.forward(PORT, proto)
+        with socket.socket(type=kind) as reservation:
+            reservation.bind((vm.HOST, 0))
+            local = reservation.getsockname()[1]
+        vm.forward(PORT, proto, host_port=local)
         with socket.socket(type=kind) as client:
             client.settimeout(10)
-            client.connect((vm.HOST, PORT))
+            client.connect((vm.HOST, local))
             token = os.urandom(24)
             client.sendall(token)
             vm.require(client.recv(1024) == token, "Xray loopback echo over " + proto)
@@ -82,8 +107,10 @@ def seed(vm, state, backend):
         vm.require(len(rows) == 2, "two synthetic inbounds")
         vps_client.add_client(panel, rows, "second", {"fixture"}, notify=lambda _: None)
     # Allow exactly this guest-local test endpoint before the default private-network drop.
-    sql = """UPDATE settings SET value=jsonb_insert(value::jsonb,'{routing,rules,0}',
-        '{"type":"field","ip":["127.0.0.1"],"port":"29992","outboundTag":"direct"}'::jsonb)::text
+    sql = """UPDATE settings SET value=jsonb_insert(jsonb_insert(value::jsonb,'{routing,rules,0}',
+        '{"type":"field","ip":["127.0.0.1"],"port":"29992","outboundTag":"test-echo"}'::jsonb),
+        '{outbounds,-1}', '{"tag":"test-echo","protocol":"freedom","settings":{"finalRules":[
+        {"action":"allow","ip":["127.0.0.1"],"port":"29992"},{"action":"block"}]}}'::jsonb,true)::text
         WHERE key='xrayTemplateConfig' RETURNING 1;"""
     vm.require(vm.console("echo " + base64.b64encode(sql.encode()).decode() +
                           " | base64 -d | docker exec -i 3xui_postgres psql -XAtq -U xui -d xui") == "1",
@@ -97,19 +124,52 @@ def seed(vm, state, backend):
     backend.disconnect("guest")
 
 
-def reboot(vm, state):
+def reboot(vm, state, *, interrupted=False):
+    prior = UUID(vm.console(f"cat {vm.BOOT}"))
     vm.require(vm.console("systemctl reboot --no-block && echo OK") == "OK", "reboot target")
     deadline = time.monotonic() + 200
     while time.monotonic() < deadline:
         try:
             boot = vm.login("guest", f"id -un && cat /etc/setup-vps-install-id {vm.BOOT}")
-            if boot[:2] == [state["username"], state["installation"]] and UUID(boot[2]) != UUID(state["os_update_boot"]):
-                if vm.console("docker top 3xui_app -eo comm | grep -q '^xray' && echo OK") == "OK":
+            if boot[:2] == [state["username"], state["installation"]] and UUID(boot[2]) != prior:
+                test = ("docker exec 3xui_postgres pg_isready -q -U xui -d postgres" if interrupted
+                        else "docker top 3xui_app -eo pid,comm | grep -q ' xray'")
+                if vm.console(test + " && echo OK") == "OK":
                     return
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         time.sleep(3)
     raise RuntimeError("reboot")
+
+
+def interrupted_restore(vm, backend, state, run):
+    # Terminate only the in-memory test helper after both renames, before service startup.
+    before = run("plan")
+    loader = archive.server_script
+    hook = """
+restore = sys.modules['server_data'].Restore
+checkpoint = restore.checkpoint
+def interrupt(self, phase):
+    checkpoint(self, phase)
+    if phase == 'verify':
+        os._exit(73)
+restore.checkpoint = interrupt
+"""
+    with patch.object(archive, "server_script", lambda entry, names: loader(hook + entry, names)):
+        try:
+            run("apply", before)
+        except archive.BackupError as error:
+            vm.require(str(error) == str(archive.failure("transfer")), "lost SSH reply")
+        else:
+            raise AssertionError("Interrupted switch reported success")
+    vm.require(backend.recovery(state)["status"] == "restore", "durable checkpoint")
+    reboot(vm, state, interrupted=True)
+    vm.require(backend.recovery(state)["status"] == "restore", "checkpoint after reboot")
+    run("undo")
+    vm.require(backend.recovery(state)["status"] == "clean", "rollback verification")
+    with tunnel(vm, state) as panel:
+        vm.require(vps_client.inventory(panel) == ([], []), "original target data")
+    vm.report("Interrupted database switch, reboot, SSH and rollback verified")
 
 
 def drill(vm, role, shared):
@@ -145,6 +205,7 @@ def drill(vm, role, shared):
         vm.require(info["clients"] == 2 and info["inbounds"] == 3, "offline inventory")
         if role == "target":
             vm.require(info["source"] != state["installation"], "new installation")
+            interrupted_restore(vm, backend, state, run)
             run("apply", run("plan"))
             reboot(vm, state)
         _, files, db, managed = generation.unpack(archive.read(path, password)[0])
@@ -157,7 +218,6 @@ def drill(vm, role, shared):
                 vm.require(c["id"] == source["id"] and c["password"] == source["password"], "client credentials")
                 expected = sorted(r["inbound_id"] for r in db["rows"]["client_inbounds"] if r["client_id"] == c["id"])
                 vm.require(sorted(c["inboundIds"]) == expected, "exact assignment")
-            import json
             template = next(row["value"] for row in db["rows"]["settings"] if row["key"] == "xrayTemplateConfig")
             vm.require(vps_trojan.panel_template(panel)["routing"] == json.loads(template)["routing"], "routes")
         for name in ("test.crt", "test.key"):
@@ -176,6 +236,17 @@ def drill(vm, role, shared):
             vm.require(run("export", file=shared / "second.svbackup")["clients"] == 3, "backup after restore")
             run("keep")
             vm.require(backend.recovery(state)["status"] == "clean", "final inspection")
+        else:
+            backend.disconnect("guest")
+            (shared / "ready").touch()
+            deadline = time.monotonic() + 3000
+            while not (shared / "restored").exists():
+                vm.require(time.monotonic() < deadline, "target restore timeout")
+                time.sleep(2)
+            vm.require(vm.panel_snapshot(state)[:3] == before, "source after target restore")
+            vm.require(backend.recovery(state)["status"] == "clean", "source final inspection")
+            vm.require(info == run("verify"), "original backup unchanged")
+            traffic(vm)
         vm.report("Server data " + role + " verified with fresh SSH and panel login")
     finally:
         backend.close()

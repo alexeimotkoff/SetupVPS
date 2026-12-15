@@ -42,6 +42,7 @@ ERRORS = {
                  "Unconfirmed transfer. Check the VPS before retrying or undoing."),
     "verify": ("Проверка служб или данных не прошла.", "Service or data verification failed."),
     "unavailable": ("Проверьте доступ SSH, Docker, базу и панель.", "Check SSH access, Docker, database and panel."),
+    "connected": ("Сначала отключитесь от выбранного VPS.", "Disconnect from this VPS first."),
 }
 
 
@@ -103,7 +104,7 @@ def exchange(backend, state, action, payload=b"", expected=None, phrase="", canc
                    apps=plan, roles={k: v for k, v in state["ports"].items() if k != "local"},
                    length=len(payload), digest=generation.digest(payload))
     if applications.PANEL_APP in plan:
-        request.update(path=installer.saved_panel_path(state), password=installer.panel_password(state))
+        request.update(path=installer.saved_panel_path(state), password=installer.panel_password(state), db=state["db"])
     source = server_script("sys.modules['server_data'].serve()", MODULES)
     try:
         with backend.server_task(state, source, "--server-data", 900, cancel, phrase) as proc:
@@ -129,6 +130,8 @@ def exchange(backend, state, action, payload=b"", expected=None, phrase="", canc
 def operate(backend, state, action, path, password, phrase, cancel, progress, preview=None):
     path = Path(path)
     check_cancel(cancel)
+    if action != "verify" and backend.is_connected(state["alias"], state["installation"]):
+        raise failure("connected")
     if action in ("keep", "undo"):
         result = exchange(backend, state, action, phrase=phrase, cancel=cancel)
         if result != {"keep": b"kept", "undo": b"rolled-back"}[action]:
@@ -145,6 +148,9 @@ def operate(backend, state, action, path, password, phrase, cancel, progress, pr
         progress(tr("Проверка VPS и чтение данных…", "Checking VPS and collecting data…"))
         payload = exchange(backend, state, action, phrase=phrase, cancel=cancel)
         check_cancel(cancel)
+        meta = generation.unpack(payload)[0]
+        if meta["source"] != state["installation"] or meta["username"] != state["username"]:
+            raise failure("changed")
         progress(tr("Шифрование и проверка файла…", "Encrypting and verifying the file…"))
         return save(path, password, payload, cancel)
     progress(tr("Проверка архива…", "Verifying archive…"))

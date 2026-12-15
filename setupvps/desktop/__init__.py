@@ -128,16 +128,35 @@ def main():
         else:
             helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
         from .backup_test import exercise
-        exercise(temp)
+        server_file, password = exercise(temp)
         from .backup import ServerDialog
         from .recovery import RecoveryDialog
-        dialogs = (ServerDialog(window, None), RecoveryDialog(window, {"alias": "test"}))
-        for dialog in dialogs:
-            dialog.show()
-            app.processEvents()
-            if not dialog.isVisible() or not dialog.submit.isVisible():
-                raise RuntimeError("Server dialog did not open")
-            dialog.reject()
+        import time
+
+        def wait_for_job():
+            deadline = time.monotonic() + 30
+            while window.busy and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            if window.busy:
+                raise RuntimeError("Desktop self-test timed out")
+
+        wait_for_job()
+        dialog = ServerDialog(window, None)
+        window.file_dialog(dialog)
+        dialog.file.setText(str(server_file))
+        dialog.password.setText(password)
+        dialog.submit.click()
+        wait_for_job()
+        if dialog.message.isVisible() or dialog.file.text() or dialog.password.text():
+            raise RuntimeError("Offline server backup verification failed")
+        dialog.reject()
+        inspect = RecoveryDialog(window, {"alias": "test"})
+        window.file_dialog(inspect)
+        app.processEvents()
+        if not inspect.isVisible() or not inspect.submit.isVisible() or not inspect.submit.text():
+            raise RuntimeError("Inspection dialog did not open safely")
+        inspect.reject()
         app_files = [
             item for module in applications.APPLICATIONS.values() if module.server_module
             for item in (module.server_module + ".py", *module.server_assets)

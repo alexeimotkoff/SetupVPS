@@ -132,6 +132,12 @@ def populate(container, database, data):
     names = [identifier(t) for t in schema["tables"]]
     # The target can have empty foreign-key tables for client assignment guards.
     statements.append("TRUNCATE " + ",".join(names) + " CASCADE;")
+    # CREATE DATABASE ... TEMPLATE copies the target's log and IP history as well.
+    # Keep it only in the retained original, never associate it with restored IDs.
+    for name in sorted(EXCLUDED):
+        table = identifier(name)
+        statements.append(f"DO $$ BEGIN IF to_regclass('{table}') IS NOT NULL THEN "
+                          f"TRUNCATE {table}; END IF; END $$;")
     for name in schema["tables"]:
         table = identifier(name)
         if data["rows"][name]:

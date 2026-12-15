@@ -41,6 +41,37 @@ def filename(name):
     return name
 
 
+def check_certificates(rows, files):
+    def require(path):
+        if not path:
+            return
+        for prefix, root in (("/root/cert/", "cert/"), ("/etc/x-ui/", "db/")):
+            if path.startswith(prefix):
+                check(files.get(filename(root + path[len(prefix):])), "files")
+                return
+        raise ValueError("files")
+
+    def visit(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in ("certificateFile", "keyFile"):
+                    require(child)
+                else:
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    for row in rows["settings"]:
+        if row["key"] in ("webCertFile", "webKeyFile", "subCertFile", "subKeyFile"):
+            require(row["value"])
+        if row["key"] == "xrayTemplateConfig" and row["value"]:
+            visit(records.decode(row["value"]))
+    for row in rows["inbounds"]:
+        if row.get("stream_settings"):
+            visit(records.decode(row["stream_settings"]))
+
+
 def manifest(source, user, apps, versions, roles, files):
     index = {name: [len(raw), digest(raw)] for name, raw in files.items()}
     meta = dict(format=1, source=source, username=user, created=int(time.time()), apps=apps,
@@ -86,11 +117,13 @@ def unpack(raw):
     check(files["ingress.nft"] == ingress.nft_rules(roles["ssh"], managed).encode())
     db = records.decode(files.pop("postgres.json"))
     records.validate(db)
+    check_certificates(db["rows"], files)
     check(any(row["username"] == meta["username"] for row in db["rows"]["users"]), "account")
     for name in files:
         match = re.fullmatch(OWNER, name)
         if match:
             owner = records.decode(files[name])
+            check("enabling" not in owner, "pending")
             check(int(match[1]) <= 65535 and all(isinstance(owner[key], str) for key in ("address", "tag", "email")))
     return meta, files, db, managed
 
@@ -114,13 +147,19 @@ def read_files():
         check(len(raw) == st.st_size and st.st_mtime_ns == path.lstat().st_mtime_ns, "changed")
         files[filename(name)] = raw
 
+    def walk(root):
+        # pathlib.rglob may silently skip a directory on an I/O or permission error.
+        for path in root.iterdir():
+            check(not path.is_symlink(), "files")
+            if path.is_dir():
+                walk(path)
+            elif not path.name.endswith((".tmp", ".log", ".lock", ".pid", ".sock", "~")):
+                add(path.relative_to(PROJECT).as_posix(), path)
+
     for folder in ("cert", "db"):
         root = PROJECT / folder
         check(root.is_dir() and not root.is_symlink(), "files")
-        for path in root.rglob("*"):
-            check(not path.is_symlink(), "files")
-            if not path.is_dir() and not path.name.endswith((".tmp", ".log", ".lock", ".pid", ".sock", "~")):
-                add(path.relative_to(PROJECT).as_posix(), path)
+        walk(root)
     for path in DATA.glob("trojan-*.json"):
         add(path.name, path)
     add("compose.yaml", PROJECT / "compose.yaml")
@@ -133,8 +172,8 @@ def resources(stack):
     ident = stack.database()
     size = int(records.sql(ident["container"], "xui", "SELECT pg_database_size(current_database());", readonly=True))
     check(size <= 128 * 1024**2, "size")
-    for path in (PROJECT, DATA):
-        check(shutil.disk_usage(path).free >= 2 * size + 3 * records.LIMIT, "space")
+    for path in (PROJECT, PROJECT / "pgdata", DATA):
+        check(shutil.disk_usage(path).free >= 2 * size + 3 * records.LIMIT + 256 * 1024**2, "space")
     return ident
 
 
@@ -154,6 +193,9 @@ def components(request):
     if PANEL not in apps:
         return None, versions
     check(ports.inspect_locked()["status"] == "clean", "pending")
+    env = (PROJECT / ".env").read_text()
+    check(env.splitlines() == ["POSTGRES_PASSWORD=" + request["db"], "PANEL_PORT=" + str(roles["panel"]),
+                               "XRAY_PORT=" + str(roles["inbound"])], "changed")
     stack = ports.Stack(PROJECT)
     versions[PANEL] = stack.panel_version()
     versions["xray"] = stack.compose("exec", "-T", "3xui", "sh", "-ec",
@@ -174,8 +216,8 @@ def verify_panel(stack, request):
     ports.wait_panel(roles["panel"], request["path"])
     panel_api.verify_login(roles["panel"], request["path"], request["username"], request["password"])
     for _ in range(20):
-        processes = ports.command(["docker", "top", "3xui_app", "-eo", "pid,comm"])
-        if any(row.split()[-1].startswith("xray") for row in processes.splitlines() if row.strip()):
+        processes = stack.compose("exec", "-T", "3xui", "sh", "-c", "cat /proc/[0-9]*/comm 2>/dev/null || true")
+        if any(name.startswith("xray") for name in processes.splitlines()):
             return
         time.sleep(1)
     raise ValueError("verify")

@@ -88,7 +88,7 @@ class TaskDialog(FormDialog):
                 _fit_caption(caption, available)
             elif caption.minimumSizeHint().width() > available:
                 caption.setText(wrap_name(caption.text()))
-        for option in self.inputs.findChildren(QCheckBox):
+        for option in self.inputs.findChildren(QCheckBox) + self.inputs.findChildren(QPushButton):
             _fit_caption(option, available)
         # A form with a nested file row can compress Browse before wrapping.
         self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -269,13 +269,15 @@ class RestoreDialog(FileDialog):
         ), "hint")
         self.content.insertWidget(0, self.info)
         self.offline = button(tr("Проверить .svbackup", "Check .svbackup"), "checkServerFile", self.server_file)
-        self.rows.addRow(self.offline)
+        self.content.insertWidget(1, self.offline)
         self.preview = None
         self.button_row = self.add_buttons(tr("Проверить резервную копию", "Verify backup"), self.proceed)
         self.initial = self.info.text(), self.submit.text()
 
     def server_file(self):
         owner = self.parent()
+        if owner.busy:
+            return
         self.reject()
         owner.file_dialog(ServerDialog(owner, None))
 
@@ -287,6 +289,7 @@ class RestoreDialog(FileDialog):
             self.password.clear()
             self.phrase.clear()
             self.inputs.show()
+            self.offline.show()
             self.password.setFocus()
         super().error(text)
 
@@ -334,6 +337,7 @@ class RestoreDialog(FileDialog):
             return
         self.preview = result
         self.inputs.hide()
+        self.offline.hide()
         apps = ", ".join(["SSH", *(APPLICATIONS[app].name for app in result.apps)])
         text = tr("Резервная копия исправна.", "Backup verified.") + f"  {wrap_name(result.alias)}  ·  {apps}\n"
         text += tr("Конфликтов нет. При восстановлении потребуется доступ к хранилищу паролей этого ПК. "
@@ -489,7 +493,7 @@ class ServerDialog(FileDialog):
         self.fit()
 
     def reject(self):
-        if not self.writing or self.parent().closing_after_job:
+        if not self.writing or (self.parent().closing_after_job and not self.parent().busy):
             super().reject()
 
     def proceed(self):
