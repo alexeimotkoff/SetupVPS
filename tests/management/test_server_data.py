@@ -366,8 +366,11 @@ class RecoveryFailures(unittest.TestCase):
 
     def test_unavailable_database_automatic_rollback_and_stale_preview(self):
         ready = self.call("plan").decode()
-        with patch.object(records, "populate", side_effect=ConnectionError), self.assertRaisesRegex(ValueError, "reverted"):
+        with patch.object(records, "populate", side_effect=ConnectionError), \
+                self.assertRaisesRegex(ValueError, "^reverted-loading$"):
             self.call("apply", ready)
+        for phase in remote.PHASES:
+            self.assertIn("reverted-" + phase, archive.ERRORS)
         self.unchanged()
         self.snapshot.return_value["rows"]["clients"][0]["email"] = "changed"
         with self.assertRaisesRegex(ValueError, "changed"):

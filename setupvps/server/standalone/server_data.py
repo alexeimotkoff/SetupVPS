@@ -21,6 +21,7 @@ else:
 check = records.check
 DATA, PROJECT = ports.DATA, ports.PROJECT
 ACTIVE, PREVIOUS = DATA / gen.ACTIVE, DATA / gen.PREVIOUS
+PHASES = ("staging", "stopping", "import", "loading", "files", "activate", "verify", "verified")
 
 
 def state_digest(request, files, identity, data):
@@ -256,11 +257,12 @@ def execute(request, raw):
             restore.apply(ident, current, files, data, managed)
         except Exception:
             if ACTIVE.exists():
+                phase = checkpoint.get("phase")
                 try:
                     restore.undo()
                 except Exception:
                     raise ValueError("interrupted") from None
-                raise ValueError("reverted") from None
+                raise ValueError("reverted-" + phase if phase in PHASES else "reverted") from None
             raise
         return b"verified"
 
@@ -285,7 +287,7 @@ def serve():
             code = "pending"
         if code not in ("invalid", "version", "changed", "account", "schema", "port", "previous", "metadata",
                         "interrupted", "reverted", "files", "space", "nodes", "size", "transfer", "absent",
-                        "verify", "pending"):
+                        "verify", "pending") and code not in {"reverted-" + phase for phase in PHASES}:
             code = "unavailable"
         print("ERROR", code)
         return

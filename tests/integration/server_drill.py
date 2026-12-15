@@ -4,6 +4,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -149,16 +150,31 @@ def interrupted_restore(vm, backend, state, run):
     hook = """
 restore = sys.modules['server_data'].Restore
 checkpoint = restore.checkpoint
+apply = restore.apply
 def interrupt(self, phase):
     checkpoint(self, phase)
     if phase == 'verify':
         os._exit(73)
+def trace_apply(self, *args):
+    try:
+        return apply(self, *args)
+    except Exception as exc:
+        import traceback
+        # Record only source locations. No parameters, SQL, file contents or exception text.
+        with open('/run/setupvps-test-restore', 'w') as stream:
+            for frame in traceback.extract_tb(exc.__traceback__)[-5:]:
+                stream.write(os.path.basename(frame.filename) + ' ' + str(frame.lineno) + '\\n')
+        raise
 restore.checkpoint = interrupt
+restore.apply = trace_apply
 """
     with patch.object(archive, "server_script", lambda entry, names: loader(hook + entry, names)):
         try:
             run("apply", before)
         except archive.BackupError as error:
+            for location in vm.console("cat /run/setupvps-test-restore").splitlines():
+                if re.fullmatch(r"(server_data|generation|vps_ports|vps_state|records)\.py [0-9]{1,5}", location):
+                    vm.report("Restore failure at " + location)
             vm.require(str(error) == str(archive.failure("transfer")), "lost SSH reply")
         else:
             raise AssertionError("Interrupted switch reported success")
