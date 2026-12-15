@@ -189,6 +189,22 @@ class _RootAccessFailed(ValueError):
     """The pinned SSH user was verified but su did not reach the installation."""
 
 
+def server_script(entry, extra=()):
+    """Load local, bundled modules in dependency order, entirely in the remote interpreter."""
+    names = ("setup_i18n", "vps_state", "vps_delete_journal", "ingress", "vps_ports", *extra)
+    sources = server.read_assets(name + ".py" for name in names)
+    loader = """import types, os, sys, json
+os.umask(0o077)
+os.environ.update(LC_ALL='C', PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
+for filename, source in SOURCES.items():
+    name = filename[:-3]
+    mod = sys.modules[name] = types.ModuleType(name)
+    mod.__file__ = '/usr/local/libexec/setup-vps/' + filename
+    exec(compile(source, filename, 'exec'), mod.__dict__)
+"""
+    return ("SOURCES = " + ascii(sources) + "\n" + loader + entry).encode()
+
+
 @contextlib.contextmanager
 def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None):
     """Stream a one-shot helper through the pinned SSH process. No local TCP listener."""
@@ -205,8 +221,9 @@ def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None):
         with subprocess.Popen([*ssh, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW) as proc, \
                 openssh.ssh_deadline(proc, timeout, cancel_event=cancel_event):
+            source = script if isinstance(script, bytes) else (server.DIRECTORY / script).read_bytes()
             for marker, payload in ((b"SETUPVPS-SU", state["root"].encode("ascii") + b"\n"),
-                                    (b"SETUPVPS-READY", installer.wire_script((server.DIRECTORY / script).read_bytes()))):
+                                    (b"SETUPVPS-READY", installer.wire_script(source))):
                 expected = marker + b" " + installation.encode("ascii")
                 if not any(line.strip() == expected for line in proc.stdout):
                     status = proc.wait()
@@ -927,6 +944,45 @@ class DesktopBackend:
                 "Проверьте локальный профиль, исходный SSH-ключ и сохранённую идентичность сервера.",
                 "Check the local profile, original SSH key and saved host identity.",
             )) from None
+
+    @contextlib.contextmanager
+    def server_task(self, selected, script, mode, timeout, cancel, phrase):
+        from .archive import BackupError, PassphraseRequired
+
+        alias, installation = selected["alias"], selected["installation"]
+        with profiles.alias_lock(self.store, alias):
+            state = self._configured(alias, expected_installation=installation)
+            if selected != state:
+                raise BackupError(tr("Профиль изменился. Обновите список VPS.", "Profile changed. Reload the VPS list."))
+            try:
+                if phrase:
+                    self.unlock(alias, phrase, expected_installation=installation)
+                ssh = self._connection(state)
+            except KeyUnlockRequired:
+                raise PassphraseRequired(tr("Введите фразу SSH-ключа.", "Enter the SSH key passphrase.")) from None
+            with _verified_channel(ssh, state, script, mode, timeout, cancel) as proc:
+                yield proc
+            if self._configured(alias, expected_installation=installation) != state:
+                raise BackupError(tr("Профиль изменился. Проверьте VPS.", "Profile changed. Check the VPS."))
+
+    def recovery(self, selected, recover=False, cancel=None, phrase=""):
+        from .archive import BackupError
+        from ..server.vps_ports import describe
+
+        script = server_script("print(json.dumps(sys.modules['vps_ports'].diagnose(sys.argv[1] == '--recover')))")
+        try:
+            with self.server_task(selected, script, "--recover" if recover else "--inspect",
+                                  600 if recover else 90, cancel, phrase) as proc:
+                reply = json.loads(proc.stdout.readline(2**20))
+                if proc.wait():
+                    raise ConnectionError
+                describe(reply)
+                return reply
+        except BackupError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            raise BackupError(tr("Нет подтверждения от VPS. Проверьте SSH и повторите диагностику.",
+                                 "No confirmation from VPS. Check SSH and inspect again.")) from None
 
     def server_health(self, selected, cancel):
         alias, installation = selected["alias"], selected["installation"]

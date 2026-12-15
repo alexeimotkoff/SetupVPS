@@ -264,6 +264,52 @@ def recovery_fingerprint(state):
     return digest
 
 
+def recovery_inspection():
+    """Crash after the actual Compose update on this disposable VM only."""
+    from setupvps.desktop.backend import DesktopBackend
+
+    def fingerprint():
+        live = console(
+            "set -o pipefail; cd /var/lib/setup-vps && "
+            "{ sha256sum /root/3x-ui/security/ports/published /etc/setup-vps/ingress.*; "
+            "find . -maxdepth 1 -name '*.json' -exec sha256sum {} + | sort; "
+            "docker exec 3xui_postgres psql -XAtq -U xui -d xui -c "
+            "'SELECT * FROM clients ORDER BY id; SELECT * FROM client_inbounds ORDER BY client_id, inbound_id; "
+            "SELECT conname FROM pg_constraint ORDER BY conname'; } | sha256sum", timeout=30)
+        require(re.fullmatch(r"[a-f0-9]{64}  -", live), "journal and assignment fingerprint")
+        return live, recovery_fingerprint(state)
+
+    backend = DesktopBackend()
+    try:
+        state = backend.profile("guest")
+        for action in ("clean", "add", "remove"):
+            if action != "clean":
+                code = f"""
+from vps_ports import *
+class Interrupted(Stack):
+    def up(self):
+        super().up()
+        raise SystemExit(73)
+with installation_lock(DATA):
+    port = next(p for p in (29871,29872,29873,29874) if p not in port_roles(DATA).values())
+    item = (port, 'udp') if '{action}' == 'add' else (port_roles(DATA)['inbound'], 'tcp')
+    manage(PROJECT, DATA, Interrupted(PROJECT), '{action}', item)
+"""
+                command = ("cd /usr/local/libexec/setup-vps && echo " + base64.b64encode(code.encode()).decode()
+                           + " | python3 -B -c 'import base64,sys;exec(base64.b64decode(sys.stdin.read()))'; echo $?")
+                require(console(command, timeout=160) == "73", "interrupted " + action)
+            before = fingerprint()
+            result = backend.recovery(state)
+            require(result["status"] == ("clean" if action == "clean" else "pending"), "inspection " + action)
+            require(result == backend.recovery(state) and before == fingerprint(), "unchanged diagnostic state")
+            if action != "clean":
+                require(backend.recovery(state, True)["status"] == "recovered", "ordered recovery")
+                require(backend.recovery(state, True)["status"] == "clean", "idempotent recovery")
+            report("Pinned SSH inspection and state comparison passed for " + action)
+    finally:
+        backend.close()
+
+
 def desktop_recovery(state, panel, baseline):
     from tests.integration.desktop_recovery import run_desktop
     from tests.integration.recovery import wait_for_tunnel
@@ -591,6 +637,8 @@ def smoke(distro, port, scenario):
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
     verify_health(selected)
+    if scenario == "panel":
+        recovery_inspection()
     if scenario == "ssh":
         recovery_drill(state, rotate=True)
     else:
