@@ -127,7 +127,8 @@ def remove(panel, data, pins, action, target):
                                    "The 3xui container restarted. Select the record again."))
         token = uuid.uuid4().hex
         path = data / f"setup-vps-delete-{token}.json"
-        pending = {"action": action, "target": target, "generation": generation, "sending": False, "owner": False}
+        pending = {"action": action, "target": target, "generation": generation, "sending": False, "owner": False,
+                   "database": pins.stack.database()["database"]}
         atomic(path, json.dumps(pending).encode())
         try:
             protect(pins, "setup_vps_delete_" + token, action, target)

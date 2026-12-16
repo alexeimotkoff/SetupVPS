@@ -174,6 +174,12 @@ def owns_marker(data, target):
 def reconcile(data, pins, path, pending, manage_ports, *, keep_port=None):
     action, target = pending["action"], pending["target"]
     validate(action, target)
+    # Older deletion journals had no database identity. Still check isolation before touching guards.
+    database = pins.stack.database()["database"]
+    if "database" in pending and pending["database"] != database:
+        raise OperatorError(tr("База из журнала удаления изменилась.", "Deletion journal database changed."))
+    if pending.get("close_ports") and (action != INBOUND or target["node_id"] or not target["port"]):
+        raise OperatorError(tr("Некорректный журнал удаления.", "Invalid deletion journal."))
     guard = path.stem.replace("-", "_")
     if not re.fullmatch(r"setup_vps_delete_[0-9a-f]{32}", guard):
         raise ValueError(tr("Некорректный журнал удаления.", "Invalid deletion journal."))

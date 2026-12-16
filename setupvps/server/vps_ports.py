@@ -19,11 +19,12 @@ from urllib.parse import quote
 
 if __package__:
     from .setup_i18n import ArgumentParser, set_language, system_language, tr
-    from .vps_delete_journal import recover_all
+    from . import ingress, vps_delete_journal as deletion
     from .vps_state import OperatorError, atomic, finish
 else:
     from setup_i18n import ArgumentParser, set_language, system_language, tr
-    from vps_delete_journal import recover_all
+    import ingress
+    import vps_delete_journal as deletion
     from vps_state import OperatorError, atomic, finish
 
 PROJECT = Path("/root/3x-ui")
@@ -662,13 +663,26 @@ def write_list(project, items):
         atomic(path, value, 0o644)
 
 
-def recover(project, journal, roles, stack):
+def same_database(previous, db):
+    if isinstance(previous, list):
+        # Legacy journals only recorded [container ID, StartedAt].
+        return len(previous) == 2 and previous[0] == db["container"]
+    return previous["database"] == db["database"]
+
+
+def transaction(journal, block, inbound):
     record = json.loads(journal.read_bytes())
-    path = project / "compose.yaml"
     orig, new = (record[key].encode("ascii") for key in ("before", "after"))
+    desired, attempted = (set(Block(block.with_body(body), inbound).ports) for body in (orig, new))
+    if len(desired ^ attempted) != 1:
+        raise ValueError(tr("Повреждён журнал портов.", "Damaged port journal."))
+    return orig, new, desired, attempted, record["postgres"]
+
+
+def recover(project, journal, roles, stack):
+    path = project / "compose.yaml"
     block = Block(path.read_bytes(), roles["inbound"])
-    desired = Block(block.with_body(orig), roles["inbound"]).ports
-    attempted = Block(block.with_body(new), roles["inbound"]).ports
+    orig, new, desired, attempted, previous = transaction(journal, block, roles["inbound"])
     was_add = len(desired) < len(attempted)
 
     def restore_files():
@@ -682,13 +696,7 @@ def recover(project, journal, roles, stack):
         write_list(project, attempted)
     stack.ingress("--sync")
     db = stack.database()
-    previous = record["postgres"]
-    if isinstance(previous, list):
-        # Old journals only recorded [container ID, StartedAt].
-        same_database = len(previous) == 2 and previous[0] == db["container"]
-    else:
-        same_database = previous["database"] == db["database"]
-    if not same_database:
+    if not same_database(previous, db):
         raise ValueError(tr(
             "Не удалось подтвердить исходную базу PostgreSQL из журнала операции",
             "Could not verify the original PostgreSQL database from the operation journal",
@@ -708,7 +716,7 @@ def recover(project, journal, roles, stack):
     finish(journal)
 
 
-def manage(project, data, stack, action, item=None, *, verify_ready=None):
+def port_roles(data):
     roles = json.loads((data / "ports.json").read_bytes())
     if (
         set(roles) != {"ssh", "panel", "inbound"}
@@ -718,6 +726,11 @@ def manage(project, data, stack, action, item=None, *, verify_ready=None):
         or len(set(roles.values())) != 3
     ):
         raise ValueError(tr("Повреждён ports.json установщика", "The installer's ports.json file is damaged"))
+    return roles
+
+
+def manage(project, data, stack, action, item=None, *, verify_ready=None):
+    roles = port_roles(data)
     journal = data / JOURNAL
     if journal.exists():
         recover(project, journal, roles, stack)
@@ -839,7 +852,239 @@ def recover_deletions(stack, data, *, keep_port=None):
     """Reconcile port and deletion journals in order under the installation lock."""
     if (data / JOURNAL).exists():
         manage(stack.project, data, stack, "list")
-    recover_all(stack, data, manage, keep_port=keep_port)
+    deletion.recover_all(stack, data, manage, keep_port=keep_port)
+
+
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+          subprocess.SubprocessError)
+
+
+def firewall(roles):
+    # Avoid ufw status / iptables -C (xtables.lock). Check the saved UFW blocks,
+    # active services and the exact, stateless nft rendering saved at apply time.
+    for unit in ingress.FIREWALL_UNITS:
+        command(["systemctl", "is-active", "--quiet", unit])
+    rules = ingress.CONFIG.read_text()
+    allowed = set()
+    for proto, numbers in re.findall(r"^    (tcp|udp) dport \{ ([0-9, ]+) \} accept$", rules, re.M):
+        allowed.update((int(value), proto) for value in numbers.split(","))
+    allowed.discard((roles["ssh"], "tcp"))
+    if (rules != ingress.nft_rules(roles["ssh"], allowed)
+            or ingress.live_rules() != ingress.SNAPSHOT.read_text()):
+        raise ValueError
+    for path, prefix in ingress.ufw_files():
+        original = path.read_text()
+        if original != ingress.ufw_rules(original, prefix, roles["ssh"], allowed):
+            raise ValueError
+    return allowed
+
+
+def observe(roles):
+    # Do not invoke Compose (plugins may initialize state) or touch a stopped Docker socket.
+    command(["systemctl", "is-active", "--quiet", "docker.service"])
+
+    def container(name):
+        info = json.loads(command(["docker", "inspect", "--format", INFO, name]))
+        if (not info["running"] or info["all"] or not info["networks"]
+                or info["mode"] in ("host", "none") or info["mode"].startswith("container:")):
+            raise ValueError
+        return info, bindings(info["ports"])
+
+    _, rows = container("3xui_app")
+    panel = roles["panel"]
+    private = (panel, "tcp", panel, "127.0.0.1")
+    if private not in rows:
+        raise ValueError
+    rows.remove(private)
+    if any(host not in WILDCARDS or public != target or proto not in ("tcp", "udp")
+           for target, proto, public, host in rows):
+        raise ValueError
+    actual = {(number, proto) for number, proto, _, _ in rows}
+    try:
+        info, published = container("3xui_postgres")
+        if published:
+            raise ValueError
+        query = rb"""
+SELECT system_identifier, oid FROM pg_catalog.pg_control_system()
+CROSS JOIN pg_catalog.pg_database WHERE datname=current_database();
+SELECT EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conname ~ '^setup_vps_delete_');
+SELECT to_regclass('setup_vps.client_attach_pins') IS NOT NULL AS installed \gset
+\if :installed
+SELECT EXISTS (SELECT FROM setup_vps.client_attach_pins);
+\endif
+"""
+        lines = command(["docker", "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
+                               info["id"], "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "xui", "-d", "xui"],
+                              data=query).splitlines()
+        if len(lines) not in (2, 3) or not re.fullmatch(r"-?\d+\|\d+", lines[0]) or set(lines[1:]) - {"t", "f"}:
+            raise ValueError
+        return actual, {"database": lines[0], "container": info["id"]}, "t" in lines[1:]
+    except ERRORS:
+        return actual, None, None
+
+
+def deletion_effect(path, database, problems):
+    record = json.loads(path.read_bytes())
+    action, target = record["action"], record["target"]
+    deletion.validate(action, target)
+    if "database" in record and database and database["database"] != record["database"]:
+        problems.append("database")
+    if (not re.fullmatch("setup-vps-delete-[0-9a-f]{32}", path.stem)
+            or type(record["owner"]) is not bool or type(record["sending"]) is not bool):
+        raise ValueError
+    if record["sending"]:
+        container, started = record["generation"]
+        if not re.fullmatch("[a-f0-9]{64}", container) or not isinstance(started, str) or not started:
+            raise ValueError
+    scope = "client" if action == deletion.CLIENT else ("remote" if target["node_id"] else "local")
+    candidates = record.get("close_ports", [])
+    if (not isinstance(candidates, list) or set(candidates) - deletion.TRANSPORTS
+            or (candidates and (scope != "local" or not target["port"]))):
+        raise ValueError
+    return [scope, [str(target["port"]) + "/" + proto for proto in sorted(candidates)], record["sending"]]
+
+
+def inspect_locked():
+    roles = port_roles(DATA)
+    problems = []
+    report = {"conflicts": problems, "deletions": []}
+
+    def store(key, values):
+        report[key] = port_text(values).splitlines()
+
+    try:
+        block = Block((PROJECT / "compose.yaml").read_bytes(), roles["inbound"])
+        store("compose", block.ports)
+    except ERRORS:
+        block = None
+        problems.append("compose")
+    try:
+        path = PROJECT / PUBLISHED
+        published = ingress.vpn_ports(roles, path)
+        store("published", published)
+        if path.read_bytes() != port_text(published).encode() or not block or published != block.ports:
+            problems.append("published")
+    except ERRORS:
+        problems.append("published")
+    database = None
+    try:
+        actual, database, guards = observe(roles)
+        store("docker", actual)
+        if report["docker"] != report.get("compose") or any(p in reserved(roles) for p, _ in actual):
+            problems.append("docker")
+        if guards:
+            problems.append("guards")
+    except ERRORS:
+        problems.append("docker")
+    try:
+        store("firewall", firewall(roles))
+        if report["firewall"] != report.get("published") or report["firewall"] != report.get("docker"):
+            problems.append("firewall")
+    except ERRORS:
+        problems.append("firewall")
+    journal = DATA / JOURNAL
+    pending = journal.exists()
+    if pending:
+        try:
+            orig, new, before, after, previous = transaction(journal, block, roles["inbound"])
+            store("before", before)
+            store("after", after)
+            if block.body not in (orig, new):
+                problems.append("edited")
+            if database and not same_database(previous, database):
+                database = None
+        except ERRORS:
+            problems.append("journal")
+    if not database:
+        problems.append("database")
+    for path in sorted(DATA.glob("setup-vps-delete-*.json")):
+        pending = True
+        try:
+            report["deletions"].append(deletion_effect(path, database, problems))
+        except ERRORS:
+            problems.append("journal")
+    if (DATA / "initial-publication").exists():
+        problems.append("initial")
+    report["status"] = "pending" if pending else ("unknown" if problems else "clean")
+    return report
+
+
+def diagnose(recover=False):
+    try:
+        with installation_lock(DATA, mode="rb"):
+            report = inspect_locked()
+            if recover and report["status"] == "pending":
+                if {"journal", "edited", "initial"} & set(report["conflicts"]):
+                    report["status"] = "failed"
+                    return report
+                try:
+                    recover_deletions(Stack(PROJECT), DATA)
+                except ERRORS:
+                    report = inspect_locked()
+                    report["status"] = "failed"
+                else:
+                    report = inspect_locked()
+                    report["status"] = "recovered" if report["status"] == "clean" else "failed"
+            return report
+    except OperatorError:
+        return {"status": "busy"}
+    except ERRORS:
+        return {"status": "unknown"}
+
+
+def describe(report):
+    """Allowlist the wire fields before displaying anything from a VPS."""
+    status = {
+        "clean": ("Незавершённых операций нет.", "No pending operations."),
+        "pending": ("Есть незавершённые операции.", "Pending operations found."),
+        "failed": ("Восстановление не завершено. Проверьте конфликты.", "Recovery incomplete. Check conflicts."),
+        "recovered": ("Восстановление подтверждено.", "Recovery verified."),
+        "busy": ("Блокировка занята. Повторите позже.", "Installation lock busy. Retry later."),
+        "unknown": ("Не удалось подтвердить состояние VPS.", "Could not verify VPS state."),
+    }
+    problems = {
+        "journal": ("Журнал повреждён или недоступен", "Journal unreadable or damaged"),
+        "compose": ("Проверьте блок Compose", "Check the Compose block"),
+        "edited": ("Блок Compose изменён вручную", "Compose block changed manually"),
+        "published": ("Проверьте список публикаций", "Check publication file"),
+        "docker": ("Проверьте контейнеры и привязки", "Check containers and bindings"),
+        "firewall": ("Проверьте правила и службы", "Check firewall rules and services"),
+        "guards": ("Активны ограничения SQL", "SQL guards or assignment pins present"),
+        "initial": ("Завершите установку", "Finish installation"),
+        "database": ("Исходная база PostgreSQL не подтверждена", "Original PostgreSQL database unverified"),
+    }
+
+    def values(items):
+        if not isinstance(items, list) or not all(isinstance(item, str) and
+                re.fullmatch(r"[1-9]\d{0,4}/(tcp|udp)", item) for item in items):
+            raise ValueError
+        return ", ".join(items) or "—"
+
+    lines = [tr(*status[report["status"]])]
+    for key, ru, en in (("before", "До операции", "Before"), ("after", "Планировалось", "Proposed"),
+                        ("compose", "Compose", "Compose"), ("published", "Список на диске", "Publication file"),
+                        ("docker", "Docker", "Docker"), ("firewall", "Файрвол", "Firewall")):
+        if key in report:
+            lines.append(tr(ru, en) + "   " + values(report[key]))
+    if "before" in report:
+        lines.append(tr("Возврат к прежним портам. Удалённый порт останется закрытым до проверки базы и панели.",
+                        "Revert to previous ports. Removed ports stay closed until database and panel checks pass."))
+    for scope, candidates, sending in report.get("deletions", []):
+        name = {"local": ("Локальный вход", "Local inbound"), "remote": ("Удалённый узел", "Remote node"),
+                "client": ("Клиент", "Client")}[scope]
+        lines.append(tr(*name) + " · " + (tr("Закрыть, если свободны", "Close if unused") + " " + values(candidates)
+                                          if candidates else tr("Без смены портов", "No port changes")))
+        if sending:
+            lines.append(tr("Защита останется до завершения процесса панели.",
+                            "Guard retained while the original panel process is alive."))
+    if report.get("deletions"):
+        lines.append(tr("Проверить удаление и снять защиту, когда это безопасно. Запрос не повторяется.",
+                        "Check deletion and release guards when safe. No deletion request is resent."))
+    lines.extend("• " + tr(*problems[name]) for name in dict.fromkeys(report.get("conflicts", [])))
+    if report["status"] == "pending":
+        lines.append(tr("При восстановлении возможен перерыв в работе VPN и панели.",
+                        "Recovery may briefly interrupt VPN and panel access."))
+    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -850,7 +1095,13 @@ def main(argv=None):
         )
     )
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("list", help=tr("показать управляемые публикации", "list managed port mappings"))
+    commands.add_parser("list", help=tr("восстановить операции и показать порты", "recover pending changes and list ports"))
+    commands.add_parser("inspect", help=tr("проверить без изменений", "inspect without changes"))
+    recovery = commands.add_parser("recover", help=tr("восстановить, возможен перерыв VPN",
+                                                     "recover pending operations, VPN may disconnect"))
+    recovery.add_argument("--confirm", action="store_true", required=True,
+                          help=tr("подтвердить изменение портов и возможный перерыв VPN",
+                                  "allow port changes and possible VPN interruption"))
     for action in ("add", "remove"):
         commands.add_parser(action).add_argument("port", metavar=tr("ПОРТ[/tcp|/udp]", "PORT[/tcp|/udp]"))
     args = parser.parse_args(argv)
@@ -859,6 +1110,13 @@ def main(argv=None):
             "Запустите vps-port от root на установленном VPS",
             "Run vps-port as root on the installed VPS",
         ))
+    if args.action in ("inspect", "recover"):
+        report = diagnose(args.action == "recover")
+        print(describe(report))
+        if report["status"] not in ("clean", "recovered") and (
+                args.action == "recover" or report["status"] != "pending"):
+            raise SystemExit(1)
+        return
     item = parse_port(args.port) if args.action != "list" else None
     with installation_lock(DATA):
         stack = Stack(PROJECT)

@@ -323,6 +323,11 @@ class ProfilePage(QWidget):
             actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             actions.addRow(export, check)
+            if self.has_panel:
+                from .recovery import RecoveryDialog, title
+                inspect = button(title(), "inspectRecovery", lambda: owner.file_dialog(RecoveryDialog(owner, state)))
+                self.header_buttons.append(inspect)
+                actions.addRow(None, inspect)
             heading.addLayout(actions)
         else:
             heading.addWidget(export)
@@ -430,6 +435,8 @@ class ProfilePage(QWidget):
         self.gate.setObjectName("connectionGate")
         gate_layout = QVBoxLayout(self.gate)
         self.connect_button = button(tr("Подключиться", "Connect"), "connectVps", self.owner.connect_profile, True)
+        self.connect_button.setToolTip(tr("Подключение и обновление списков могут запустить восстановление.",
+                                          "Connecting and refreshing lists can trigger recovery."))
         gate_layout.addWidget(self.connect_button, 0, Qt.AlignmentFlag.AlignCenter)
 
         self.trojan = button(tr("Создать Trojan", "Create Trojan"), "createTrojan", self.owner.create_trojan, True)

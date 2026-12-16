@@ -221,6 +221,16 @@ If you already changed the administrator password or base path in 3x-ui, open **
 
 A failed check keeps the original profile. If the connection or save fails, retry with the same details to finish an interrupted digest update. Refresh the profile list if another process edited the profile. A rejected login can also mean the panel requires a second factor. This dialog supports the saved username and password sign-in only.
 
+<a name="diagnostics"></a>
+
+## Inspect pending changes
+
+Select a configured 3x-ui profile before connecting. Choose **Diagnostics → Inspect**. The app uses a separate pinned SSH process and verifies the user and installation. It runs the bundled reader in memory, even with older tools on the server. With current tools, root can run `vps-port inspect` directly. **Connect**, a list refresh and `vps-port list` may update tools or recover operations automatically.
+
+Compare the previous and proposed mappings, Compose, the publication file, Docker and the firewall. The report checks active services, the live nftables table against its saved snapshot and the managed UFW file blocks. It does not probe network reachability. Missing readings mean unknown. Repeat after a busy lock clears. The reader opens the existing lock without creating it, uses read-only SQL, and never starts Docker or runs a recovering list. Normal SSH, su and database access may still generate system audit records.
+
+To proceed, allow interruption and choose **Recover** or run `vps-port recover --confirm`. VPN sessions and panel access may drop. A new locked read determines what is pending. Port rollback runs first. An interrupted removal stays closed until the original database and panel are verified. Legacy port records require the original container. Deletion cleanup only closes unused local transports and keeps shared mappings, remote-node ports and explicit reopens. It never resends deletion. A live panel process can keep a SQL guard active. After a lost reply inspect again. For a database mismatch, edited block or corrupt journal, preserve the files and verify the original installation before retrying.
+
 <a name="server-health"></a>
 
 ## Check server health

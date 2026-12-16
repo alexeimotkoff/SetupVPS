@@ -209,6 +209,15 @@ class DesktopDeletions(unittest.TestCase):
             self.submit("inbound.delete", **TARGET)
         self.assertTrue((self.data / vps_ports.JOURNAL).exists())
 
+    def test_deletion_guard_not_released_in_replacement_database(self):
+        self.interrupt_inbound_deletion()
+        vps_ports.manage(self.data, self.data, self.stack, "list")
+        self.assertFalse((self.data / vps_ports.JOURNAL).exists())
+        self.stack.db_identity = "7300000000000000000|16384"
+        self.assertFalse(self.submit("snapshot")["ok"])
+        self.assertTrue(list(self.data.glob("setup-vps-delete-*.json")))
+        self.assertIn("24443/tcp", self.stack.allowed)
+
     def test_explicit_reopen_after_interruption_survives_later_refresh(self):
         self.interrupt_inbound_deletion()
         self.assertTrue(self.submit("port.add", port=24443, protocol="tcp")["ok"])
