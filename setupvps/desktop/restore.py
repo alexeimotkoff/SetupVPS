@@ -96,7 +96,12 @@ def _completed_rollback(folder, alias, state, pins):
         removed = profiles.read_state(saved, expected_installation=state["installation"], expected_host=state["host"])
         require(removed["username"] == state["username"] and removed["key"] == state["key"])
         require(removed.get("desktop", {}).get("alias", alias) == alias)
-        return _digest(raw)
+        slot = removed.get("key_slot")
+        if slot is not None:
+            require(uuid.UUID(slot).hex == slot)
+            public = folder / "ssh" / ("ssh_" + slot + ".pub")
+            require(read_file(public, 16384).split()[:2] == state["key"].encode().split())
+        return _digest(raw), slot
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise BackupError(tr(
             "Не удалось подтвердить завершение локального отката этой установки. "
@@ -104,6 +109,33 @@ def _completed_rollback(folder, alias, state, pins):
             "Cannot confirm a completed local rollback for this installation. "
             "Check the rollback archive and credential store access. Finish any interrupted rollback.",
         )) from None
+
+
+def _retained_keys(folder, alias, destinations, active_key):
+    """Only a completed rotation can leave older pairs in this instance directory."""
+    remaining = set(folder.iterdir()) - destinations.keys()
+    retained = {}
+    for key in remaining:
+        if key.name != "ssh_" + alias and not re.fullmatch(r"ssh_[0-9a-f]{32}", key.name):
+            continue
+        public = Path(str(key) + ".pub")
+        require(public in remaining)
+        raw = read_file(key, 16384)
+        pub = read_file(public, 16384)
+        require(key.stat().st_nlink == public.stat().st_nlink == 1 and len(pub.splitlines()) == 1)
+        expected = b" ".join(pub.split()[:2]).decode("ascii")
+        archive._public(expected)
+        require(expected != active_key)
+        try:
+            archive.check_key(raw, expected, "")
+        except archive.PassphraseRequired:
+            # The OpenSSH header already matched. Never unlock a retained key.
+            pass
+        retained[key.name] = _digest(raw)
+        retained[public.name] = _digest(pub)
+    if not retained or len(retained) != len(remaining):
+        raise _conflict()
+    return retained
 
 
 def _check_listener(state):
@@ -265,11 +297,17 @@ class _Plan:
             self.existed = self.config.exists()
         self.original = current
         self.record = record if self.retry else dict(archive=digest, config=_digest(current), existed=self.existed)
-        _check_destination(sshdir, alias, state, current)
-        if not self.retry and self.folder.exists():
-            raise _conflict()
         self.rollback = profiles.backup_directory(store, alias, state)
         self.removed = _completed_rollback(self.rollback, alias, state, self.pins)
+        # Portable profiles deliberately omit local key filenames. Reuse a rotated
+        # slot only when the encrypted local removal proves who owned it.
+        if not self.retry and self.folder.exists():
+            if not (self.removed and self.removed[1] and data["private"] is not None):
+                raise _conflict()
+            self.record["key_slot"] = self.removed[1]
+        if "key_slot" in self.record:
+            state["key_slot"] = self.record["key_slot"]
+        _check_destination(sshdir, alias, state, current)
         known = "".join(f"{host} {key}\n" for host, key in data["pins"].items())
         self.files = {self.folder / "known_hosts": known.encode()}
         if data["private"] is None:
@@ -284,9 +322,17 @@ class _Plan:
                     raise _conflict()
             self.files[Path(str(key) + ".pub")] = (state["key"] + "\n").encode()
             self.files[key] = data["private"].encode("ascii")
+        if "key_slot" in self.record:
+            retained = _retained_keys(self.folder, alias, self.files, state["key"])
+            if self.retry:
+                require(self.record["retained"] == retained)
+            else:
+                self.record["retained"] = retained
         if self.folder.exists():
             for path in self.folder.iterdir():
-                if path not in self.files:
+                if path.name in self.record.get("retained", {}):
+                    continue
+                if not self.retry or path not in self.files:
                     raise _conflict()
                 _complete(path, self.files[path], self.record)
         self.updated = current
@@ -418,7 +464,8 @@ def _discard_cancelled(plan, cancel, folder):
     profiles.plain_path(plan.journal)
     require(os.path.samestat(folder, plan.folder.stat()) and _config_bytes(plan.config) == plan.original
             and profiles.read_state(plan.journal) == plan.record)
-    plan.folder.rmdir()
+    if "retained" not in plan.record:
+        plan.folder.rmdir()
     plan.journal.unlink()
 
 
@@ -429,7 +476,7 @@ def _apply(plan, cancel, phrase):
     require(profiles.read_state(plan.journal) == plan.record)
     encrypted = profiles.protected_state(plan.journal, plan.state)
     plan.folder.parent.mkdir(mode=0o700, exist_ok=True)
-    _private_directory(plan.folder, plan.retry)
+    _private_directory(plan.folder, plan.retry or "retained" in plan.record)
     with contextlib.ExitStack() as undo:
         if not plan.retry and cancel is not None:
             undo.callback(_discard_cancelled, plan, cancel, plan.folder.stat())
@@ -458,6 +505,9 @@ def _apply(plan, cancel, phrase):
             _check_listener(plan.state)
             for path, contents in plan.files.items():
                 require(_complete(path, contents, plan.record))
+            if "retained" in plan.record:
+                require(_retained_keys(plan.folder, plan.file.stem, plan.files, plan.state["key"])
+                        == plan.record["retained"])
             if plan.state["layout"] == 3:
                 _shared(plan.config.parent, plan.file.stem, plan.state, phrase)
             if _completed_rollback(plan.rollback, plan.file.stem, plan.state, plan.pins) != plan.removed:
