@@ -106,7 +106,7 @@ def cancel(*_):
 
 
 def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchange=None, *, installed=False):
-    panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target", "original", "fresh")
+    panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target", "original", "fresh", "maintenance")
     prepare(home, distro, panel)
     if (scenario in ("target", "fresh") and os.environ.get("GITHUB_ACTIONS") == "true"
             and not os.access("/dev/kvm", os.R_OK | os.W_OK)):
@@ -138,6 +138,8 @@ def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchan
         session = """set -eu
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 exec "$@" """
+        if scenario == "maintenance":
+            session = session.replace('exec "$@"', 'exec ssh-agent env "LD_PRELOAD=$LD_PRELOAD" "$@"')
         env = environment(home)
         if exchange:
             env["SETUPVPS_DRILL"] = str(exchange)
@@ -149,7 +151,7 @@ exec "$@" """
             display = ["xvfb-run", "-a"]
         with process(["dbus-run-session", "--", "sh", "-ec", session, "sh", *display, sys.executable, "-B", "-m",
                       "tests.integration.vm_controller", distro, port, scenario], env=env) as controller:
-            if scenario in ("source", "original"):
+            if scenario in ("source", "original", "maintenance"):
                 deadline = time.monotonic() + 2700
                 while not (Path(exchange) / "ready").exists():
                     if controller.poll() is not None or guest.poll() is not None or time.monotonic() > deadline:
@@ -159,7 +161,7 @@ exec "$@" """
                 guest.send_signal(signal.SIGSTOP)
                 try:
                     with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
-                        target = "fresh" if installed or scenario == "original" else "target"
+                        target = "fresh" if installed or scenario in ("original", "maintenance") else "target"
                         exercise(Path(directory), distro, False, target, exchange=exchange, installed=installed)
                 finally:
                     guest.send_signal(signal.SIGCONT)
@@ -172,7 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", choices=IMAGES)
     parser.add_argument("--scenario", default="ssh",
-                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel", "server", "wizard", "packaged"))
+                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel", "server", "wizard", "maintenance", "packaged"))
     parser.add_argument("--cancel", action="store_true", help="Exercise SIGTERM cleanup with a live VM")
     parser.add_argument("--desktop-baseline", type=Path, help="Pre-fix source tree for the SSH and panel Qt drills")
     args = parser.parse_args()
@@ -180,11 +182,11 @@ def main():
         parser.error("Use an unprivileged user with KVM access")
     os.umask(0o077)
     signal.signal(signal.SIGTERM, cancel)
-    if args.scenario in ("server", "wizard", "packaged"):
+    if args.scenario in ("server", "wizard", "maintenance", "packaged"):
         # A completely new disk, SSH identity and keyring for each side.
         with tempfile.TemporaryDirectory(prefix="setupvps-transfer-") as shared:
             with tempfile.TemporaryDirectory(prefix="setupvps-vm-") as directory:
-                source = "original" if args.scenario == "wizard" else "source"
+                source = {"wizard": "original", "maintenance": "maintenance"}.get(args.scenario, "source")
                 exercise(Path(directory), args.guest, False, source, args.desktop_baseline, shared,
                          installed=args.scenario == "packaged")
         return

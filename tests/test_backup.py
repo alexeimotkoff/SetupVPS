@@ -333,6 +333,39 @@ class BackupUiTests(ProfileCase):
             dialog.reject()
             self.wait(lambda: not self.window.busy and self.window.active_file_dialog is None)
 
+    def test_upgrade_explicit_decisions_and_retry_after_failed_confirmation(self):
+        from setupvps.desktop.maintenance import upgrade
+        from setupvps.desktop.maintenance.dialogs import UpgradeDialog
+
+        dialog = UpgradeDialog(self.window, self.selected)
+        self.window.file_dialog(dialog)
+        ready = dict(phase="ready", token="1" * 64, panel="3.11.0", xray="26.10.21")
+        retained = dict(phase="retained", token="2" * 64, panel="3.12.0", xray="26.11.9")
+        replies = [ready, backup.BackupError("retry"), retained, {"phase": "restored"}]
+        with patch.object(upgrade, "operate", side_effect=replies) as job:
+            for expected in ("check", "apply", "check"):
+                self.assertTrue(dialog.submit.isEnabled())
+                dialog.submit.click()
+                self.wait(lambda: not self.window.busy)
+                self.assertEqual(job.call_args.args[2], expected)
+                if expected == "apply":
+                    self.assertTrue(dialog.message.isVisible())
+                    self.assertEqual(job.call_args.args[-1], ready["token"])
+            dialog.submit.click()
+            self.assertEqual(job.call_count, 3)
+            dialog.confirm.click()
+            dialog.undo.click()
+            self.assertFalse(dialog.confirm.isChecked())
+            dialog.submit.click()
+            self.assertEqual(job.call_count, 3)
+            dialog.confirm.click()
+            dialog.submit.click()
+            self.wait(lambda: not self.window.busy)
+            self.assertEqual(job.call_args.args[2], "undo")
+            self.assertEqual(job.call_args.args[-1], retained["token"])
+            self.assertFalse(dialog.submit.isVisible())
+            dialog.reject()
+
     def test_password_mismatch_cancel_and_worker(self):
         from PySide6.QtWidgets import QLineEdit
 
@@ -568,6 +601,19 @@ class BackupUiTests(ProfileCase):
         self.assertTrue(rotation.rect().contains(rotation.submit.geometry()))
         self.assertTrue(rotation.screen().availableGeometry().contains(rotation.frameGeometry()))
         rotation.reject()
+        from setupvps.desktop.maintenance.dialogs import UpgradeDialog
+
+        upgrade = UpgradeDialog(self.window, self.selected)
+        self.window.file_dialog(upgrade)
+        for phase in ("ready", "retained", "interrupted"):
+            upgrade.error("Long error " * 120)
+            upgrade.result(dict(phase=phase, token="0" * 64, panel="3.11.0", xray="26.10.21"))
+            QTest.qWait(20)
+            self.assertTrue(upgrade.submit.isEnabled())
+            self.assertEqual(upgrade.scroll.horizontalScrollBar().maximum(), 0)
+            self.assertTrue(upgrade.rect().contains(upgrade.submit.geometry()))
+            self.assertTrue(upgrade.screen().availableGeometry().contains(upgrade.frameGeometry()))
+        upgrade.reject()
         for name in ("restoreBackup", "createBackup", "serverData", "verifyServer"):
             dialog = self.click(name)
             path = "/very-long-directory" * 20 + "/file.setupvps"

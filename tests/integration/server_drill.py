@@ -209,7 +209,7 @@ def drill(vm, role, shared):
         state = backend.profile(vm.ALIAS)
         original = vm.identity(state)
         endpoints = None
-        is_source = role in ("source", "original")
+        is_source = role in ("source", "original", "maintenance")
         if is_source:
             seed(vm, state, backend)
             key.write_text(secrets.token_hex(32))
@@ -237,6 +237,13 @@ def drill(vm, role, shared):
             else:
                 run("export")
             vm.require(vm.panel_snapshot(state)[:3] == before, "source credentials, assignments and routes after export")
+        if role == "maintenance":
+            from .maintenance_drill import maintain
+            from .key_drill import exercise
+            state = exercise(reboot=False)
+            endpoints = maintain(vm, backend, state, before, run, shared)
+            original = vm.identity(state)
+            run("export")
         info = run("verify")
         vm.require(info["clients"] == 2 and info["inbounds"] == 3, "offline inventory")
         if not is_source:

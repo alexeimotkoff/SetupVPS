@@ -59,6 +59,7 @@ def preflight(request, raw):
     if "fresh" in request:
         check(request["fresh"] == gen.digest(raw) and meta["source"] != request["installation"]
               and not original["rows"]["clients"] and not original["rows"]["inbounds"], "changed")
+    gen.align_columns(data, original, versions["3x-ui"])
     records.adapt(data, original, request["username"])
     files["compose.yaml"] = compose_block(files, meta, current, roles, managed)
     original_ports = set(ports.Block(current["compose.yaml"], roles["inbound"]).ports)
@@ -232,6 +233,7 @@ def resolve(request):
     check(path.is_file(), "absent")
     raw = path.read_bytes()
     checkpoint = records.decode(raw)
+    check(checkpoint.get("kind") != "upgrade", "upgrade")
     stack = ports.Stack(PROJECT)
     restore = Restore(request, stack, checkpoint)
     phase = checkpoint["phase"]
@@ -323,7 +325,7 @@ def serve():
             code = "pending"
         if code not in ("invalid", "version", "changed", "account", "schema", "port", "previous", "metadata",
                         "interrupted", "reverted", "files", "space", "nodes", "size", "transfer", "absent",
-                        "verify", "pending") and code not in {"reverted-" + phase for phase in PHASES}:
+                        "verify", "pending", "upgrade") and code not in {"reverted-" + phase for phase in PHASES}:
             code = "unavailable"
         print("ERROR", code)
         return

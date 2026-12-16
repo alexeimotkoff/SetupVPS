@@ -525,6 +525,21 @@ def exercise_speedtest(scenario, state):
     report("Post-install reboot passed with intact SSH, application state and listeners")
 
 
+def guest_release():
+    # QEMU can reset the initial serial socket while the guest is booting.
+    # Only this read-only handshake is safe to repeat automatically.
+    query = '. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"'
+    deadline = time.monotonic() + 480
+    try:
+        return console(query, timeout=480, booting=True)
+    except ConnectionResetError:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Guest console unavailable") from None
+        report("QEMU reset the boot console. Retrying the OS check once")
+        return console(query, timeout=remaining, booting=True)
+
+
 def smoke(distro, port, scenario):
     import pwd
 
@@ -532,8 +547,7 @@ def smoke(distro, port, scenario):
             and (HOME / "monitor").is_socket() and not STATE.exists(), "isolated controller")
     release = {"debian": "debian 12", "debian13": "debian 13", "ubuntu": "ubuntu 24.04"}[distro]
     try:
-        system = console('. /etc/os-release && test "$(cat /proc/1/comm)" = systemd && echo "$ID $VERSION_ID"',
-                         timeout=480, booting=True)
+        system = guest_release()
     except TimeoutError:
         boot_log = (HOME / "boot.log").read_bytes().lower()
         for marker in ("linux version", "kernel panic", "out of memory", "wait online", "cloud-init", "login:"):
@@ -552,7 +566,7 @@ def smoke(distro, port, scenario):
     selected = list(applications.parse_app_ids({
         "ssh": "none", "speedtest": "speedtest", "retry": "none", "both": "speedtest,3x-ui",
         "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest", "source": "3x-ui", "target": "3x-ui",
-        "original": "3x-ui", "fresh": "3x-ui",
+        "original": "3x-ui", "fresh": "3x-ui", "maintenance": "3x-ui",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
                            bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
@@ -657,12 +671,17 @@ def smoke(distro, port, scenario):
                 report("Retrying the original desktop request")
             report("Rollback and fresh provider login passed, resuming the saved profile")
             interrupt = False
-        attempt()
+        if scenario == "maintenance":
+            from .maintenance_drill import previous_release
+            with previous_release(HOME):
+                attempt()
+        else:
+            attempt()
     require(proved, "post-firewall proof")
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
     verify_health(selected)
-    if scenario in ("source", "target", "original", "fresh"):
+    if scenario in ("source", "target", "original", "fresh", "maintenance"):
         from .server_drill import drill
         return drill(sys.modules[__name__], scenario, Path(os.environ["SETUPVPS_DRILL"]))
     if scenario in ("ssh", "speedtest"):

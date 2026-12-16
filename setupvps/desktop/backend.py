@@ -122,7 +122,7 @@ else:
 """
 
 
-def _probe_access(ssh, env, state, cancel, *, alias=False):
+def _probe_access(ssh, env, state, cancel, *, alias=False, temporary_port=False):
     from .archive import BackupError, check_cancel
 
     panel = applications.PANEL_APP in applications.installed_apps(state)
@@ -131,7 +131,8 @@ def _probe_access(ssh, env, state, cancel, *, alias=False):
     if panel and path:
         path = installer.normalize_panel_path(path)
         ports = state["ports"]
-        target = f"127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']}"
+        local = _available_port(0) if temporary_port else ports["local"]
+        target = f"127.0.0.1:{local}:127.0.0.1:{ports['panel']}"
         if not alias:
             ssh[-1:-1] = ["-o", "ExitOnForwardFailure=yes", "-L", target]
         loader = ("import sys; r=sys.stdin.buffer; "
@@ -164,7 +165,7 @@ def _probe_access(ssh, env, state, cancel, *, alias=False):
         check_cancel(cancel)
         problem = None
         try:
-            check_panel_token(ports["local"], path)
+            check_panel_token(local, path)
         except ValueError as error:
             problem = "unavailable" if isinstance(error.__cause__, http.client.HTTPException) else "path"
         except OSError:
@@ -467,6 +468,10 @@ class _Session:
         options = ["-o", "ExitOnForwardFailure=yes", "-L", f"127.0.0.1:{port}:{destination}"]
         return self.spawn(role, [*ssh[:-1], *options, ssh[-1], command], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW)
+
+    def forward_management(self, ssh, command):
+        self.port = _available_port(0)
+        return self.forward("management", ssh, self.port, DESKTOP_SOCKET, command)
 
     def request(self, action=None, params=None):
         state = self.state
@@ -804,8 +809,7 @@ class DesktopBackend:
         assets = server.read_assets(TOOL_FILES)
         command = (_connection_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
                    + " && exec /bin/cat >/dev/null")
-        session.port = _available_port(0)
-        proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
+        proc = session.forward_management(ssh, command)
         with openssh.ssh_deadline(proc, 35, keep_alive=True):
             status = session.handshake(proc.stdout, b"SETUPVPS-DESKTOP").split()
         if (len(status) != 5 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]
@@ -916,7 +920,7 @@ class DesktopBackend:
         with auth as env:
             yield ssh, env
 
-    def verify_connection(self, selected, cancel, phrase=""):
+    def verify_connection(self, selected, cancel, phrase="", *, temporary_port=False):
         """Always use the saved key file, never an agent, control socket or management session."""
         from . import archive
 
@@ -934,7 +938,7 @@ class DesktopBackend:
                 for port in state["ports"].values():
                     archive.require(type(port) is int and 1 <= port <= 65535)
                 with self.fresh_login(state, phrase) as (ssh, env):
-                    result = _probe_access(ssh, env, state, cancel)
+                    result = _probe_access(ssh, env, state, cancel, temporary_port=temporary_port)
                 archive.check_cancel(cancel)
                 archive.require(self.profile(alias) == selected)
                 return result
@@ -1033,14 +1037,7 @@ class DesktopBackend:
         if self._configured(alias, expected_installation=installation) != state:
             raise ValueError(changed)
         if applications.PANEL_APP in installed:
-            with self._lock:
-                session = self._sessions.get(alias.casefold())
-            values["tunnel"] = "closed"
-            if session is not None and session.state["installation"] == installation:
-                with session.lock:
-                    tunnel = session.processes.get("panel")
-                    if not session.closed and session.panel_port and tunnel and tunnel.poll() is None:
-                        values["tunnel"] = "open"
+            values["tunnel"] = "open" if self.panel_tunnel_port(alias, installation) else "closed"
         return values, complete
 
     def change_password(self, selected, target, password):
@@ -1129,7 +1126,18 @@ class DesktopBackend:
                 raise ValueError(save_error) from None
             self.disconnect(alias, state["installation"])
 
-    def open_panel(self, alias):
+    def panel_tunnel_port(self, alias, installation):
+        with self._lock:
+            session = self._sessions.get(alias.casefold())
+        if session is not None and session.state["installation"] == installation:
+            with session.lock:
+                tunnel = session.processes.get("panel")
+                if not session.closed and tunnel and tunnel.poll() is None:
+                    return session.panel_port
+        return None
+
+    def open_panel(self, alias, *, restore_port=None):
+        """Restore an existing browser tab's tunnel silently, or open the panel on request."""
         session = self._active_session(alias)
         state = session.state
         if applications.PANEL_APP not in applications.installed_apps(state):
@@ -1148,11 +1156,12 @@ class DesktopBackend:
                     else:
                         with session.lock:
                             session.check()
-                            self._browse(session.panel_port, path)
+                            if restore_port is None:
+                                self._browse(session.panel_port, path)
                         return
                 self._close_panel(session, current)
             ports = state["ports"]
-            port = _available_port(ports["local"])
+            port = restore_port or _available_port(ports["local"])
             ssh = self._connection(state, forwarding=True)
             command = _identity_check(state) + " && printf 'SETUPVPS-TUNNEL\\n' && exec /bin/cat >/dev/null"
             proc = session.forward("panel", ssh, port, f"127.0.0.1:{ports['panel']}", command)
@@ -1175,7 +1184,8 @@ class DesktopBackend:
             with session.lock:
                 session.check()
                 session.panel_port = port
-                self._browse(port, path)
+                if restore_port is None:
+                    self._browse(port, path)
 
     @staticmethod
     def _close_panel(session, proc):

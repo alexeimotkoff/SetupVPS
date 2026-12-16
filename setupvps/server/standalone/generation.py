@@ -36,6 +36,29 @@ SCHEMAS = {
 }
 
 
+# The supported 3.11.0 migration appends columns to three existing tables.
+# A clean 3.12.0 has the same named columns and types in a different order.
+MIGRATED_312 = "0f594176b05ecd67d0d5579982fce2e8baca9f19158afc4b647285517e09a8ab"
+
+
+def known_schema(version, schema):
+    actual = digest(records.encode(schema))
+    return actual == SCHEMAS.get(version) or (version == "3.12.0" and actual == MIGRATED_312)
+
+
+def align_columns(source, target, version):
+    if source["schema"] == target["schema"]:
+        return
+    for snapshot in (source, target):
+        check(version == "3.12.0" and known_schema(version, snapshot["schema"]), "schema")
+    def columns(schema):
+        return {name: sorted(values) for name, values in schema["tables"].items()}
+    check(columns(source["schema"]) == columns(target["schema"]) and
+          source["schema"]["sequences"] == target["schema"]["sequences"], "schema")
+    # JSON rows are keyed by column name. populate uses the target record type.
+    source["schema"] = target["schema"]
+
+
 def fresh_settings(rows):
     # records.adapt requires the same target-owned settings on both sides.
     keys = [row["key"] for row in rows["settings"]]
