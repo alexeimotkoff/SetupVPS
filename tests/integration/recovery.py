@@ -40,7 +40,7 @@ def fresh_workstation(path, password, expected):
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 "$1" -B -m tests.integration.recovery restore
 case "$2" in
-    rotated-*) exec ssh-agent "$1" -B -m tests.integration.recovery "$2" ;;
+    rotated-*) exec ssh-agent env "LD_PRELOAD=$LD_PRELOAD" "$1" -B -m tests.integration.recovery "$2" ;;
     *) exec "$1" -B -m tests.integration.recovery "$2" ;;
 esac
 """

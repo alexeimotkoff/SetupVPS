@@ -1,5 +1,7 @@
 """Run only as a child of the disposable VM controller."""
 
+import os
+import pwd
 import subprocess
 import sys
 import threading
@@ -16,6 +18,7 @@ from tests.integration.recovery import fresh_workstation, wait_for_tunnel
 
 
 def exercise(*, reboot=True):
+    vm.require(pwd.getpwuid(os.getuid()).pw_dir == str(vm.HOME), "agent retained isolated passwd home")
     vm.require(Path.home().name.startswith("setupvps-vm-") and (vm.HOME / "monitor").is_socket(),
                "isolated SSH peer")
     backend = DesktopBackend()

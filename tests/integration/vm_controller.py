@@ -675,7 +675,10 @@ def smoke(distro, port, scenario):
     else:
         exercise_speedtest(scenario, state)
     if scenario in ("ssh", "panel"):
-        subprocess.run(["ssh-agent", sys.executable, "-B", "-m", "tests.integration.key_drill"],
+        # Debian's setgid ssh-agent clears LD_PRELOAD. Restore the disposable
+        # passwd view only in the unprivileged client, so ~ resolves to this VM home.
+        subprocess.run(["ssh-agent", "env", "LD_PRELOAD=" + os.environ["LD_PRELOAD"],
+                        sys.executable, "-B", "-m", "tests.integration.key_drill"],
                        timeout=600, check=True)
 
 
