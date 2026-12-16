@@ -1,6 +1,10 @@
 """Offscreen regressions for local profiles, inventory and pending shutdown."""
 
+import json
+import os
+import subprocess
 import sys
+import unittest
 import tempfile
 import threading
 from pathlib import Path
@@ -57,6 +61,27 @@ class DesktopRecoveryTests(DesktopUiCase):
             uncaught.assert_not_called()
             self.assertEqual(files(), before)
             self.assertEqual(keys, saved)
+
+    def test_invalid_dialog_inputs_stay_out_of_the_profile_menu(self):
+        from setupvps import profiles
+        from setupvps.desktop.backend import DesktopBackend
+        from tests.profile_store import use_test_keyring
+
+        use_test_keyring(self)
+        with tempfile.TemporaryDirectory() as directory:
+            backend = DesktopBackend(directory)
+            self.addCleanup(backend.close)
+            backend.store.mkdir()
+            valid = dict(self.backend.states["demo"], installation="fixture")
+            profiles.save_state(backend.store / "demo.state", valid)
+            invalid = (dict(desktop=None), dict(ports={}), dict(ports={"ssh": 2**40}),
+                       dict(desktop={"initial_port": "22"}), dict(app_settings={"3x-ui": None}),
+                       dict(apps=["unknown"]), dict(server_recovery=True))
+            for i, change in enumerate(invalid):
+                profiles.save_state(backend.store / f"bad{i}.state", dict(valid, **change))
+            rows, states = backend.profile_snapshot()
+            self.assertEqual(list(states), ["demo"])
+            self.assertEqual(sum(bool(row.get("error")) for row in rows), len(invalid))
 
     def test_snapshot_rejects_malformed_nested_fields_but_accepts_legacy_and_empty_lists(self):
         from setupvps.desktop.ui import snapshot_rows
@@ -215,3 +240,74 @@ class DesktopRecoveryTests(DesktopUiCase):
         self.until(entered.is_set)
         self.finish_pending_close(self.backend.release)
         self.assertEqual(self.backend.disconnections, ["demo"])
+
+    def test_short_header_keeps_the_entire_health_button(self):
+        from PySide6.QtWidgets import QPushButton
+
+        self.backend.states["demo"]["description"] = "Сервер-Тестовый-123"
+        self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
+        page = self.window.page
+        health = page.findChild(QPushButton, "serverHealth")
+        for width in range(870, 921):
+            self.window.resize(width, 494)
+            self.app.processEvents()
+            self.assertGreaterEqual(health.width(), health.sizeHint().width())
+            self.assertTrue(page.rect().contains(health.geometry()))
+
+    def test_scaled_work_area(self):
+        # The platform plugin reads its screen configuration before QApplication starts.
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            config = Path(directory).resolve().relative_to(Path.cwd()) / "screen.json"
+            config.write_text(json.dumps({"screens": [{"name": "small", "width": 1366, "height": 768}]}))
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen:configfile=" + config.as_posix(), QT_SCALE_FACTOR="2")
+            subprocess.run([sys.executable, "-B", "-m", "tests.desktop.test_desktop_recovery"], check=True, env=env)
+
+
+if __name__ == "__main__":
+    from PySide6.QtWidgets import QPushButton
+    from setupvps.desktop.forms import LinksDialog, PasswordDialog, TrojanDialog
+    from setupvps.desktop.health import HealthDialog
+
+    class LayoutTests(DesktopUiCase):
+        def check_bounds(self, widget):
+            self.app.processEvents()
+            self.assertTrue(widget.screen().availableGeometry().contains(widget.frameGeometry()),
+                            (widget.windowTitle(), widget.frameGeometry()))
+
+        def test_main_and_health(self):
+            self.assertEqual(self.window.screen().availableGeometry().height(), 384)
+            self.check_bounds(self.window)
+            health = HealthDialog(self.window, self.window.page.state)
+            health.show()
+            self.check_bounds(health)
+            health.reject()
+
+        def test_validation_and_qr(self):
+            for code in ("ru", "en"):
+                next(a for a in self.window.language_menu.actions() if a.data() == code).trigger()
+                for dialog in (TrojanDialog(self.window), PasswordDialog(self.window, self.window.page.state),
+                               LinksDialog(self.window, [dict(label="demo", url="", qr=self.backend.qr)], [])):
+                    with self.subTest(language=code, dialog=dialog.windowTitle()):
+                        dialog.show()
+                        if isinstance(dialog, TrojanDialog):
+                            dialog.routes.setCurrentIndex(dialog.routes.findData("ru-route"))
+                            dialog.public_ip.setText("invalid")
+                            dialog.submit.click()
+                            inputs = (dialog.port, dialog.public_ip, dialog.routes)
+                        elif isinstance(dialog, PasswordDialog):
+                            dialog.password.setText("x")
+                            dialog.repeat.setText("y")
+                            dialog.submit.click()
+                            inputs = (dialog.account, dialog.password, dialog.repeat)
+                        else:
+                            inputs = (dialog.url,)
+                        self.app.processEvents()
+                        self.check_bounds(dialog)
+                        for field in inputs:
+                            self.assertGreaterEqual(field.height(), field.sizeHint().height())
+                        action = getattr(dialog, "submit", None) or dialog.findChild(QPushButton, "closeLinks")
+                        self.assertTrue(action.visibleRegion().contains(action.rect().center()))
+                        dialog.reject()
+
+    unittest.main(defaultTest="LayoutTests")

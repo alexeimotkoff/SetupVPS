@@ -22,7 +22,8 @@ from .install import InstallRequest, KeyUnlockRequired
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, inbound_title, label, line, panel_access_title, password_title,
+    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, fit_window, inbound_title, label, line, panel_access_title,
+    password_title,
 )
 from . import health
 from .widgets import IconButton, InstallProgress, ProfileBusyOverlay, profile_heading
@@ -304,10 +305,15 @@ class ProfilePage(QWidget):
             check = button(health.title(), "serverHealth", owner.show_health)
             self.header_buttons.append(check)
             actions = fields()
-            actions.setHorizontalSpacing(6)
+            # QFormLayout can omit its column gap when deciding to wrap a
+            # fixed-size button. Count the gap as part of the field instead.
+            actions.setHorizontalSpacing(0)
             actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            actions.addRow(export, check)
+            health_row = QHBoxLayout()
+            health_row.addSpacing(6)
+            health_row.addWidget(check)
+            actions.addRow(export, health_row)
             inspect = None
             if self.has_panel:
                 from .recovery import RecoveryDialog, title
@@ -840,6 +846,11 @@ class MainWindow(QMainWindow):
         self.connection_timer.timeout.connect(self.check_connection)
         self.connection_timer.start()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.isMaximized() and not self.isFullScreen():
+            fit_window(self)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # Keep the card actions inside the viewport with larger desktop fonts.
@@ -1264,17 +1275,7 @@ class MainWindow(QMainWindow):
     def ask_unlock(self, state, title, work, success, failure, report_result=None):
         alias = state["alias"]
         installation = state.get("installation")
-        form = FormDialog(self, tr("Разблокировать SSH-ключ", "Unlock SSH key"))
-        form.body.addWidget(label(tr(
-            "Введите кодовую фразу ключа профиля {alias}.",
-            "Enter the SSH key passphrase for profile {alias}."
-        ).format(alias=alias)))
-        phrase = line(secret=True)
-        phrase.setAccessibleName(tr("Кодовая фраза SSH-ключа", "SSH key passphrase"))
-        form.body.addWidget(phrase)
-        form.add_buttons(tr("Разблокировать", "Unlock"))
-        form.submit.setEnabled(False)
-        phrase.textChanged.connect(lambda value: form.submit.setEnabled(bool(value)))
+        form, phrase = FormDialog.unlock(self, alias)
         self.notice(tr(
             "Для подключения требуется кодовая фраза SSH-ключа.",
             "An SSH key passphrase is required to connect."

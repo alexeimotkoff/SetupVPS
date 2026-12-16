@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QRegularExpression, Qt, Signal
+from PySide6.QtCore import QRegularExpression, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
@@ -555,15 +555,58 @@ class InstallForm(QWidget):
         })
 
 
+def fit_window(window):
+    """Keep the entire frame on the current monitor, including its decorations."""
+    area = window.screen().availableGeometry().adjusted(8, 8, -8, -8)
+    border = window.frameGeometry().size() - window.size()
+    available = area.size() - border
+    window.setMinimumSize(window.minimumSize().boundedTo(available))
+    window.resize(window.size().boundedTo(available))
+    frame = window.frameGeometry()
+    if not area.contains(frame):
+        window.move(max(area.left(), min(frame.left(), area.right() - frame.width() + 1)),
+                    max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1)))
+
+
 class FormDialog(QDialog):
-    def __init__(self, parent, title):
+    def __init__(self, parent, title, *, scrollable=True):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(420)
-        self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(22, 18, 22, 18)
-        self.body.setSpacing(12)
-        self.body.addWidget(label(title, "section"))
+        self.outer = QVBoxLayout(self)
+        self.outer.setContentsMargins(22, 18, 22, 18)
+        self.outer.setSpacing(12)
+        self.outer.addWidget(label(title, "section"))
+        self.body = self.outer
+        if scrollable:
+            self.form_scroll = QScrollArea()
+            self.form_scroll.setWidgetResizable(True)
+            inner = QWidget()
+            inner.setObjectName("scrollBody")
+            self.body = QVBoxLayout(inner)
+            self.body.setContentsMargins(0, 0, 0, 0)
+            self.body.setSpacing(self.outer.spacing())
+            self.form_scroll.setWidget(inner)
+            self.outer.addWidget(self.form_scroll, 1)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit_form()
+
+    def fit_form(self):
+        if self.body is not self.outer:
+            margins = self.outer.contentsMargins()
+            width = self.width() - margins.left() - margins.right()
+            self.body.activate()
+            fixed = self.outer.minimumSize().height() - self.form_scroll.minimumSizeHint().height()
+            self.resize(self.width(), fixed + self.body.totalHeightForWidth(width))
+        fit_window(self)
+
+    def validation_error(self, message):
+        self.error.setText(message)
+        self.error.show()
+        self.fit_form()
+        QTimer.singleShot(0, self, lambda: self.form_scroll.ensureWidgetVisible(self.error))
 
     def add_buttons(self, submit, validate=None):
         row = QHBoxLayout()
@@ -572,8 +615,23 @@ class FormDialog(QDialog):
         self.submit = button(submit, "submit", validate or self.accept, True)
         self.submit.setDefault(True)
         row.addWidget(self.submit)
-        self.body.addLayout(row)
+        self.outer.addLayout(row)
         return row
+
+    @classmethod
+    def unlock(cls, parent, alias):
+        form = cls(parent, tr("Разблокировать SSH-ключ", "Unlock SSH key"))
+        form.body.addWidget(label(tr(
+            "Введите кодовую фразу ключа профиля {alias}.",
+            "Enter the SSH key passphrase for profile {alias}."
+        ).format(alias=wrap_name(alias))))
+        phrase = line(secret=True)
+        phrase.setAccessibleName(tr("Кодовая фраза SSH-ключа", "SSH key passphrase"))
+        form.body.addWidget(phrase)
+        form.add_buttons(tr("Разблокировать", "Unlock"))
+        form.submit.setEnabled(False)
+        phrase.textChanged.connect(lambda value: form.submit.setEnabled(bool(value)))
+        return form, phrase
 
 
 def password_title(state):
@@ -632,7 +690,7 @@ class PasswordDialog(FormDialog):
             self.add_buttons(tr("Сменить на VPS", "Change on VPS"), self.validate)
             self.account.currentIndexChanged.connect(self.reset_password)
             self.update_submit()
-        self.resize(510, self.body.totalHeightForWidth(510) + 16)
+        self.resize(510, self.height())
 
     def values(self):
         if "password_change" in self.state:
@@ -659,8 +717,7 @@ class PasswordDialog(FormDialog):
                 raise ValueError(tr("Пароли не совпадают.", "Passwords do not match."))
             passwords.validate(self.state, self.account.currentData(), self.password.text())
         except ValueError as error:
-            self.error.setText(str(error))
-            self.error.show()
+            self.validation_error(str(error))
             return
         self.accept()
 
@@ -688,7 +745,7 @@ class PanelAccessDialog(FormDialog):
             field.textChanged.connect(self.update_submit)
         self.body.addLayout(rows)
         self.add_buttons(tr("Проверить и сохранить", "Verify and save"))
-        self.resize(490, self.body.totalHeightForWidth(490) + 16)
+        self.resize(490, self.height())
         self.update_submit()
 
     def update_submit(self):
@@ -716,6 +773,8 @@ class AddApplicationsDialog(FormDialog):
 
     def update_submit(self):
         self.submit.setEnabled(bool(self.applications.selected()))
+        if self.isVisible():
+            self.fit_form()
 
     def validate(self):
         self.requested = self.applications.selected()
@@ -723,8 +782,7 @@ class AddApplicationsDialog(FormDialog):
             self.options = installer.application_settings(self.requested, self.applications.values(self.requested),
                                                           initial_port=self.ssh_port)
         except ValueError as error:
-            self.error.setText(str(error))
-            self.error.show()
+            self.validation_error(str(error))
             return
         self.accept()
 
@@ -851,8 +909,7 @@ class TrojanDialog(FormDialog):
         self.route_hint.setText(description)
         self.route_hint.setVisible(bool(description))
         if self.isVisible():
-            self.body.activate()
-            self.resize(self.width(), self.heightForWidth(self.width()))
+            self.fit_form()
 
     def validate(self):
         address = self.public_ip.text().strip()
@@ -860,8 +917,7 @@ class TrojanDialog(FormDialog):
             try:
                 ipaddress.ip_address(address)
             except ValueError:
-                self.error.setText(tr("Введите IPv4- или IPv6-адрес.", "Enter an IPv4 or IPv6 address."))
-                self.error.show()
+                self.validation_error(tr("Введите IPv4- или IPv6-адрес.", "Enter an IPv4 or IPv6 address."))
                 return
         self.accept()
 
@@ -893,7 +949,7 @@ class LinksDialog(FormDialog):
         if notes:
             self.body.addWidget(label("\n".join(notes), "hint"))
         close = button(tr("Закрыть", "Close"), "closeLinks", self.accept)
-        self.body.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        self.outer.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
 
     def show_link(self, index):
         entry = self.links[index]
@@ -907,7 +963,8 @@ class LinksDialog(FormDialog):
         picture = QPixmap()
         if data and picture.loadFromData(data, "PNG"):
             span = max(picture.width(), picture.height())
-            side = min(336, span * max(1, 336 // span))
+            limit = min(336, max(112, self.screen().availableGeometry().height() - 280))
+            side = min(limit, span * max(1, limit // span))
             self.qr.setPixmap(picture.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio,
                                              Qt.TransformationMode.FastTransformation))
         else:

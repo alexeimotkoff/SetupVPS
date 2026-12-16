@@ -65,4 +65,27 @@ def exercise(temp):
             raise RuntimeError("Restored profile unavailable")
     finally:
         backend.close()
+
+    # A rotated workstation can retain a separate, still authorized identity.
+    # Restore the new pair in its own slot without claiming the older files.
+    previous = Ed25519PrivateKey.generate()
+    old_key = path.with_name("ssh_demo")
+    old_bytes = previous.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                                       serialization.NoEncryption())
+    profiles.atomic(old_key, old_bytes)
+    profiles.atomic(old_key.with_suffix(".pub"), backup._encoded(previous.public_key()).encode())
+    backend = DesktopBackend(sshdir)
+    try:
+        backend.delete_profile(backend.profile("demo"), lambda _: None)
+        preview = restore.preview(sshdir, archive, password, phrase=password)
+        if preview.conflict:
+            raise RuntimeError("Retained key blocked same-PC recovery")
+        restore.restore_profile(sshdir, archive, password, preview.digest, phrase=password)
+        profiles.save_state(backend.store / "invalid.state", dict(state, desktop=None))
+        rows, states = backend.profile_snapshot()
+        if (set(states) != {"demo"} or not rows[1].get("error") or old_key.read_bytes() != old_bytes
+                or path.read_bytes() != raw or backend._identity(states["demo"])[0] != path):
+            raise RuntimeError("Rotated identity or profile isolation check failed")
+    finally:
+        backend.close()
     return server_file, password

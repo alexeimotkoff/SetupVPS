@@ -40,7 +40,7 @@ def fit_caption(control, width):
 
 class TaskDialog(FormDialog):
     def __init__(self, owner, title):
-        super().__init__(owner, title)
+        super().__init__(owner, title, scrollable=False)
         self.setMinimumWidth(0)
         # Keep the title and actions in reach even when the form must scroll.
         self.scroll = QScrollArea()

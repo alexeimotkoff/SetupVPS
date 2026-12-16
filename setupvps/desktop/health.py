@@ -139,7 +139,7 @@ def results(state, data, narrow, fields):
 
 class HealthDialog(FormDialog):
     def __init__(self, owner, state):
-        super().__init__(owner, title() + " · " + wrap_name(state["alias"]))
+        super().__init__(owner, title() + " · " + wrap_name(state["alias"]), scrollable=False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.state = state
         self._cancel = None
