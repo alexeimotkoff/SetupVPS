@@ -190,6 +190,22 @@ class ServerArchiveTests(unittest.TestCase):
 
 
 class ServerDialogTests(DesktopUiCase):
+    def test_large_system_font_keeps_the_receipt_scroll_inside_the_tab(self):
+        from PySide6.QtWidgets import QPushButton
+
+        self.window.setStyleSheet(self.window.styleSheet() + "QPushButton { font-size: 16px; }")
+        self.window.resize(800, 540)
+        page = self.window.page
+        page.tabs.setCurrentWidget(page.credentials_page)
+        self.app.processEvents()
+        self.app.processEvents()  # Settle the responsive button layout.
+        self.assertEqual(self.window.scroll.verticalScrollBar().maximum(), 0)
+        viewport = self.window.scroll.viewport()
+        for name in ("serverData", "restoreServer", "verifyServer", "copyReceipt"):
+            control = page.findChild(QPushButton, name)
+            self.assertTrue(control.isVisible(), name)
+            self.assertTrue(viewport.rect().contains(control.mapTo(viewport, control.rect().bottomRight())), name)
+
     def test_separate_actions_and_empty_workstation_entry(self):
         from PySide6.QtWidgets import QPushButton, QComboBox
         for name, action in (("serverData", "export"), ("restoreServer", "plan"), ("verifyServer", "verify")):

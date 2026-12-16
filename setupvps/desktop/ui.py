@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import applications
-from .backup import ServerActions, ServerDialog, SetupChoice, create_title, profile_caption
+from .backup import ServerActions, ServerDialog, SetupChoice, create_title, fit_caption, profile_caption
 from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, UnconfirmedResult, validate_snapshot
 from .install import InstallRequest, KeyUnlockRequired
 from . import send_windows_notification
@@ -82,6 +82,7 @@ def stylesheet(dark):
         QFrame#profileBusy {{ background: {veil}; color: {accent}; border-radius: 6px; }}
         QPushButton {{ color: {ink}; background: {surface}; border: 1px solid {border};
             padding: 6px 12px; border-radius: 5px; min-height: 17px; }}
+        QPushButton#restoreBackup, QFrame#serverActions QPushButton {{ padding: 5px 6px; }}
         QPushButton:hover, QPushButton:checked {{ background: {tint}; }}
         QPushButton[iconAction=true] {{ padding: 5px; }}
         QPushButton[iconAction=true]::menu-indicator {{ width: 0px; height: 0px; }}
@@ -472,40 +473,45 @@ class ProfilePage(QWidget):
         self.clients.cellDoubleClicked.connect(self.owner.show_client)
 
     def create_credentials(self):
+        # Scroll login actions with the fields so a wrapped server card cannot push
+        # the entire VPS page out of a short window.
         body = QVBoxLayout(self.credentials_page)
-        body.setContentsMargins(2, 14, 2, 4)
+        body.setContentsMargins(2, 6, 2, 4)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body.addWidget(scroll, 1)
+        inner = QWidget()
+        inner.setObjectName("scrollBody")
+        scroll.setWidget(inner)
+        receipt = QVBoxLayout(inner)
+        receipt.setContentsMargins(0, 8, 2, 4)
         heading = QHBoxLayout()
-        heading.addWidget(label(tr("ДАННЫЕ ДЛЯ ВХОДА", "LOGIN DETAILS"), "section"), 1)
+        heading.addWidget(label(tr("ДАННЫЕ ДЛЯ ВХОДА", "LOGIN DETAILS"), "section"))
         copy = IconButton("copyReceipt", "copy", tr("Скопировать вывод мастера", "Copy setup output"),
                           self.copy_receipt)
         copy.setToolTip(tr(
             "Скопировать вывод мастера с паролями и командами подключения.",
             "Copy the setup output, including passwords and connection commands."
         ))
-        if self.ready:
-            heading.addWidget(button(password_title(self.state), "changePassword", self.owner.change_password))
         if "password_change" not in self.state:
             heading.addWidget(copy)
-        body.addLayout(heading)
+        heading.addStretch()
+        if self.ready:
+            heading.addWidget(button(password_title(self.state), "changePassword", self.owner.change_password))
+        receipt.addLayout(heading)
         saved = QHBoxLayout()
         saved.addWidget(label(tr("Сохранены на этом ПК", "Saved on this PC"), "muted"), 1)
         if "password_change" in self.state:
             saved.addWidget(label(tr("Смена пароля не подтверждена.", "Password change unconfirmed."), "error"))
         elif self.ready and self.has_panel:
             saved.addWidget(button(panel_access_title(), "updatePanelAccess", self.owner.update_panel_access))
-        body.addLayout(saved)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        body.addWidget(scroll, 1)
+        receipt.addLayout(saved)
         if self.ready and "password_change" not in self.state:
             verify = button(tr("Проверить подключение", "Verify connection"), "verifyConnection",
                             lambda: self.owner.verify_connection(self.state))
             body.addWidget(verify, 0, Qt.AlignmentFlag.AlignLeft)
-        inner = QWidget()
-        inner.setObjectName("scrollBody")
-        scroll.setWidget(inner)
-        grid = QGridLayout(inner)
-        grid.setContentsMargins(0, 8, 2, 4)
+        grid = QGridLayout()
+        receipt.addLayout(grid, 1)
         grid.setColumnStretch(1, 1)
         try:
             records = self.owner.backend.credentials(self.state)
@@ -833,6 +839,10 @@ class MainWindow(QMainWindow):
         self.reload.setText(tr("Обновить список", "Refresh list"))
         self.profiles.setAccessibleName(tr("Профили VPS", "VPS profiles"))
         self.set_theme(self.theme_preference)
+        rail = self.restore.parentWidget()
+        width = rail.width() - rail.layout().contentsMargins().left() * 2 - 1
+        for control in (self.new, self.restore, self.reload):
+            fit_caption(control, width)
 
     def choose_language(self, action):
         if self.busy:

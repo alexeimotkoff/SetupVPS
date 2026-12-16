@@ -29,7 +29,7 @@ def formats():
               ".setupvps saves access from this computer. VPS application data is stored in .svbackup.")
 
 
-def _fit_caption(control, width):
+def fit_caption(control, width):
     title = control.text().replace("\n", " ")
     control.setText(title)
     if control.sizeHint().width() > width:
@@ -94,17 +94,17 @@ class TaskDialog(FormDialog):
         available = space - self.scroll.verticalScrollBar().sizeHint().width() - 2 * self.scroll.frameWidth()
         for caption in self.scroll.widget().findChildren(QLabel):
             if not caption.wordWrap():
-                _fit_caption(caption, available)
+                fit_caption(caption, available)
             elif caption.minimumSizeHint().width() > available:
                 caption.setText(wrap_name(caption.text()))
         body = self.scroll.widget()
         for option in body.findChildren(QCheckBox) + body.findChildren(QPushButton):
-            _fit_caption(option, available)
+            fit_caption(option, available)
         # A form with a nested file row can compress Browse before wrapping.
         self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         if self.rows.sizeHint().width() > available:
             self.rows.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-        _fit_caption(self.submit, space)
+        fit_caption(self.submit, space)
         self.submit.setMinimumHeight(self.submit.sizeHint().height())
         self.button_row.setDirection(QBoxLayout.Direction.LeftToRight)
         if self.button_row.minimumSize().width() > space:
@@ -473,6 +473,7 @@ class ServerActions(QFrame):
     def __init__(self, owner, state, panel):
         super().__init__()
         self.setProperty("card", True)
+        self.setObjectName("serverActions")
         # Let the card shrink below the single-row hint before reflowing its buttons.
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(self)
@@ -507,11 +508,24 @@ class ServerActions(QFrame):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        count = self.buttons.count()
-        width = sum(self.buttons.itemAt(i).sizeHint().width() for i in range(count))
-        width += (count - 1) * self.buttons.spacing() + self.layout().contentsMargins().left() * 2
-        self.buttons.setDirection(QBoxLayout.Direction.LeftToRight if width <= event.size().width()
-                                  else QBoxLayout.Direction.TopToBottom)
+        controls = [self.buttons.itemAt(i).widget() for i in range(self.buttons.count())]
+        available = self.contentsRect().width() - 2 * self.layout().contentsMargins().left()
+        available -= (len(controls) - 1) * self.buttons.spacing()
+        for control in controls:
+            control.setText(control.text().replace("\n", " "))
+        if sum(c.sizeHint().width() for c in controls) > available:
+            for control in controls:
+                title = control.text()
+                breaks = [i for i, char in enumerate(title) if char == " "]
+                if breaks:
+                    split = min(breaks, key=lambda i: abs(2 * i - len(title)))
+                    control.setText(title[:split] + "\n" + title[split + 1:])
+        if sum(c.sizeHint().width() for c in controls) <= available:
+            self.buttons.setDirection(QBoxLayout.Direction.LeftToRight)
+        else:
+            for control in controls:
+                control.setText(control.text().replace("\n", " "))
+            self.buttons.setDirection(QBoxLayout.Direction.TopToBottom)
 
 
 class ServerDialog(FileDialog):

@@ -691,13 +691,26 @@ if __name__ == "__main__":
                     location = re.search(r"\] (provision(?:_3xui)?\.py):(\d{1,5}) ", line)
                     if location:
                         report(f"Guest {location[1]} line {location[2]}")
-                diagnostic += "\n" + "\n".join(lines[-50:])
+                diagnostic += "\n" + "\n".join(lines[-80:])
+                # Identify a failing upstream build step without printing shell commands or output.
+                for line in lines:
+                    if "failed to solve:" in line.lower():
+                        for step in ("apk ", "npm ci", "npm run", "go build", "DockerInit.sh", "COPY ", "exporting"):
+                            if step in line:
+                                report("Build step " + step.strip())
+                        code = re.search(r"exit code: (\d{1,3})\b", line)
+                        if code:
+                            report("Build step exit " + code[1])
             for hint in ("APT", "certificate", "resolve", "timed out", "403 Forbidden", "host key",
                          "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service",
                          "429", "toomanyrequests", "network is unreachable", "connection reset", "unexpected EOF",
                          "failed to fetch", "failed to solve", "no space left", "npm error", "proxy.golang.org",
                          "registry-1.docker.io", "auth.docker.io", "failed to authorize", "failed to resolve source metadata",
                          "failed to fetch anonymous token", "unexpected status", "unauthorized", "denied", "forbidden",
+                         "temporary error", "try again later", "unable to select packages", "temporary failure",
+                         "alpinelinux.org", "registry.npmjs.org", "npm ERR!", "ECONNRESET", "EAI_AGAIN", "go: ",
+                         "DockerInit.sh", "curl: (", "failed to resolve reference", "network error", "I/O timeout",
+                         "bad gateway", "service unavailable", "rate limit", "checksum", "failed to copy", "no space",
                          "docker.io/library/", "no such host", "x509", "out of memory", "exit code: 137", "Docker Compose"):
                 if hint.lower() in diagnostic.lower():
                     report("Diagnostic category " + hint)
