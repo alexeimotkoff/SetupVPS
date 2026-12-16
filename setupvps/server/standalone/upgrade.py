@@ -335,6 +335,27 @@ class Upgrade(recovery.Restore):
         super().start(managed, expected)
         self.verify(OLD)
 
+    def check_retained(self):
+        # A manual rollback would take a healthy release offline. Check every
+        # retained input while it is still possible to decline without downtime.
+        check(image_id(provision_3xui.PREVIOUS_IMAGE) == self.record["source"], "image")
+        for name in ("db", "cert", "src", "Dockerfile.setup"):
+            prior = self.folder / ("prior-" + name)
+            check(prior.exists() and not prior.is_symlink(), "backup")
+        path = self.folder / "rollback.data"
+        check(path.is_file() and not path.is_symlink() and path.stat().st_size <= records.LIMIT, "backup")
+        raw = path.read_bytes()
+        check(gen.digest(raw) == self.record["archive"], "backup")
+        meta, files, data, _ = gen.unpack(raw)
+        check(meta["source"] == self.request["installation"] and meta["versions"]["3x-ui"] == OLD and
+              files["compose.yaml"] == base64.b64decode(self.record["saved"]["compose.yaml"], validate=True) and
+              records.snapshot(self.container, self.old) == data, "backup")
+        for name, content in files.items():
+            if name.startswith(("db/", "cert/")):
+                path = self.folder / ("prior-" + name)
+                check(path.is_file() and not path.is_symlink() and path.stat().st_size == len(content)
+                      and path.read_bytes() == content, "backup")
+
     def undo(self):
         if self.record["phase"] in EARLY:
             check(self.oid_for("xui") == self.oid, "changed")
@@ -386,8 +407,7 @@ def pending(request, notify):
         return dict(phase="kept")
     check(request["action"] == "undo" and phase != "accepted", "changed")
     if not active:
-        check(all((work.folder / ("prior-" + name)).exists() for name in ("db", "cert", "src", "Dockerfile.setup")),
-              "backup")
+        work.check_retained()
         recovery.rename(path, recovery.ACTIVE)
     work.undo()
     return dict(phase="restored")

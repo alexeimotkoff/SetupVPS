@@ -152,6 +152,35 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual(self.run_step("undo", self.run_step())["phase"], "restored")
         self.original()
 
+    def test_manual_rollback_requires_intact_prior_database_archive_files_and_image(self):
+        self.run_step("apply", self.run_step())
+        f = self.f
+        folder = next(f.root.glob(".restore-*"))
+        plan = self.run_step()
+        for filename in ("rollback.data", "prior-cert/site.crt", "prior-db/settings"):
+            file = folder / filename
+            raw = file.read_bytes()
+            for corruption in ("missing", "corrupt"):
+                with self.subTest(filename=filename, corruption=corruption):
+                    if corruption == "missing":
+                        file.unlink()
+                    else:
+                        file.write_bytes(raw + b"bad")
+                    with self.assertRaisesRegex(ValueError, "backup"):
+                        self.run_step("undo", plan)
+                    self.assertTrue(f.started and f.previous.is_file() and not f.active.exists())
+                    self.assertEqual(f.catalog["xui"], "2")
+                    file.write_bytes(raw)
+        with patch.object(upgrade, "image_id", return_value="changed"), self.assertRaisesRegex(ValueError, "image"):
+            self.run_step("undo", plan)
+        altered = fixtures.database()
+        altered["rows"]["clients"][0]["email"] = "different"
+        with patch.object(records, "snapshot", return_value=altered), self.assertRaisesRegex(ValueError, "backup"):
+            self.run_step("undo", plan)
+        self.assertTrue(f.started and f.previous.is_file() and not f.active.exists())
+        self.run_step("undo", plan)
+        self.original()
+
     def test_stale_review_keep_noop_lock_and_identity(self):
         plan = self.run_step()
         with self.assertRaisesRegex(ValueError, "changed"):
