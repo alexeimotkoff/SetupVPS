@@ -21,6 +21,15 @@ PREVIOUS_COMMIT = "c621ba9014a6aa21fd7c9ecf45655e44e24ebf13"
 PREVIOUS_IMAGE = "setup-vps/3x-ui:3.11.0"
 PREVIOUS_XRAY = "26.10.21"
 
+# mtg-multi shipped in each upstream 3x-ui release image. The digests cover
+# the official linux-amd64 and linux-arm64 archives, before extraction.
+MTG = {
+    "3.11.0": ("1.16.1", "c4a0ee4b6652530d93d9cfdb171492678dff1dbbed9d5702f6d72de8b132d167",
+               "9a296cb8785f7a36d18b2537e7133757f09422dc033a5c42ea35d1b6b37e05af"),
+    "3.12.0": ("1.17.0", "583eeb93790e60c6b8472aabce7256a2f24d944e7a774bb023eab123bb4b8c1d",
+               "1f5d62e78a421dd38339e985667500144b056dd938c3101409d05db5ab4f42e3"),
+}
+
 
 def panel_password(state):
     """Profiles created before separate credentials keep their original password."""
@@ -105,6 +114,12 @@ class Application:
     def preflight_sources(self):
         self.host.preflight_build_resources(self.snapshotter)
         self.host.preflight_external_sources(self.arch)
+        if self.request.get("recovery"):
+            release = MTG[self.host.VERSION][0]
+            url = (f"https://github.com/mhsanaei/mtg-multi/releases/download/v{release}/"
+                   f"mtg-multi-{release}-linux-{self.arch}.tar.gz")
+            self.host.fetch_bytes(Request(url, headers={"Range": "bytes=0-0"}), 1, 30,
+                                  self.host.tr("Проверка загрузки mtg-multi", "Checking mtg-multi availability"))
 
     def check_destination(self):
         if self.host.PROJECT.exists():
@@ -366,6 +381,17 @@ class Stack:
         go = b"RUN go build "
         if upstream.count(npm) != 1 or upstream.count(go) != 1:
             raise RuntimeError(self.tr("В закреплённом теге изменился сценарий сборки", "Unexpected build recipe in the pinned tag"))
+        # DockerInit normally queries the latest tag during the build. Use the
+        # trusted release pair even on shared runners with a throttled GitHub API.
+        # Only the temporary builder layer is edited. DockerInit runs with set -e.
+        release, amd, arm = MTG[self.VERSION]
+        init = b'RUN ./DockerInit.sh "$TARGETARCH" "$TARGETVARIANT"'
+        pinned = (
+            f'RUN case "$TARGETARCH" in amd64) MTG_SHA={amd} ;; arm64) MTG_SHA={arm} ;; *) exit 1 ;; esac && '
+            f"export MTG_SHA && sed -i -e 's/^MTG_MULTI_VER=.*/MTG_MULTI_VER=v{release}/' "
+            """-e 's/^tar -xzf /echo "$MTG_SHA  $MTG_PKG.tar.gz" | sha256sum -c -; tar -xzf /' DockerInit.sh && """
+        ).encode()
+        upstream = upstream.replace(init, pinned + init[4:])
         # BuildKit owns the retry budget for all stages; reuse npm's verified cache on its second build.
         install = b"\nRUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --fetch-retries=0\n"
         return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")

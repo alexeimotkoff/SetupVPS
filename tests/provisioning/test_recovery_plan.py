@@ -42,3 +42,24 @@ class RecoveryPlanTests(unittest.TestCase):
             result = host.assigned_ports(path, 22, 443, avoid={10003, 10004}, save=False)
             self.assertTrue({10003, 10004}.isdisjoint(result.values()))
             self.assertFalse(path.exists())
+
+    def test_pinned_dependencies_do_not_need_the_latest_release_api(self):
+        recipe = (b'FROM node\nRUN npm ci\nRUN go build -o build/x-ui main.go\n'
+                  b'RUN ./DockerInit.sh "$TARGETARCH" "$TARGETVARIANT"\n')
+        for version, tag in (("3.11.0", "1.16.1"), ("3.12.0", "1.17.0")):
+            with self.subTest(version=version):
+                services = host.ProvisionHost(panel, version)
+                generated = services.panel_dockerfile(recipe).decode()
+                self.assertIn("MTG_MULTI_VER=v" + tag, generated)
+                self.assertIn("sha256sum -c -", generated)
+                for arch in ("amd64", "arm64"):
+                    with patch.object(services, "fetch_bytes", return_value=b"x") as fetch, \
+                            patch.object(services, "preflight_build_resources"), \
+                            patch.object(services, "preflight_external_sources"):
+                        app = panel.Application(services, {"state": {}, "recovery": {"version": version}},
+                                                "debian", "bookworm", arch)
+                        app.preflight_sources()
+                        self.assertEqual(fetch.call_args.args[0].full_url,
+                                         f"https://github.com/mhsanaei/mtg-multi/releases/download/v{tag}/"
+                                         f"mtg-multi-{tag}-linux-{arch}.tar.gz")
+                        self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=0-0")
