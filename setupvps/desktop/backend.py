@@ -197,7 +197,7 @@ def server_script(entry, extra=()):
 os.umask(0o077)
 os.environ.update(LC_ALL='C', PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
 for filename, source in SOURCES.items():
-    name = filename[:-3]
+    name = filename.rsplit('/', 1)[-1][:-3]
     mod = sys.modules[name] = types.ModuleType(name)
     mod.__file__ = '/usr/local/libexec/setup-vps/' + filename
     exec(compile(source, filename, 'exec'), mod.__dict__)

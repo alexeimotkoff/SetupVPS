@@ -323,11 +323,15 @@ class ProfilePage(QWidget):
             actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             actions.addRow(export, check)
+            from .backup import ServerDialog, server_title
+            data = button(server_title(), "serverData", lambda: owner.file_dialog(ServerDialog(owner, state)))
+            self.header_buttons.append(data)
+            inspect = None
             if self.has_panel:
                 from .recovery import RecoveryDialog, title
                 inspect = button(title(), "inspectRecovery", lambda: owner.file_dialog(RecoveryDialog(owner, state)))
                 self.header_buttons.append(inspect)
-                actions.addRow(None, inspect)
+            actions.addRow(data, inspect)
             heading.addLayout(actions)
         else:
             heading.addWidget(export)
@@ -1306,6 +1310,8 @@ class MainWindow(QMainWindow):
             return
         if isinstance(self.page, InstallProgress):
             self.page.append(message)
+        elif hasattr(self.active_file_dialog, "stage"):
+            self.active_file_dialog.stage(message)
         else:
             self.notice(message)
 

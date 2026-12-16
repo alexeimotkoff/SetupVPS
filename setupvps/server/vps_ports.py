@@ -49,7 +49,7 @@ class PortInUse(OperatorError):
 
 
 @contextmanager
-def installation_lock(data, mode="a"):
+def installation_lock(data, mode="a", *, restoring=False):
     import fcntl
 
     with (data / "install.lock").open(mode) as handle:
@@ -60,6 +60,9 @@ def installation_lock(data, mode="a"):
                 "Сейчас работает установщик или другая команда VPS.",
                 "The installer or another VPS command is already running.",
             )) from None
+        if not restoring and (data / "server-restore.json").exists():
+            raise OperatorError(tr("Завершите восстановление данных сервера.",
+                                   "Complete server data recovery first."))
         yield
 
 
@@ -1011,7 +1014,9 @@ def inspect_locked():
 
 def diagnose(recover=False):
     try:
-        with installation_lock(DATA, mode="rb"):
+        with installation_lock(DATA, mode="rb", restoring=True):
+            if (DATA / "server-restore.json").exists():
+                return {"status": "restore"}
             report = inspect_locked()
             if recover and report["status"] == "pending":
                 if {"journal", "edited", "initial"} & set(report["conflicts"]):
@@ -1040,6 +1045,8 @@ def describe(report):
         "failed": ("Восстановление не завершено. Проверьте конфликты.", "Recovery incomplete. Check conflicts."),
         "recovered": ("Восстановление подтверждено.", "Recovery verified."),
         "busy": ("Блокировка занята. Повторите позже.", "Installation lock busy. Retry later."),
+        "restore": ("Восстановление данных прервано. Откройте «Данные сервера» и выполните откат.",
+                    "Server data restore interrupted. Open Server data and choose Undo restore."),
         "unknown": ("Не удалось подтвердить состояние VPS.", "Could not verify VPS state."),
     }
     problems = {

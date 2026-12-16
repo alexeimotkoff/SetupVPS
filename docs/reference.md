@@ -231,6 +231,26 @@ Compare the previous and proposed mappings, Compose, the publication file, Docke
 
 To proceed, allow interruption and choose **Recover** or run `vps-port recover --confirm`. VPN sessions and panel access may drop. A new locked read determines what is pending. Port rollback runs first. An interrupted removal stays closed until the original database and panel are verified. Legacy port records require the original container. Deletion cleanup only closes unused local transports and keeps shared mappings, remote-node ports and explicit reopens. It never resends deletion. A live panel process can keep a SQL guard active. After a lost reply inspect again. For a database mismatch, edited block or corrupt journal, preserve the files and verify the original installation before retrying.
 
+<a name="server-data"></a>
+
+## Back up and recover server data
+
+Keep the [connection profile](#backup) (`.setupvps`) separately. A `.svbackup` contains confidential application data, including client credentials and private certificate keys. It cannot grant SSH access or reinstall a lost host. SSH-only and Speedtest installations produce a record of the installation and available versions. They have no panel data to import.
+
+1. Select the configured VPS, disconnect active sessions, and run [Diagnostics](#diagnostics) for 3x-ui. Resolve any pending changes first. Schedule downtime and stop other writers. The panel and VPN stop during capture. PostgreSQL keeps running.
+2. Choose **Server data → Create backup**, select a new file on this PC and enter a unique password of at least 12 characters twice. Store the password separately. It cannot be recovered. Confirm the interruption. The app reads back the encrypted temporary file and checks the contents before replacing any existing copy.
+3. Use **Verify offline** or **Restore from file → Check .svbackup** without a profile. Check the installation ID, versions, inventory and published ports. Keep multiple dated copies on independent storage. A successful file check cannot prove the services will start.
+4. On an isolated VPS, install the same applications with SetupVPS. Use the same username, managed Compose template, 3x-ui and Xray versions, and PostgreSQL 16. Reserve the source VPN ports. Confirm SSH and panel login on the target and back up any data already there. Only restore trusted files.
+5. On the **target** card choose **Server data → Restore to VPS**. Select the file, enter its password and choose **Check**. Review the source, target and VPN publications. Confirm only when ready to replace the target database, certificate and settings directories and managed VPN ports. The app checks both sides again, closes VPN ingress, stops 3x-ui, imports into a separate database, checks the rows and switches databases and files. It checks private bindings, panel login and the Xray process before reopening VPN ingress.
+6. Reboot the target, reconnect through SSH and the panel tunnel, run diagnostics and check server health, certificates, client credentials, assignments and routes. Test real TCP and UDP traffic from outside the guest. Check that the panel and PostgreSQL are unreachable publicly. Add a test client and verify a new backup. Repeat this isolated drill quarterly and after upgrades, without redirecting production traffic.
+7. **Undo restore** returns to the previous target data and loses changes made since the switch. **Keep new data** permanently removes the previous database and files. Confirm one of these before another restore. After a lost reply check the target first. If interrupted during replacement, use **Undo restore** again after SSH and Docker return. Preserve the journal and staging directory if rollback fails. Avoid manual database or Compose edits.
+
+### Format and limits
+
+Version 1 uses scrypt and AES-256-GCM over a bounded manifest and payload, with an authenticated header and a size and SHA-256 digest per file. The logical snapshot includes public application tables, sequences, users, clients, assignments, inbounds and Xray settings. The file set covers the managed Compose template, TCP/UDP list, ingress rules, Trojan ownership, `db` and `cert`. It excludes the live PostgreSQL directory, logs, recent IP histories, chart history, transient traffic receipts, runtime locks and container IDs. The target retains its SSH identity, local environment and database credentials, private panel endpoint, administrator password and panel identity. The app derives the new mappings and firewall from the checked ports. It never executes archived SQL or Compose services.
+
+Supported for local 3x-ui 3.11.0 and 3.12.0 with matching schemas. Remote nodes, external certificate paths and custom services are outside this format. Maximum database size is 128 MiB, file input 24 MiB and combined serialized payload 48 MiB. Leave additional free space for staging and rollback. Backup, import and rollback can interrupt active VPN sessions. Use the original installation for any pending journal recovery.
+
 <a name="server-health"></a>
 
 ## Check server health

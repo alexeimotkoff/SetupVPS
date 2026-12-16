@@ -13,6 +13,13 @@ def exercise(temp):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     password = profiles.password()
+    from . import server_archive
+    from ..server.standalone import generation
+    server_file = temp / "demo.svbackup"
+    payload = generation.manifest(str(uuid.uuid4()), "example", {}, {}, {"ssh": 22001}, {})
+    server_archive.save(server_file, password, payload)
+    if server_archive.read(server_file, password)[0] != payload:
+        raise RuntimeError("Server data self-test failed")
     pair = Ed25519PrivateKey.generate()
     raw = pair.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
                              serialization.BestAvailableEncryption(password.encode()))
@@ -21,7 +28,7 @@ def exercise(temp):
     if os.name != "nt" and os.environ.get("SETUPVPS_TEST_KEYRING") != "1":
         if backup._open(backup._seal({"key": public}, password), password) != {"key": public}:
             raise RuntimeError("Backup codec self-test failed")
-        return
+        return server_file, password
     sshdir = temp / "source"
     state = dict(installation=str(uuid.uuid4()), layout=4, host="192.0.2.1", key=public,
                  root=profiles.password(), username="example", user_password=profiles.password(),
@@ -56,3 +63,4 @@ def exercise(temp):
             raise RuntimeError("Restored profile unavailable")
     finally:
         backend.close()
+    return server_file, password
