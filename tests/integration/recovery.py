@@ -39,7 +39,10 @@ def fresh_workstation(path, password, expected):
     script = """
 head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
 "$1" -B -m tests.integration.recovery restore
-exec "$1" -B -m tests.integration.recovery "$2"
+case "$2" in
+    rotated-*) exec ssh-agent "$1" -B -m tests.integration.recovery "$2" ;;
+    *) exec "$1" -B -m tests.integration.recovery "$2" ;;
+esac
 """
     with tempfile.TemporaryDirectory(prefix="pc-", dir=path.parent) as folder:
         result = subprocess.run(
@@ -57,7 +60,7 @@ exec "$1" -B -m tests.integration.recovery "$2"
 def exercise(mode):
     home = Path.home()
     sshdir = home / ".ssh"
-    if not home.name.startswith("pc-") or pwd.getpwuid(os.getuid()).pw_dir != str(home) or "SSH_AUTH_SOCK" in os.environ:
+    if not home.name.startswith("pc-") or pwd.getpwuid(os.getuid()).pw_dir != str(home) or (("SSH_AUTH_SOCK" in os.environ) != mode.startswith("rotated-")):
         raise RuntimeError("Expected isolated workstation")
     if mode == "restore":
         password = sys.stdin.buffer.readline().decode().rstrip("\n")
@@ -81,6 +84,17 @@ def exercise(mode):
         state = backend.profile_snapshot()[1]["guest"]
         if state["host"] != "127.0.0.1" or state["username"] != "vpsuser":
             raise AssertionError("Expected disposable VM")
+        if mode == "revoked":
+            try:
+                backend.verify_connection(state, threading.Event())
+            except archive.BackupError as error:
+                if "rejected the SSH key" in str(error) or "отклонил SSH-ключ" in str(error):
+                    return
+                raise
+            raise AssertionError("Retired SSH key still accepted")
+        if mode.startswith("rotated-"):
+            mode = mode[len("rotated-"):]
+            backend.unlock("guest", state["desktop"]["key_passphrase"])
         installer.verify_alias_config("guest", state, state["apps"])
         installer.verify_alias_login("guest", state, subprocess.DEVNULL)
         if backend.verify_connection(state, threading.Event()) != mode:

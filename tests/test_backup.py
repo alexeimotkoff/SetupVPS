@@ -510,6 +510,21 @@ class BackupUiTests(ProfileCase):
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QLineEdit, QPushButton, QScrollArea
 
+        from setupvps.desktop.maintenance.rotation import Review
+
+        rotation = self.click("rotateKey")
+        rotation.new.setText(self.phrase)
+        rotation.repeat.setText("mismatch")
+        rotation.submit.click()
+        self.assertTrue(rotation.message.isVisible())
+        rotation.error("Long error " * 120)
+        rotation.result(Review("SHA256:" + "a" * 43, "SHA256:" + "b" * 43, True, True, {}))
+        QTest.qWait(20)
+        self.assertTrue(rotation.submit.isEnabled())
+        self.assertEqual(rotation.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertTrue(rotation.rect().contains(rotation.submit.geometry()))
+        self.assertTrue(rotation.screen().availableGeometry().contains(rotation.frameGeometry()))
+        rotation.reject()
         for name in ("restoreBackup", "createBackup", "serverData", "verifyServer"):
             dialog = self.click(name)
             path = "/very-long-directory" * 20 + "/file.setupvps"

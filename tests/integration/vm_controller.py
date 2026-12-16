@@ -674,6 +674,9 @@ def smoke(distro, port, scenario):
         recovery_drill(state, rotate=True)
     else:
         exercise_speedtest(scenario, state)
+    if scenario in ("ssh", "panel"):
+        subprocess.run(["ssh-agent", sys.executable, "-B", "-m", "tests.integration.key_drill"],
+                       timeout=600, check=True)
 
 
 if __name__ == "__main__":

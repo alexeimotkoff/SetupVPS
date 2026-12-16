@@ -122,7 +122,7 @@ else:
 """
 
 
-def _probe_access(ssh, env, state, cancel):
+def _probe_access(ssh, env, state, cancel, *, alias=False):
     from .archive import BackupError, check_cancel
 
     panel = applications.PANEL_APP in applications.installed_apps(state)
@@ -132,7 +132,8 @@ def _probe_access(ssh, env, state, cancel):
         path = installer.normalize_panel_path(path)
         ports = state["ports"]
         target = f"127.0.0.1:{ports['local']}:127.0.0.1:{ports['panel']}"
-        ssh[-1:-1] = ["-o", "ExitOnForwardFailure=yes", "-L", target]
+        if not alias:
+            ssh[-1:-1] = ["-o", "ExitOnForwardFailure=yes", "-L", target]
         loader = ("import sys; r=sys.stdin.buffer; "
                   "exec(compile(r.read(int(r.readline())), 'login', 'exec'), {'__name__':'diagnostic'})")
         command += " && exec " + shlex.join(["/usr/bin/python3", "-IuB", "-c", loader])
@@ -147,7 +148,8 @@ def _probe_access(ssh, env, state, cancel):
                 raise BackupError(tr("Ключ SSH-сервера не подтверждён. Сверьте его у провайдера.",
                                      "SSH host key not verified. Check it with your provider."))
             if b"permission denied" in errors:
-                raise BackupError(tr("Сервер отклонил SSH-ключ.", "The server rejected the SSH key."))
+                raise BackupError(tr("Сервер отклонил SSH-ключ. После замены ключа нужна новая копия профиля.",
+                                     "The server rejected the SSH key. After rotation use a newer profile backup."))
             if b"forward" in errors or b"address already in use" in errors:
                 raise BackupError(tr("Освободите локальный порт туннеля.", "Free the local tunnel port."))
             raise ConnectionError
@@ -206,7 +208,7 @@ for filename, source in SOURCES.items():
 
 
 @contextlib.contextmanager
-def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None):
+def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None, *, env=None):
     """Stream a one-shot helper through the pinned SSH process. No local TCP listener."""
     login, installation = state["username"], str(uuid.UUID(state["installation"]))
     loader = "import sys; r=sys.stdin.buffer; exec(compile(r.read(int(r.readline())), 'probe', 'exec'))"
@@ -218,7 +220,7 @@ def _verified_channel(ssh, state, script, mode, timeout, cancel_event=None):
     command = (_identity_check(state) + f" && echo SETUPVPS-SU {installation} && exec /bin/su --login -c "
                + shlex.quote(root))
     try:
-        with subprocess.Popen([*ssh, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        with subprocess.Popen([*ssh, command], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW) as proc, \
                 openssh.ssh_deadline(proc, timeout, cancel_event=cancel_event):
             source = script if isinstance(script, bytes) else (server.DIRECTORY / script).read_bytes()
@@ -893,10 +895,30 @@ class DesktopBackend:
         else:
             subprocess.Popen(ssh, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
+    @contextlib.contextmanager
+    def fresh_login(self, state, phrase=""):
+        """Authenticate from the pinned file even if an agent or master is running."""
+        from . import archive
+        from .install import _askpass
+
+        key, pin = self._identity(state)
+        archive._pins(pin, state)
+        phrase = phrase or state.get("desktop", {}).get("key_passphrase", "")
+        _, protected = archive.key_files(self.sshdir, key.relative_to(self.sshdir), state, phrase)
+        ssh = openssh.pinned_connection(profiles.normalize_ip(state["host"]), key, pin, state, forwarding=True)
+        ssh[1:1] = profiles.ssh_options(("IdentityAgent=none", "AddKeysToAgent=no", "ControlMaster=no",
+                                         "CertificateFile=none", "PasswordAuthentication=no",
+                                         "KbdInteractiveAuthentication=no", "NumberOfPasswordPrompts=1"))
+        auth = contextlib.nullcontext(None)
+        if protected:
+            ssh[ssh.index("BatchMode=yes")] = "BatchMode=no"
+            auth = _askpass("key", key, phrase)
+        with auth as env:
+            yield ssh, env
+
     def verify_connection(self, selected, cancel, phrase=""):
         """Always use the saved key file, never an agent, control socket or management session."""
         from . import archive
-        from .install import _askpass
 
         try:
             archive.check_cancel(cancel)
@@ -904,27 +926,14 @@ class DesktopBackend:
             archive.require(profiles.SAFE_ALIAS.fullmatch(alias))
             for path in (self.sshdir, self.store, profiles.alias_lock_path(self.store, alias)):
                 profiles.plain_path(path)
-            with profiles.alias_lock(self.store, alias):
+            with profiles.alias_lock(self.store, alias, rotating=True):
                 state = self._configured(alias, expected_installation=selected["installation"])
                 archive.require(state == selected)
                 profiles.validate_username(state["username"])
                 archive.require(str(uuid.UUID(state["installation"])) == state["installation"])
                 for port in state["ports"].values():
                     archive.require(type(port) is int and 1 <= port <= 65535)
-                key, pin = self._identity(state)
-                archive._pins(pin, state)
-                phrase = phrase or state.get("desktop", {}).get("key_passphrase", "")
-                _, protected = archive.key_files(self.sshdir, key.relative_to(self.sshdir), state, phrase)
-                host = profiles.normalize_ip(state["host"])
-                ssh = openssh.pinned_connection(host, key, pin, state, forwarding=True)
-                ssh[1:1] = profiles.ssh_options(("IdentityAgent=none", "AddKeysToAgent=no", "ControlMaster=no",
-                                                 "CertificateFile=none", "PasswordAuthentication=no",
-                                                 "KbdInteractiveAuthentication=no", "NumberOfPasswordPrompts=1"))
-                auth = contextlib.nullcontext(None)
-                if protected:
-                    ssh[ssh.index("BatchMode=yes")] = "BatchMode=no"
-                    auth = _askpass("key", key, phrase)
-                with auth as env:
+                with self.fresh_login(state, phrase) as (ssh, env):
                     result = _probe_access(ssh, env, state, cancel)
                 archive.check_cancel(cancel)
                 archive.require(self.profile(alias) == selected)
@@ -1074,7 +1083,7 @@ class DesktopBackend:
         changed = tr("Профиль изменился. Обновите список VPS.", "The profile changed. Refresh the VPS list.")
         if not profiles.SAFE_ALIAS.fullmatch(alias):
             raise ValueError(changed)
-        with profiles.alias_lock(self.store, alias):
+        with profiles.alias_lock(self.store, alias, rotating=True):
             file = profiles.active_statepath(self.store, alias)
             profiles.plain_path(file)
             before = file.read_bytes()

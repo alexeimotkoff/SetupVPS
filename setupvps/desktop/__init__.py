@@ -127,7 +127,7 @@ def main():
             generate_key(temp / "self-test-key", Fernet.generate_key().decode("ascii"))
         else:
             helper = DIRECTORY / ("desktop_askpass.exe" if getattr(sys, "frozen", False) else "desktop_askpass.cs")
-        from .backup_test import exercise
+        from .maintenance.self_test import exercise
         server_file, password = exercise(temp)
         from .backup import ServerDialog
         from .recovery import RecoveryDialog
