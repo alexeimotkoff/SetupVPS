@@ -204,7 +204,8 @@ class ServerDialogTests(DesktopUiCase):
         for name in ("serverData", "restoreServer", "verifyServer", "copyReceipt"):
             control = page.findChild(QPushButton, name)
             self.assertTrue(control.isVisible(), name)
-            self.assertTrue(viewport.rect().contains(control.mapTo(viewport, control.rect().bottomRight())), name)
+            corner = control.mapTo(viewport, control.rect().bottomRight())
+            self.assertTrue(viewport.rect().contains(corner), (name, corner, viewport.rect(), page.size()))
 
     def test_separate_actions_and_empty_workstation_entry(self):
         from PySide6.QtWidgets import QPushButton, QComboBox

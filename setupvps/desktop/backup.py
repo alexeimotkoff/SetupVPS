@@ -487,6 +487,7 @@ class ServerActions(QFrame):
             "Installation metadata only. This VPS has no 3x-ui database."), "muted"))
         self.buttons = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         layout.addLayout(self.buttons)
+        self.buttons.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
         def open_action(action):
             if owner.busy or owner.active_file_dialog or getattr(owner.page, "state", None) is not state:
@@ -526,6 +527,9 @@ class ServerActions(QFrame):
             for control in controls:
                 control.setText(control.text().replace("\n", " "))
             self.buttons.setDirection(QBoxLayout.Direction.TopToBottom)
+        for control in controls:
+            control.setMinimumHeight(control.sizeHint().height())
+        self.setMinimumHeight(self.layout().totalHeightForWidth(self.width()))
 
 
 class ServerDialog(FileDialog):

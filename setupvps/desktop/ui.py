@@ -82,6 +82,7 @@ def stylesheet(dark):
         QFrame#profileBusy {{ background: {veil}; color: {accent}; border-radius: 6px; }}
         QPushButton {{ color: {ink}; background: {surface}; border: 1px solid {border};
             padding: 6px 12px; border-radius: 5px; min-height: 17px; }}
+        QPushButton#newVps {{ padding: 6px 4px; font-size: 14px; }}
         QPushButton#restoreBackup, QFrame#serverActions QPushButton {{ padding: 5px 6px; }}
         QPushButton:hover, QPushButton:checked {{ background: {tint}; }}
         QPushButton[iconAction=true] {{ padding: 5px; }}
@@ -333,19 +334,28 @@ class ProfilePage(QWidget):
         ssh = (state.get("ports") or {}).get("ssh")
         if ssh:
             address += f"  ·  SSH {ssh}"
-        address_row = QHBoxLayout()
-        address_row.addWidget(label(address, "muted"), 1)
+        address_row = fields()
+        address_row.setHorizontalSpacing(6)
+        address_row.setVerticalSpacing(3)
+        address_label = label(address, "muted")
+        address_label.setWordWrap(False)
         if self.ready:
+            shortcuts = QHBoxLayout()
+            shortcuts.setSpacing(6)
+            shortcuts.addStretch()
             console = button(tr("SSH-консоль", "SSH console"), "openConsole", owner.open_console)
             self.online_buttons.append(console)
-            address_row.addWidget(console)
+            shortcuts.addWidget(console)
             if not self.has_panel:
                 self.connect_button = button(tr("Подключиться", "Connect"), "connectVps", owner.connect_profile, True)
-                address_row.addWidget(self.connect_button)
+                shortcuts.addWidget(self.connect_button)
             if self.has_panel and state.get("panel_path"):
                 panel = button(tr("Открыть 3x-ui", "Open 3x-ui"), "openPanel", owner.open_panel, True)
                 self.online_buttons.append(panel)
-                address_row.addWidget(panel)
+                shortcuts.addWidget(panel)
+            address_row.addRow(address_label, shortcuts)
+        else:
+            address_row.addRow(address_label)
         layout.addLayout(address_row)
         if state.get("speedtest_status") == "failed":
             self.speedtest_hint = label(speedtest_warning(), "hint")
@@ -392,14 +402,16 @@ class ProfilePage(QWidget):
         if "password_change" in self.state:
             self.tabs.setCurrentWidget(self.credentials_page)
         self.tabs.currentChanged.connect(self.tab_changed)
-        actions = QHBoxLayout()
+        actions = fields()
+        actions.setHorizontalSpacing(6)
+        actions.setVerticalSpacing(4)
         log = button(tr("Журнал установки", "Installation log"), "openLog", lambda: owner.open_log(alias))
-        actions.addWidget(log)
         if self.ready:
             add = button(tr("Добавить приложения", "Add applications"), "addApplications",
                          lambda: owner.choose_applications(state))
             self.header_buttons.append(add)
-            actions.addWidget(add)
+            add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            actions.addRow(log, add)
             if self.has_panel and not state.get("panel_path"):
                 restore = button(tr(
                     "Восстановить путь панели",
@@ -407,7 +419,8 @@ class ProfilePage(QWidget):
                 ), "resumeInstall", lambda: owner.wizard(state))
                 self.header_buttons.append(restore)
                 layout.addWidget(restore, 0, Qt.AlignmentFlag.AlignLeft)
-        actions.addStretch()
+        else:
+            actions.addRow(log, None)
         layout.addLayout(actions)
         self.set_busy(False)
         self.tab_changed()
@@ -817,8 +830,9 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # Keep the card actions inside the viewport with larger desktop fonts.
-        inset = 12 if event.size().width() < 800 else 24
-        self.main_layout.setContentsMargins(inset, 22, inset, 16)
+        inset = 12 if event.size().width() <= 800 else 24
+        short = event.size().height() <= 540
+        self.main_layout.setContentsMargins(inset, 10 if short else 22, inset, 8 if short else 16)
 
     @property
     def busy(self):
@@ -841,8 +855,9 @@ class MainWindow(QMainWindow):
         self.set_theme(self.theme_preference)
         rail = self.restore.parentWidget()
         width = rail.width() - rail.layout().contentsMargins().left() * 2 - 1
-        for control in (self.new, self.restore, self.reload):
+        for control in (self.restore, self.reload):
             fit_caption(control, width)
+            control.setMinimumHeight(control.sizeHint().height())
 
     def choose_language(self, action):
         if self.busy:
