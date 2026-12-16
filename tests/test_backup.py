@@ -290,6 +290,49 @@ class BackupUiTests(ProfileCase):
         self.app.processEvents()
         return self.window.active_file_dialog
 
+    def test_rotation_failure_retry_and_success_survive_profile_refresh(self):
+        from setupvps.desktop.maintenance import rotation
+
+        dialog = self.click("rotateKey")
+        dialog.new.setText(self.phrase)
+        dialog.repeat.setText(self.phrase)
+        review = rotation.Review("before", "after", False, False, {})
+        started, release = threading.Event(), threading.Event()
+
+        def run(*args):
+            if args[-2] is None:
+                return review
+            if release.is_set():
+                return "retired"
+            started.set()
+            args[-1]("working")
+            release.wait(5)
+            raise backup.BackupError("retry")
+
+        with patch.object(rotation, "rotate", side_effect=run) as job:
+            dialog.submit.click()
+            self.wait(lambda: not self.window.busy)
+            dialog.submit.click()
+            try:
+                self.wait(lambda: started.is_set() and dialog.status.text() == "working")
+                dialog.submit.click()
+                dialog.reject()
+                self.assertEqual(job.call_count, 2)
+                self.assertTrue(dialog.isVisible())
+            finally:
+                release.set()
+            self.wait(lambda: not self.window.busy)
+            self.assertIs(self.window.active_file_dialog, dialog)
+            self.assertTrue(dialog.submit.isEnabled() and dialog.message.isVisible())
+            for _ in range(2):
+                dialog.submit.click()
+                self.wait(lambda: not self.window.busy)
+            self.assertIs(self.window.active_file_dialog, dialog)
+            self.assertIn(".setupvps", dialog.details.text())
+            self.assertFalse(dialog.submit.isVisible())
+            dialog.reject()
+            self.wait(lambda: not self.window.busy and self.window.active_file_dialog is None)
+
     def test_password_mismatch_cancel_and_worker(self):
         from PySide6.QtWidgets import QLineEdit
 

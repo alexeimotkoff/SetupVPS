@@ -29,6 +29,8 @@ class RotationDialog(TaskDialog):
         self.rows.addRow(self.remember)
         self.finished.connect(self.new.clear)
         self.finished.connect(self.repeat.clear)
+        self.changed = False
+        self.finished.connect(self.refresh_page)
         self.details = label("")
         self.content.insertWidget(2, self.details)
         self.details.hide()
@@ -46,6 +48,13 @@ class RotationDialog(TaskDialog):
         if not self.writing or (self.parent().closing_after_job and not self.parent().busy):
             super().reject()
 
+    def refresh_page(self):
+        # Replacing a profile page also closes its modal file dialog. Keep
+        # the recovery instructions or backup reminder visible until Close.
+        owner = self.parent()
+        if self.changed and not owner.closing_after_job and not owner.busy:
+            owner.reload_profiles(preferred=self.state["alias"], offline=True)
+
     def proceed(self):
         from .rotation import rotate
 
@@ -55,6 +64,7 @@ class RotationDialog(TaskDialog):
         if self.new.text() != self.repeat.text():
             return self.error(tr("Фразы не совпадают.", "Passphrases do not match."))
         self.writing = self.review is not None
+        self.changed |= self.writing
         self.findChild(QPushButton, "cancel").setEnabled(not self.writing)
         args = (owner.backend, self.state, self.new.text(), self.phrase.text(), self.remember.isChecked(), self.review)
         self.stage(tr("Проверка…", "Checking…"))
@@ -71,11 +81,13 @@ class RotationDialog(TaskDialog):
             self.submit.setText(tr("Повторить проверку", "Check again"))
 
             def refreshed():
-                if not self.cancel.is_set() and alias in owner.profile_states:
+                if self.cancel.is_set():
+                    owner.reload_profiles(preferred=alias, offline=True)
+                elif alias in owner.profile_states:
                     self.state = owner.profile_states[alias]
                     self.submit.setEnabled(True)
 
-            owner.reload_profiles(preferred=alias, offline=True, after=refreshed)
+            owner.reload_profiles(preferred=alias, preserve_page=True, after=refreshed)
         self.writing = False
         self.findChild(QPushButton, "cancel").setEnabled(True)
         self.status.hide()
@@ -109,5 +121,4 @@ class RotationDialog(TaskDialog):
                                                     "Create a new .setupvps profile backup."))
             self.submit.hide()
             close.setText(tr("Закрыть", "Close"))
-            self.parent().reload_profiles(preferred=self.state["alias"], offline=True)
         self.fit()
