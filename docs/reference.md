@@ -443,3 +443,13 @@ On Linux the directories below start at `~/.ssh/`. Each `.state` is encrypted wi
 | `%USERPROFILE%\.ssh\vps-setup\<alias>.state` | Application selections, base and application verification state, and saved login details, encrypted with Windows DPAPI for the current account. |
 | `%USERPROFILE%\.ssh\vps-setup\logs\` | One log per run with stages, timestamps and errors. The wizard masks generated passwords. |
 | `%USERPROFILE%\.ssh\vps-setup\rollback\` | Local rollback archives containing the alias block managed by the wizard, the installation's keys, its host key file and saved state. |
+
+<a name="key-rotation"></a>
+
+### Replace a workstation SSH key
+
+1. Save a profile backup. Keep your provider console available and unlock the desktop keyring. Start ssh-agent and close extra tunnels on this PC. Select the verified VPS and open **Login details → Rotate SSH key**. Root access via su is required. The server host key stays pinned.
+2. Enter a new passphrase of at least 12 characters twice. Save it separately. **Remember on this PC** uses DPAPI or Secret Service. Click **Check access**, supply the old passphrase if requested and compare the SHA-256 fingerprints. Cancel here to leave the profile and server unchanged.
+3. Confirm **Rotate SSH key**. The selected session closes. The old entry remains while the app adds the new public key, tests an independent OpenSSH login with the new file, saves the profile and tests the actual alias and panel tunnel. A failed check blocks revocation. A shared key or an ambiguous authorization stays in place. Review dependent workstations before removing it yourself.
+4. After interruption keep both files and the encrypted .rotate checkpoint. Reopen this action with the same new passphrase. SetupVPS rechecks the active profile and authorization before continuing. For a changed host key or UUID, verify the server independently. Never remove the only working key. If the panel check fails, restore access to the saved endpoint before trying again.
+5. Reconnect and **Create backup** again. The new private file has a unique name in the instance directory. Retired dedicated files are kept in vps-setup/retired. A previous .setupvps can still decrypt offline after revocation. **Verify connection** will report a rejected key. Use the new backup.

@@ -49,3 +49,7 @@ During local removal, `rollback_local` moves the encrypted state last. Restore c
 ## Verification
 
 The [tests](../tests) directory includes focused coverage for console launch, desktop UI and localization, SSH/socket cutover, reboot and access recovery, package locks, download retries, firewall and client operations. The root [AGENTS.md](../AGENTS.md) gives the full suite command. After a Windows build, `dist\SetupVPS.exe --self-test` exercises Qt startup and the presence of bundled assets locally. Verify a live deployment separately when the task calls for one.
+
+## SSH key rotation
+
+[Rotation](../setupvps/desktop/maintenance/rotation.py) holds the alias, config and pin locks. The encrypted per-alias checkpoint binds the new protected file to the installation and both public identities. The workstation-only key_slot selects a fresh filename and is omitted from portable archives. The [one-shot helper](../setupvps/server/standalone/ssh_rotation.py) holds install.lock, drops privileges to the verified login and replaces authorized_keys atomically. Revocation uses a separate connection authenticated with the replacement after file-only login, the effective alias and any managed tunnel have passed. [Operator instructions](reference.md#key-rotation)

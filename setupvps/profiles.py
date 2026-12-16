@@ -101,7 +101,10 @@ def identity_relative(alias, state, *, sshdir=None):
             "Unknown local SetupVPS state format",
         ))
     instance = str(uuid.UUID(state["installation"]))
-    return f"vps-setup/instances/{instance}/ssh_{alias}"
+    name = alias
+    if "key_slot" in state:
+        name = uuid.UUID(state["key_slot"]).hex
+    return f"vps-setup/instances/{instance}/ssh_{name}"
 
 
 def trust_option(key, state=None):
@@ -396,8 +399,17 @@ def alias_lock_path(private, alias):
     return private / (name + ".lock")
 
 
-def alias_lock(private, alias):
-    return lock_file(alias_lock_path(private, alias))
+def rotation_path(private, alias):
+    return private / ("." + alias.lower() + ".rotate")
+
+
+@contextlib.contextmanager
+def alias_lock(private, alias, *, rotating=False):
+    with lock_file(alias_lock_path(private, alias)):
+        if not rotating and rotation_path(private, alias).exists():
+            raise ValueError(tr("Завершите замену SSH-ключа в разделе «Данные для входа».",
+                                "Finish rotating the SSH key under Login details."))
+        yield
 
 
 def ssh_options(options):

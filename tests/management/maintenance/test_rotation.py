@@ -1,0 +1,202 @@
+"""Fresh authentication, exact ownership and durable SSH rotation boundaries."""
+
+import contextlib
+import importlib.util
+import io
+import os
+import socket
+import subprocess
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from setupvps import profiles
+from setupvps.server.standalone.ssh_rotation import change
+from tests.test_backup import AVAILABLE, ProfileCase
+
+if AVAILABLE:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from setupvps.desktop import archive, install, restore
+    from setupvps.desktop.backend import DesktopBackend
+    from setupvps.desktop.maintenance import rotation
+
+
+@unittest.skipUnless(AVAILABLE, "Desktop encryption dependencies required")
+class RotationTests(ProfileCase):
+    def setUp(self):
+        super().setUp()
+        self.state["config_existed"] = True
+        self.save()
+        self.config = self.ssh / "config"
+        self.other = b'Include extras\r\nHost second\r\n    Compression yes\r\n'
+        self.config.write_bytes(self.other)
+        profiles.add_alias(self.config, "demo", self.state["host"], profiles.identity_relative("demo", self.state),
+                           self.state["ports"], self.state)
+        self.backend = DesktopBackend(self.ssh)
+        self.addCleanup(self.backend.close)
+        self.independent = b'from="127.0.0.1",no-pty ' + self.pin.encode() + b' external key\r\n'
+        self.authorized = self.independent + self.state["key"].encode() + b"\n"
+
+    def test_only_exact_managed_line_can_be_retired(self):
+        old = self.state["key"]
+        new = archive._encoded(Ed25519PrivateKey.generate().public_key())
+        for extra in (b"", old.encode() + b"\n", b'no-pty ' + old.encode() + b"\n"):
+            before = self.authorized + extra
+            after, status = change(before, old, new, "add")
+            self.assertEqual(after, before + new.encode() + b"\n")
+            self.assertEqual(change(after, old, new, "add"), (after, status))
+            result = change(after, old, new, "finish")
+            self.assertEqual(result, (after, "kept") if extra else (self.independent + new.encode() + b"\n", "retired"))
+            self.assertEqual(change(result[0], old, new, "finish"), result)
+        with self.assertRaises(ValueError):
+            change(self.authorized, old, new, "finish")
+        with self.assertRaises(ValueError):
+            change(self.independent, old, new, "add")
+
+    def exchange(self, backend, state, phrase, record, action):
+        self.assertIn(state["key"].encode(), self.authorized)
+        self.authorized, answer = change(self.authorized, record["old"], record["new"], action)
+        return answer
+
+    @contextlib.contextmanager
+    def fixture(self):
+        with patch.object(rotation, "remote", side_effect=self.exchange), \
+                patch.object(rotation, "prove") as proof, patch.object(install, "unlock_profile"):
+            yield proof
+
+    def apply(self, *, retry=False):
+        selected = self.backend.profile("demo")
+        plan = rotation.rotate(self.backend, selected, self.phrase, remember=True)
+        self.assertEqual(plan.resume, retry)
+        return rotation.rotate(self.backend, selected, self.phrase, review=plan)
+
+    def test_replay_each_checkpoint_and_verify_portable_profile(self):
+        journal = profiles.rotation_path(self.store, "demo")
+        atomic = profiles.atomic
+        for phase in ("staged", "added", "proved", "profile", "alias", "verified", "retired"):
+            with self.subTest(phase=phase), self.fixture() as proof:
+                old = self.backend.profile("demo")
+
+                def interrupt(path, data, *args, **kwargs):
+                    atomic(path, data, *args, **kwargs)
+                    if path == journal and profiles.read_state(path)["phase"] == phase:
+                        raise ConnectionError
+
+                with patch.object(profiles, "atomic", side_effect=interrupt), self.assertRaises(archive.BackupError):
+                    self.apply()
+                self.assertNotIn(self.phrase.encode(), journal.read_bytes())
+                self.assertIn(self.backend.profile("demo")["key"].encode(), self.authorized)
+                if phase != "retired":
+                    self.assertIn(old["key"].encode(), self.authorized)
+                with self.assertRaises(ValueError), profiles.alias_lock(self.store, "demo"):
+                    self.fail("competing mutation")
+                self.assertEqual(self.apply(retry=True), "retired")
+                self.assertTrue(proof.call_args.kwargs["alias"])
+                self.assertFalse(journal.exists())
+                self.assertNotIn(old["key"].encode(), self.authorized)
+                self.assertIn(self.other, self.config.read_bytes())
+        self.selected = self.backend.profile("demo")
+        self.assertEqual(self.authorized, self.independent + self.selected["key"].encode() + b"\n")
+        self.export(include=["key_passphrase"])
+        self.assertNotIn("key_slot", self.opened()["profile"])
+        target = self.root / "clean"
+        preview = restore.preview(target, self.archive, self.password)
+        restore.restore_profile(target, self.archive, self.password, preview.digest)
+        self.assertEqual(profiles.read_state(target / "vps-setup/demo.state")["key"], self.selected["key"])
+
+    def test_wrong_phrase_and_failed_proof_or_save_keep_original(self):
+        before = self.statefile.read_bytes()
+        with self.fixture() as proof:
+            proof.side_effect = ConnectionError
+            with self.assertRaises(archive.BackupError):
+                self.apply()
+            proof.side_effect = None
+            self.assertEqual(self.statefile.read_bytes(), before)
+            with self.assertRaises(archive.PassphraseRequired):
+                rotation.rotate(self.backend, self.selected, profiles.password())
+            atomic = profiles.atomic
+
+            def full(path, *args, **kwargs):
+                if path == self.statefile:
+                    raise OSError("disk full")
+                return atomic(path, *args, **kwargs)
+
+            with patch.object(profiles, "atomic", side_effect=full), self.assertRaises(archive.BackupError):
+                self.apply(retry=True)
+            self.assertEqual(self.statefile.read_bytes(), before)
+            self.assertIn(self.state["key"].encode(), self.authorized)
+            self.assertEqual(self.apply(retry=True), "retired")
+
+    def test_shared_layout_keeps_both_files_authorizations_and_include(self):
+        self.state["layout"] = 3
+        self.save()
+        shared = self.ssh / "shared"
+        self.key.rename(shared)
+        self.pub.rename(self.ssh / "shared.pub")
+        self.config.write_bytes(self.other)
+        profiles.add_alias(self.config, "demo", self.state["host"], "shared", self.state["ports"], self.state)
+        extra = self.ssh / "extras"
+        extra.write_text("Host operator\n    IdentityFile ~/.ssh/shared\n")
+        old = self.authorized, shared.read_bytes(), extra.read_bytes()
+        with self.fixture():
+            self.assertEqual(self.apply(), "kept")
+        self.assertTrue(self.authorized.startswith(old[0]))
+        self.assertEqual((shared.read_bytes(), extra.read_bytes()), old[1:])
+        self.assertEqual(self.backend.profile("demo")["layout"], 4)
+
+    @unittest.skipUnless(importlib.util.find_spec("paramiko"), "Loopback SSH server required")
+    def test_real_openssh_protected_login_uses_only_replacement(self):
+        import paramiko
+
+        offered = []
+        authenticated = threading.Event()
+        host = Ed25519PrivateKey.generate()
+        raw = host.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                                 serialization.NoEncryption())
+        host_key = paramiko.Ed25519Key.from_private_key(io.StringIO(raw.decode()))
+        self.write_pair(True)
+        self.state["host"] = "127.0.0.1"
+
+        class Peer(paramiko.ServerInterface):
+            def get_allowed_auths(self, username):
+                return "publickey"
+
+            def check_channel_request(self, kind, chanid):
+                authenticated.set()  # OpenSSH completed a signed exchange.
+                return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+            def check_auth_publickey(self, username, key):
+                offered.append((username, key.get_base64()))
+                return paramiko.AUTH_SUCCESSFUL
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(15)
+            port = self.state["ports"]["ssh"] = listener.getsockname()[1]
+            self.hosts.write_text(f"[127.0.0.1]:{port} ssh-ed25519 {host_key.get_base64()}\n")
+            self.save()
+
+            def serve():
+                client, _ = listener.accept()
+                with paramiko.Transport(client) as transport:
+                    transport.add_server_key(host_key)
+                    transport.start_server(server=Peer())
+                    transport.accept(5)
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            try:
+                with self.backend.fresh_login(self.selected, self.phrase) as (args, env):
+                    self.assertEqual(args.count("-i"), 1)
+                    self.assertIn("IdentityAgent=none", args)
+                    self.assertIn("ControlPath=none", args)
+                    self.assertEqual(args[args.index("-F") + 1], "none")
+                    subprocess.run([*args, "true"], env=env, capture_output=True, timeout=15)
+            finally:
+                thread.join(16)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(authenticated.is_set())
+            self.assertEqual(set(offered), {("operator", self.state["key"].split()[1])})

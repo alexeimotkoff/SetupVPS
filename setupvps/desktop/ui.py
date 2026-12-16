@@ -520,6 +520,11 @@ class ProfilePage(QWidget):
             saved.addWidget(button(panel_access_title(), "updatePanelAccess", self.owner.update_panel_access))
         receipt.addLayout(saved)
         if self.ready and "password_change" not in self.state:
+            from .maintenance.dialogs import RotationDialog, rotate_title
+
+            receipt.addWidget(button(rotate_title(), "rotateKey",
+                                     lambda: self.owner.file_dialog(RotationDialog(self.owner, self.state))),
+                              0, Qt.AlignmentFlag.AlignLeft)
             verify = button(tr("Проверить подключение", "Verify connection"), "verifyConnection",
                             lambda: self.owner.verify_connection(self.state))
             body.addWidget(verify, 0, Qt.AlignmentFlag.AlignLeft)

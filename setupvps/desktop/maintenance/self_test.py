@@ -4,8 +4,8 @@ import os
 import uuid
 from pathlib import Path
 
-from .. import profiles
-from . import archive as backup
+from ... import profiles
+from .. import archive as backup
 
 
 def exercise(temp):
@@ -13,8 +13,8 @@ def exercise(temp):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     password = profiles.password()
-    from . import server_archive
-    from ..server.standalone import generation
+    from .. import server_archive
+    from ...server.standalone import generation
     server_file = temp / "demo.svbackup"
     payload = generation.manifest(str(uuid.uuid4()), "example", {}, {}, {"ssh": 22001}, {})
     server_archive.save(server_file, password, payload)
@@ -30,7 +30,7 @@ def exercise(temp):
             raise RuntimeError("Backup codec self-test failed")
         return server_file, password
     sshdir = temp / "source"
-    state = dict(installation=str(uuid.uuid4()), layout=4, host="192.0.2.1", key=public,
+    state = dict(installation=str(uuid.uuid4()), key_slot=uuid.uuid4().hex, layout=4, host="192.0.2.1", key=public,
                  root=profiles.password(), username="example", user_password=profiles.password(),
                  apps=[], base_verified=True, verified=True, ports={"ssh": 22001})
     path = sshdir / profiles.identity_relative("demo", state)
@@ -42,16 +42,18 @@ def exercise(temp):
     profiles.save_state(sshdir / "vps-setup/demo.state", state)
     archive = temp / "demo.setupvps"
     backup.export_profile(sshdir, dict(state, alias="demo"), archive, password, phrase=password)
-    from . import restore
+    from .. import restore
     destination = temp / "target"
     preview = restore.preview(destination, archive, password, phrase=password)
     if preview.conflict or destination.exists():
         raise RuntimeError("Backup preview failed")
     restore.restore_profile(destination, archive, password, preview.digest, phrase=password)
     actual = profiles.read_state(destination / "vps-setup/demo.state")
-    if actual != dict(state, strict_ssh=True, config_existed=False) or (destination / path.relative_to(sshdir)).read_bytes() != raw:
+    state.pop("key_slot")
+    restored_key = destination / profiles.identity_relative("demo", actual)
+    if actual != dict(state, strict_ssh=True, config_existed=False) or restored_key.read_bytes() != raw:
         raise RuntimeError("Backup restore failed")
-    from .backend import DesktopBackend
+    from ..backend import DesktopBackend
     backend = DesktopBackend(destination)
     try:
         backend.delete_profile(backend.profile("demo"), lambda _: None)
