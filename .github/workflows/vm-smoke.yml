@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         guest: [debian, debian13, ubuntu]
-        scenario: [ssh, speedtest, retry, both, panel, server, wizard]
+        scenario: [ssh, speedtest, retry, both, panel, server, wizard, maintenance]
         include:
           - guest: debian
             scenario: add-both
@@ -49,7 +49,7 @@ jobs:
           test -c /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
       - name: Prepare the desktop recovery drill
-        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel' || matrix.scenario == 'wizard'
+        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel' || matrix.scenario == 'wizard' || matrix.scenario == 'maintenance'
         run: |
           sudo apt-get install -y --no-install-recommends python3-venv libegl1 libgl1 libxkbcommon0 qrencode
           /usr/bin/python3 -m venv "$RUNNER_TEMP/desktop"
@@ -71,6 +71,8 @@ jobs:
           sudo setfacl -m "u:$USER:rw" /dev/kvm
           if [ -d pre-fix ]; then
             "$RUNNER_TEMP/desktop/bin/python" -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }} --desktop-baseline pre-fix
+          elif [ "${{ matrix.scenario }}" = maintenance ]; then
+            "$RUNNER_TEMP/desktop/bin/python" -B -m tests.integration.vm ${{ matrix.guest }} --scenario maintenance
           else
             /usr/bin/python3 -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }}
           fi

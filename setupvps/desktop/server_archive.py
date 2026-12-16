@@ -38,6 +38,8 @@ ERRORS = {
                 "No verified build for these versions. Check 3x-ui, Xray and PostgreSQL against the guide."),
     "metadata": ("В архиве только сведения об установке.", "This archive contains installation metadata only."),
     "changed": ("Данные изменились. Повторите проверку.", "Data changed. Verify again."),
+    "upgrade": ("Откройте «Обновить 3x-ui и Xray» для завершения обновления.",
+                "Open Upgrade 3x-ui and Xray to finish maintenance."),
     "previous": ("Сначала подтвердите или отмените прошлое восстановление.", "Keep or undo the previous restore first."),
     "absent": ("Нет сохранённого состояния для отката.", "No prior state is available."),
     "reverted": ("Ошибка восстановления. Прежние данные возвращены.", "Restore failed. Previous data restored."),
@@ -126,13 +128,19 @@ def save(path, password, payload, cancel=None):
     return result
 
 
-def exchange(backend, state, action, payload=b"", expected=None, phrase="", cancel=None):
+def server_request(state, action, expected=None):
     plan = {key: state.get("app_status", {}).get(key, "verified") for key in applications.planned_apps(state)}
     request = dict(installation=state["installation"], username=state["username"], action=action, expected=expected,
                    apps=plan, roles={k: v for k, v in state["ports"].items() if k != "local"},
-                   length=len(payload), digest=generation.digest(payload))
+                   length=0, digest=generation.digest(b""))
     if applications.PANEL_APP in plan:
         request.update(path=installer.saved_panel_path(state), password=installer.panel_password(state), db=state["db"])
+    return request
+
+
+def exchange(backend, state, action, payload=b"", expected=None, phrase="", cancel=None):
+    request = server_request(state, action, expected)
+    request.update(length=len(payload), digest=generation.digest(payload))
     if state.get("server_recovery") and action in ("plan", "apply"):
         request["fresh"] = state["server_recovery"]["archive"]
     source = server_script("sys.modules['server_data'].serve()", MODULES)
@@ -236,8 +244,7 @@ def deployment(payload):
     if versions.get("speedtest", provision.SPEEDTEST_PACKAGE_VERSION) != provision.SPEEDTEST_PACKAGE_VERSION:
         raise failure("version")
     rows = db["rows"]
-    if (generation.digest(records.encode(db["schema"])) != generation.SCHEMAS[version]
-            or not generation.fresh_settings(rows)):
+    if not generation.known_schema(version, db["schema"]) or not generation.fresh_settings(rows):
         raise failure("schema")
     if sum(row["username"] == meta["username"] for row in rows["users"]) != 1:
         raise failure("account")

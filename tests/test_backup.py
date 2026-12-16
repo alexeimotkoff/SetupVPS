@@ -568,6 +568,19 @@ class BackupUiTests(ProfileCase):
         self.assertTrue(rotation.rect().contains(rotation.submit.geometry()))
         self.assertTrue(rotation.screen().availableGeometry().contains(rotation.frameGeometry()))
         rotation.reject()
+        from setupvps.desktop.maintenance.dialogs import UpgradeDialog
+
+        upgrade = UpgradeDialog(self.window, self.selected)
+        self.window.file_dialog(upgrade)
+        for phase in ("ready", "retained", "interrupted"):
+            upgrade.error("Long error " * 120)
+            upgrade.result(dict(phase=phase, token="0" * 64, panel="3.11.0", xray="26.10.21"))
+            QTest.qWait(20)
+            self.assertTrue(upgrade.submit.isEnabled())
+            self.assertEqual(upgrade.scroll.horizontalScrollBar().maximum(), 0)
+            self.assertTrue(upgrade.rect().contains(upgrade.submit.geometry()))
+            self.assertTrue(upgrade.screen().availableGeometry().contains(upgrade.frameGeometry()))
+        upgrade.reject()
         for name in ("restoreBackup", "createBackup", "serverData", "verifyServer"):
             dialog = self.click(name)
             path = "/very-long-directory" * 20 + "/file.setupvps"

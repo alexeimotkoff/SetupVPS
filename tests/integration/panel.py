@@ -231,6 +231,9 @@ def run_contract(version, revision):
         panel = rotate_access(stack)
         if version == provision.VERSION:
             changed_access(stack, panel)
+        elif version == provision_3xui.PREVIOUS_IMAGE.split(":")[1]:
+            from .upgrade import exercise
+            exercise(stack)
     finally:
         stack.compose("down", "--volumes", "--remove-orphans", "--timeout", "3", timeout=45)
 

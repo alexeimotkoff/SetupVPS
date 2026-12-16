@@ -468,6 +468,10 @@ class _Session:
         return self.spawn(role, [*ssh[:-1], *options, ssh[-1], command], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=openssh.NO_WINDOW)
 
+    def forward_management(self, ssh, command):
+        self.port = _available_port(0)
+        return self.forward("management", ssh, self.port, DESKTOP_SOCKET, command)
+
     def request(self, action=None, params=None):
         state = self.state
         key = bytes.fromhex(desktop_access_key(state["root"], state["installation"]))
@@ -804,8 +808,7 @@ class DesktopBackend:
         assets = server.read_assets(TOOL_FILES)
         command = (_connection_check(state) + " && " + shlex.join(tool_probe_args(installation, assets))
                    + " && exec /bin/cat >/dev/null")
-        session.port = _available_port(0)
-        proc = session.forward("management", ssh, session.port, DESKTOP_SOCKET, command)
+        proc = session.forward_management(ssh, command)
         with openssh.ssh_deadline(proc, 35, keep_alive=True):
             status = session.handshake(proc.stdout, b"SETUPVPS-DESKTOP").split()
         if (len(status) != 5 or status[:2] != [b"SETUPVPS-DESKTOP", installation.encode("ascii")]

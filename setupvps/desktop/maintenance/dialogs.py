@@ -122,3 +122,129 @@ class RotationDialog(TaskDialog):
             self.submit.hide()
             close.setText(tr("Закрыть", "Close"))
         self.fit()
+
+
+def upgrade_title():
+    return tr("Обновить 3x-ui и Xray", "Upgrade 3x-ui and Xray")
+
+
+class UpgradeDialog(TaskDialog):
+    def __init__(self, owner, state):
+        from ...server import provision
+
+        super().__init__(owner, upgrade_title())
+        self.state, self.token, self.writing = state, None, False
+        self.content.insertWidget(0, label(wrap_name(state["alias"]) + " · " + state["host"], "section"))
+        self.content.insertWidget(1, label(tr("Цель", "Target") +
+                                          f"   3x-ui {provision.VERSION}   ·   Xray {provision.XRAY_VERSION}"))
+        self.details = label(tr(
+            "Отключитесь от VPS. Проверка покажет версии и доступные действия. "
+            "ОС и утилиты SetupVPS останутся без изменений.",
+            "Disconnect from this VPS. Check the installed versions and available actions. "
+            "The OS and SetupVPS tools will remain unchanged."))
+        self.content.insertWidget(2, self.details)
+        self.undo = QCheckBox(tr("Вернуть прежнюю версию и данные", "Restore previous release and data"))
+        self.rows.addRow(self.undo)
+        self.undo.hide()
+        self.undo.toggled.connect(self.choose)
+        self.confirm = QCheckBox(tr("Я понимаю последствия", "I understand the consequences"))
+        self.rows.addRow(self.confirm)
+        self.confirm.hide()
+        self.status = label("", "hint")
+        self.content.addWidget(self.status)
+        self.status.hide()
+        self.action = "check"
+        self.button_row = self.add_buttons(tr("Проверить", "Check"), self.proceed)
+
+    def choose(self, undo):
+        self.confirm.setChecked(False)
+        self.confirm.show()
+        self.action = "undo" if undo else "keep"
+        self.submit.setText(tr("Выполнить откат", "Roll back") if undo else
+                            tr("Удалить точку отката", "Delete rollback copy"))
+        self.fit()
+
+    def stage(self, message):
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
+        self.fit()
+
+    def reject(self):
+        if not self.writing or (self.parent().closing_after_job and not self.parent().busy):
+            super().reject()
+
+    def proceed(self):
+        from .upgrade import operate
+
+        owner = self.parent()
+        if owner.busy:
+            return
+        if self.action in ("undo", "keep") and not self.confirm.isChecked():
+            return super().error(tr("Подтвердите действие.", "Confirm this action."))
+        self.writing = self.action != "check"
+        self.findChild(QPushButton, "cancel").setEnabled(not self.writing)
+        args = (owner.backend, self.state, self.action, self.phrase.text(), self.cancel)
+        expected = self.token
+        self.stage(tr("Проверка VPS…", "Checking VPS…"))
+        self.start(lambda progress: operate(*args, progress, expected), self.result)
+
+    def error(self, text):
+        self.writing = False
+        self.findChild(QPushButton, "cancel").setEnabled(True)
+        self.status.hide()
+        self.undo.hide()
+        self.confirm.hide()
+        self.details.hide()
+        self.action, self.token = "check", None
+        self.submit.setText(tr("Повторить проверку", "Check again"))
+        super().error(text)
+
+    def result(self, value):
+        self.writing = False
+        close = self.findChild(QPushButton, "cancel")
+        close.setEnabled(True)
+        self.status.hide()
+        self.details.show()
+        self.token = value.get("token")
+        phase = value["phase"]
+        text = ""
+        if "panel" in value:
+            text = tr("Установлено", "Installed") + f"   3x-ui {value['panel']}   ·   Xray {value['xray']}\n\n"
+        if phase == "ready":
+            text += tr("Проверка пройдена. После пробной миграции панель и VPN будут недоступны несколько минут. "
+                       "Войдите в панель заново после обновления. Сначала сохраните копии профиля и данных сервера. "
+                       "Не меняйте настройки до завершения операции.",
+                       "Checks passed. After a trial migration the panel and VPN will be offline for several minutes. "
+                       "Sign in to the panel again afterwards. Back up the profile and server data first. "
+                       "Leave settings unchanged until the upgrade finishes.")
+            self.action = "apply"
+            self.submit.setText(tr("Подтвердить обновление", "Confirm upgrade"))
+        elif phase == "interrupted":
+            text += tr("Обновление прервано. Возврат прежней версии может временно прервать VPN и доступ к панели.",
+                       "Upgrade interrupted. Recovery can briefly interrupt the VPN and panel.")
+            self.choose(True)
+        elif phase in ("retained", "cleanup"):
+            text += tr("Версия актуальна. Удаление прежней копии необратимо.",
+                       "Already current. Deleting the rollback copy is permanent.")
+            if phase == "retained":
+                text += "\n" + tr("Откат прервёт VPN и удалит изменения, сделанные после обновления. "
+                                   "Перед откатом сохраните новую копию данных.",
+                                   "Rolling back interrupts the VPN and discards changes since the upgrade. "
+                                   "Make a new backup before rolling back.")
+                self.undo.setChecked(False)
+                self.undo.show()
+            self.choose(False)
+        else:
+            text += {
+                "upgraded": tr("Обновление проверено. Создайте новые копии. Откройте проверку снова, "
+                               "чтобы выполнить откат или удалить прежнюю копию.",
+                               "Upgrade verified. Make fresh backups. Check again to roll back or remove the old copy."),
+                "restored": tr("Прежнее состояние восстановлено.", "Previous state restored."),
+                "current": tr("Уже установлена актуальная версия.", "Already up to date."),
+                "kept": tr("Точка отката удалена.", "Rollback copy deleted."),
+            }[phase]
+            self.inputs.hide()
+            self.submit.hide()
+            close.setText(tr("Закрыть", "Close"))
+        self.details.setText(text)
+        self.fit()

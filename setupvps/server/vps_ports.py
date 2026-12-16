@@ -1015,7 +1015,14 @@ def inspect_locked():
 def diagnose(recover=False):
     try:
         with installation_lock(DATA, mode="rb", restoring=True):
-            if (DATA / "server-restore.json").exists():
+            record = DATA / "server-restore.json"
+            if record.exists():
+                if record.stat().st_size <= 1024 * 1024:
+                    try:
+                        if json.loads(record.read_bytes()).get("kind") == "upgrade":
+                            return {"status": "upgrade"}
+                    except (ValueError, AttributeError):
+                        pass
                 return {"status": "restore"}
             report = inspect_locked()
             if recover and report["status"] == "pending":
@@ -1045,6 +1052,8 @@ def describe(report):
         "failed": ("Восстановление не завершено. Проверьте конфликты.", "Recovery incomplete. Check conflicts."),
         "recovered": ("Восстановление подтверждено.", "Recovery verified."),
         "busy": ("Блокировка занята. Повторите позже.", "Installation lock busy. Retry later."),
+        "upgrade": ("Обновление прервано. Откройте «Обновить 3x-ui и Xray» для проверки и отката.",
+                    "Upgrade interrupted. Open Upgrade 3x-ui and Xray to check and roll back."),
         "restore": ("Восстановление данных прервано. Откройте «Данные сервера» и выполните откат.",
                     "Server data restore interrupted. Open Server data and choose Undo restore."),
         "unknown": ("Не удалось подтвердить состояние VPS.", "Could not verify VPS state."),

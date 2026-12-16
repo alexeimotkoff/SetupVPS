@@ -525,6 +525,12 @@ class ProfilePage(QWidget):
             receipt.addWidget(button(rotate_title(), "rotateKey",
                                      lambda: self.owner.file_dialog(RotationDialog(self.owner, self.state))),
                               0, Qt.AlignmentFlag.AlignLeft)
+            if self.has_panel:
+                from .maintenance.dialogs import UpgradeDialog, upgrade_title
+
+                receipt.addWidget(button(upgrade_title(), "upgradeStack",
+                                         lambda: self.owner.file_dialog(UpgradeDialog(self.owner, self.state))),
+                                  0, Qt.AlignmentFlag.AlignLeft)
             verify = button(tr("Проверить подключение", "Verify connection"), "verifyConnection",
                             lambda: self.owner.verify_connection(self.state))
             body.addWidget(verify, 0, Qt.AlignmentFlag.AlignLeft)
