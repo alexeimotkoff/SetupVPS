@@ -9,6 +9,7 @@ from setupvps import profiles, server
 from setupvps.desktop import archive
 from setupvps.desktop.maintenance import upgrade
 from setupvps.server import provision, provision_3xui, vps_client
+from setupvps.server.panel_api import check_panel_token
 from .recovery import fresh_workstation, wait_for_tunnel
 from .server_drill import forward_traffic, reboot, traffic, tunnel
 
@@ -63,21 +64,49 @@ def maintain(vm, backend, state, before, run, shared):
     vm.require(vm.console("cp /dev/null /run/setupvps-test-upgrade && echo OK") == "OK", "trace location")
 
     def operate(action, preview=None, *, interrupt=False):
+        installation = state["installation"]
+        session = backend._active_session(vm.ALIAS) if backend.is_connected(vm.ALIAS, installation) else None
+        panel_port = backend.panel_tunnel_port(vm.ALIAS, installation)
+        stages = {v: k for k, texts in {**upgrade.STEPS, **upgrade.SESSION_STEPS}.items() for v in texts}
+
+        def progress(text):
+            step = stages[text]
+            if step in ("preparing", "rollback"):
+                vm.require(not backend.is_connected(vm.ALIAS, installation), "offline during " + step)
+            vm.report("Upgrade stage " + step)
+
         entry = "sys.modules['upgrade'].serve("
         source = upgrade.script()
         hook = TRACE + ("module.Upgrade.checkpoint = interrupt\n" if interrupt else "")
         traced = source.replace(entry.encode(), (hook + entry).encode())
         vm.require(traced != source, "drill instrumentation")
-        with patch.object(upgrade, "script", return_value=traced):
+        with patch.object(upgrade, "script", return_value=traced), patch.object(backend, "_browse") as browse:
             try:
-                stages = {v: k for k, texts in upgrade.STEPS.items() for v in texts}
                 return upgrade.operate(backend, state, action, expected=preview and preview["token"],
-                                       progress=lambda text: vm.report("Upgrade stage " + stages[text]))
+                                       progress=progress)
             except archive.BackupError:
                 for line in vm.console("cat /run/setupvps-test-upgrade").splitlines():
                     if re.fullmatch(r"[a-z0-9_]+\.py [0-9]{1,5}", line):
                         vm.report("Upgrade failure at " + line)
                 raise
+            finally:
+                browse.assert_not_called()
+                if session is None:
+                    vm.require(not backend.is_connected(vm.ALIAS, installation), "offline after " + action)
+                else:
+                    current = backend._active_session(vm.ALIAS)
+                    vm.require((session is current) == (action in ("check", "keep")), "session after " + action)
+                    vm.require(panel_port and panel_port == backend.panel_tunnel_port(vm.ALIAS, installation),
+                               "panel tunnel after " + action)
+                    check_panel_token(panel_port, state["panel_path"])
+                    vm.require(len(backend.manage(vm.ALIAS, "snapshot")["clients"]) == 2, "clients after " + action)
+                    vm.report("Verified live management and panel tunnel after " + action)
+
+    def connect():
+        backend.connect(vm.ALIAS, lambda _: None, expected_installation=state["installation"])
+        with patch.object(backend, "_browse") as browse:
+            backend.open_panel(vm.ALIAS)
+            browse.assert_called_once()
 
     def verify(label, old):
         vm.require(vm.identity(backend.profile(vm.ALIAS)) == identity, "rotated key, pin, credentials and ports")
@@ -111,6 +140,7 @@ def maintain(vm, backend, state, before, run, shared):
     vm.require(pending["phase"] == "interrupted" and pending["step"] == "starting", "switched before reboot")
     vm.require(operate("undo", pending)["phase"] == "restored", "old generation recovered")
     verify("rollback", True)
+    connect()
     with patch.object(upgrade, "proof", return_value=False) as refused:
         try:
             operate("apply", operate("check"))
@@ -118,17 +148,27 @@ def maintain(vm, backend, state, before, run, shared):
             vm.require(refused.called and str(error) in upgrade.ERRORS["reverted"], "automatic rollback at proof")
         else:
             raise AssertionError("Missing negative acknowledgement")
+    backend.disconnect(vm.ALIAS)
     vm.require(initial == vm.console(database) and backend.verify_connection(state, None) == "panel",
                "rollback after first start")
+    connect()
     result = operate("apply", operate("check"))
     vm.require(result["phase"] == "upgraded" and result["panel"] == provision.VERSION and
                result["xray"] == provision.XRAY_VERSION, "new release")
+    retained = operate("check")
+    vm.require(retained["phase"] == "retained" and operate("undo", retained)["phase"] == "restored",
+               "manual rollback while connected")
+    vm.require(initial == vm.console(database), "original database after manual rollback")
+    backend.disconnect(vm.ALIAS)
+    vm.require(operate("apply", operate("check"))["phase"] == "upgraded", "offline upgrade")
     reboot(vm, state)
     verify("upgrade", False)
+    connect()
     retained = operate("check")
     vm.require(retained["phase"] == "retained" and operate("keep", retained)["phase"] == "kept", "verified acceptance")
     marker = vm.console(database)
     vm.require(operate("check")["phase"] == "current" and marker == vm.console(database), "no repeated migration")
+    backend.disconnect(vm.ALIAS)
     profile = vm.HOME / "latest.setupvps"
     password = profiles.password()
     archive.export_profile(vm.SSH, state, profile, password, include=["key_passphrase"])

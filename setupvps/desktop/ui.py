@@ -627,7 +627,7 @@ class ProfilePage(QWidget):
             page.set_connection(self.connected)
             if self.displayed_snapshot is not None:
                 data = self.displayed_snapshot
-                page.show_snapshot(data, snapshot_rows(data), updated_at=self.updated_at)
+                page.show_snapshot(data, updated_at=self.updated_at)
                 for before, after in ((self.inbounds, page.inbounds), (self.clients, page.clients),
                                       (self.ports, page.ports)):
                     after.setCurrentCell(before.currentRow(), before.currentColumn())
@@ -645,7 +645,9 @@ class ProfilePage(QWidget):
                     if required else tr("Обновить данные с VPS", "Refresh data from the VPS"))
             self.refresh.set_action("refresh", text)
 
-    def show_snapshot(self, data, rows, *, updated_at=None):
+    def show_snapshot(self, data, rows=None, *, updated_at=None):
+        if rows is None:
+            rows = snapshot_rows(data)
         self.snapshot = self.displayed_snapshot = data
         self.updated_at = updated_at or QTime.currentTime().toString("HH:mm:ss")
         fill_table(self.inbounds, rows[0], lambda r: r.get("id", r["port"]))

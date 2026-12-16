@@ -134,14 +134,13 @@ class UpgradeDialog(TaskDialog):
 
         super().__init__(owner, upgrade_title())
         self.state, self.token, self.writing = state, None, False
+        self.reconnect = None
         self.content.insertWidget(0, label(wrap_name(state["alias"]) + " · " + state["host"], "section"))
         self.content.insertWidget(1, label(tr("Цель", "Target") +
                                           f"   3x-ui {provision.VERSION}   ·   Xray {provision.XRAY_VERSION}"))
         self.details = label(tr(
-            "Отключитесь от VPS. Проверка покажет версии и доступные действия. "
-            "ОС и утилиты SetupVPS останутся без изменений.",
-            "Disconnect from this VPS. Check the installed versions and available actions. "
-            "The OS and SetupVPS tools will remain unchanged."))
+            "Проверка покажет версии и доступные действия. Соединение с VPS останется открытым.",
+            "Check installed versions and available actions. Your VPS connection will stay open."))
         self.content.insertWidget(2, self.details)
         self.undo = QCheckBox(tr("Вернуть прежнюю версию и данные", "Restore previous release and data"))
         self.rows.addRow(self.undo)
@@ -174,7 +173,7 @@ class UpgradeDialog(TaskDialog):
             super().reject()
 
     def proceed(self):
-        from .upgrade import operate
+        from .upgrade import Reconnection, operate
 
         owner = self.parent()
         if owner.busy:
@@ -183,10 +182,23 @@ class UpgradeDialog(TaskDialog):
             return super().error(tr("Подтвердите действие.", "Confirm this action."))
         self.writing = self.action != "check"
         self.findChild(QPushButton, "cancel").setEnabled(not self.writing)
+        reconnect = self.reconnect = Reconnection()
         args = (owner.backend, self.state, self.action, self.phrase.text(), self.cancel)
         expected = self.token
         self.stage(tr("Проверка VPS…", "Checking VPS…"))
-        self.start(lambda progress: operate(*args, progress, expected), self.result)
+        self.start(lambda progress: operate(*args, progress, expected, reconnect=reconnect), self.result)
+
+    def finish_connection(self):
+        reconnect, self.reconnect = self.reconnect, None
+        if not reconnect or not reconnect.attempted:
+            return ""
+        owner = self.parent()
+        data = reconnect.snapshot
+        connected = data is not None and owner.backend.is_connected(self.state["alias"], self.state["installation"])
+        if connected:
+            owner.page.show_snapshot(data)
+        owner.page.set_connection(connected)
+        return reconnect.message(connected)
 
     def error(self, text):
         self.writing = False
@@ -197,7 +209,7 @@ class UpgradeDialog(TaskDialog):
         self.details.hide()
         self.action, self.token = "check", None
         self.submit.setText(tr("Повторить проверку", "Check again"))
-        super().error(text)
+        super().error("\n\n".join(filter(None, (text, self.finish_connection()))))
 
     def result(self, value):
         self.writing = False
@@ -211,12 +223,12 @@ class UpgradeDialog(TaskDialog):
         if "panel" in value:
             text = tr("Установлено", "Installed") + f"   3x-ui {value['panel']}   ·   Xray {value['xray']}\n\n"
         if phase == "ready":
-            text += tr("Проверка пройдена. После пробной миграции панель и VPN будут недоступны несколько минут. "
-                       "Войдите в панель заново после обновления. Сначала сохраните копии профиля и данных сервера. "
-                       "Не меняйте настройки до завершения операции.",
-                       "Checks passed. After a trial migration the panel and VPN will be offline for several minutes. "
-                       "Sign in to the panel again afterwards. Back up the profile and server data first. "
-                       "Leave settings unchanged until the upgrade finishes.")
+            text += tr("Сначала сохраните копии профиля и данных сервера. До конца обновления не меняйте настройки. "
+                       "После пробной миграции панель и VPN будут недоступны несколько минут. "
+                       "Затем войдите в панель заново.",
+                       "Back up the profile and server data first. Leave settings unchanged during the upgrade. "
+                       "After a trial migration the panel and VPN will be offline for several minutes. "
+                       "Sign in to the panel again afterwards.")
             self.action = "apply"
             self.submit.setText(tr("Подтвердить обновление", "Confirm upgrade"))
         elif phase == "interrupted":
@@ -246,5 +258,11 @@ class UpgradeDialog(TaskDialog):
             self.inputs.hide()
             self.submit.hide()
             close.setText(tr("Закрыть", "Close"))
-        self.details.setText(text)
+        if phase in ("ready", "interrupted", "retained"):
+            text += "\n\n" + tr(
+                "Если вы подключены к VPS, SetupVPS сам отключится перед обновлением или откатом "
+                "и восстановит соединение после завершения.",
+                "If you are connected, SetupVPS will disconnect before the upgrade or rollback "
+                "and reconnect afterwards.")
+        self.details.setText("\n\n".join(filter(None, (text, self.finish_connection()))))
         self.fit()

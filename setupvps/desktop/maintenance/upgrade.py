@@ -1,7 +1,10 @@
 """One-shot stack maintenance through a pinned, independently verified SSH channel."""
 
+from __future__ import annotations
+
 import re
 import subprocess
+from dataclasses import dataclass
 
 from ... import openssh, server
 from ...server.setup_i18n import tr
@@ -9,6 +12,10 @@ from ...server.standalone import records
 from .. import backend as transport, server_archive
 from ..archive import BackupError, check_cancel
 
+SESSION_STEPS = {
+    "disconnect": ("Отключение от VPS…", "Disconnecting from the VPS…"),
+    "reconnect": ("Восстановление соединения с VPS…", "Reconnecting to the VPS…"),
+}
 STEPS = {
     "preparing": ("Проверка образа и исходников…", "Checking image and source…"),
     "backup": ("Проверка копии PostgreSQL…", "Verifying PostgreSQL backup…"),
@@ -47,11 +54,11 @@ def script():
                                    (*server_archive.MODULES, "provision", "provision_3xui", "standalone/upgrade"))
 
 
-def proof(backend, state, phrase):
+def proof(backend, state, phrase, *, temporary_port=False):
     # No snapshot while the operation owns the installation lock. Request
     # only a challenge, using the same authenticated channel as Connect.
     with backend.fresh_login(state, phrase) as (ssh, env):
-        if transport._probe_access(ssh, env, state, None) != "panel":
+        if transport._probe_access(ssh, env, state, None, temporary_port=temporary_port) != "panel":
             return False
     session = transport._Session(state)
     try:
@@ -92,20 +99,78 @@ def exchange(proc, confirm, progress):
     raise ValueError("transfer")
 
 
-def operate(backend, state, action, phrase="", cancel=None, progress=lambda _: None, expected=None):
+@dataclass
+class Reconnection:
+    """Local result, independent of the server's reply or rollback error."""
+
+    attempted: bool = False
+    snapshot: dict | None = None
+    panel_failed: bool = False
+
+    def message(self, connected):
+        if not connected:
+            return tr("Не удалось восстановить соединение с VPS. Проверьте профиль и подключитесь вручную.",
+                      "Could not reconnect to the VPS. Check the profile and connect manually.")
+        if self.panel_failed:
+            return tr("Соединение с VPS восстановлено. Откройте панель заново для создания туннеля.",
+                      "Reconnected to the VPS. Open the panel again to start its tunnel.")
+        return tr("Соединение с VPS восстановлено.", "Reconnected to the VPS.")
+
+    def restore(self, backend, state, panel_port):
+        self.attempted = True
+        alias, installation = state["alias"], state["installation"]
+        try:
+            if backend.profile(alias, expected_installation=installation) != state:
+                return
+            self.snapshot = backend.connect(alias, lambda _: None, expected_installation=installation)
+        except Exception:
+            # A local transport error must never replace a verified result or rollback error.
+            return
+        if panel_port:
+            try:
+                backend.open_panel(alias, restore_port=panel_port)
+            except Exception:
+                self.panel_failed = True
+
+
+def operate(backend, state, action, phrase="", cancel=None, progress=lambda _: None, expected=None, *,
+            reconnect=None):
     check_cancel(cancel)
-    if backend.is_connected(state["alias"], state["installation"]):
-        raise server_archive.failure("connected")
     if state.get("server_recovery") or state.get("password_change"):
         raise server_archive.failure("pending")
+    alias, installation = state["alias"], state["installation"]
+    if action not in ("apply", "undo") or not backend.is_connected(alias, installation):
+        return _run(backend, state, action, phrase, cancel, progress, expected)
+
     try:
-        if action in ("apply", "keep") and backend.verify_connection(state, cancel, phrase) != "panel":
+        current = backend.profile(alias, expected_installation=installation)
+    except (OSError, ValueError):
+        raise server_archive.failure("changed") from None
+    if current != state:
+        raise server_archive.failure("changed")
+    panel_port = backend.panel_tunnel_port(alias, installation)
+    progress(tr(*SESSION_STEPS["disconnect"]))
+    try:
+        backend.disconnect(alias, installation)
+        return _run(backend, state, action, phrase, cancel, progress, expected)
+    finally:
+        # Both server_task and the fresh-login probe must release the alias lock first.
+        progress(tr(*SESSION_STEPS["reconnect"]))
+        (reconnect or Reconnection()).restore(backend, state, panel_port)
+
+
+def _run(backend, state, action, phrase, cancel, progress, expected):
+    try:
+        # Retiring a copy can prove fresh access alongside a live panel tunnel.
+        temporary = action == "keep" and bool(backend.panel_tunnel_port(state["alias"], state["installation"]))
+        if action in ("apply", "keep") and backend.verify_connection(
+                state, cancel, phrase, temporary_port=temporary) != "panel":
             raise server_archive.failure("verify")
         request = server_archive.server_request(state, action, expected)
         with backend.server_task(state, script(), "--upgrade", 1800, cancel, phrase) as proc:
             proc.stdin.write(records.encode(request) + b"\n")
             proc.stdin.flush()
-            result = exchange(proc, lambda: proof(backend, state, phrase), progress)
+            result = exchange(proc, lambda: proof(backend, state, phrase, temporary_port=temporary), progress)
         phase = result["phase"]
         if phase == "error":
             code = result.get("code")
