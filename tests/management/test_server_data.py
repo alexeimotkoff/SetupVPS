@@ -52,6 +52,22 @@ class ServerArchiveTests(unittest.TestCase):
         self.path = Path(temp.name) / "example.svbackup"
         self.password = profiles.password()
 
+    def test_authenticated_preview_includes_source_and_roles_but_no_credentials(self):
+        raw = payload()
+        info = archive.save(self.path, self.password, raw)
+        self.assertEqual(info.get("username"), "operator")
+        self.assertEqual(info.get("roles"), ROLES)
+        self.assertEqual(info.get("created"), gen.unpack(raw)[0]["created"])
+        self.assertEqual(info.get("archive"), gen.digest(raw))
+        self.assertNotIn("private", str(info))
+
+    def test_incompatible_release_or_schema_stops_before_provisioning(self):
+        for versions, reason in ((dict(VERSIONS, xray="0.0"), "version"), (VERSIONS, "schema")):
+            archive.save(self.path, self.password, gen.manifest(ID, "operator", APPS, versions, ROLES, files()))
+            with self.assertRaises(archive.BackupError) as error:
+                archive.operate(None, None, "fresh", self.path, self.password, "", None, lambda _: None)
+            self.assertEqual(str(error.exception), str(archive.failure(reason)))
+
     def test_roundtrip_integrity_wrong_key_and_incomplete_transfer(self):
         raw = payload()
         summary = archive.save(self.path, self.password, raw)
@@ -157,6 +173,49 @@ class ServerArchiveTests(unittest.TestCase):
 
 
 class ServerDialogTests(DesktopUiCase):
+    def test_separate_actions_and_empty_workstation_entry(self):
+        from PySide6.QtWidgets import QPushButton, QComboBox
+        for name, action in (("serverData", "export"), ("restoreServer", "plan"), ("verifyServer", "verify")):
+            self.button(self.window.page, name)
+            dialog = self.window.active_file_dialog
+            self.assertFalse(dialog.findChildren(QComboBox))
+            self.assertEqual(dialog.action, action)
+            if action != "verify":
+                self.assertIn("192.0.2.10", dialog.info.text())
+            dialog.reject()
+        self.backend.states.clear()
+        self.window.reload_profiles()
+        self.until(lambda: not self.window.busy)
+        self.assertIsNotNone(self.window.page.findChild(QPushButton, "restoreFresh"))
+        self.button(self.window.page, "restoreFresh")
+        self.assertEqual(self.window.active_file_dialog.action, "fresh")
+        self.assertFalse(self.backend.network)
+
+    def test_wrong_archive_type_offers_explicit_switch_without_network(self):
+        self.button(self.window.page, "restoreServer")
+        dialog = self.window.active_file_dialog
+        dialog.file.setText("test.setupvps")
+        dialog.submit.click()
+        self.until(lambda: not self.window.busy)
+        self.assertIn(".svbackup", dialog.message.text())
+        self.assertIn(".setupvps", dialog.message.text())
+        self.button(dialog, "openProfileBackup")
+        self.assertEqual(self.window.active_file_dialog.file.text(), "test.setupvps")
+        self.assertFalse(self.backend.network)
+
+    def test_partial_generation_never_offers_acceptance(self):
+        from PySide6.QtWidgets import QPushButton
+        with patch.object(archive, "operate", return_value={"phase": "loading", "actions": ["undo"]}):
+            self.button(self.window.page, "restoreStatus")
+            self.until(lambda: not self.window.busy)
+        dialog = self.window.active_file_dialog
+        self.assertFalse(dialog.findChild(QPushButton, "keepRestore").isVisible())
+        self.button(dialog, "undoRestore")
+        self.assertFalse(dialog.confirm.isChecked())
+        self.assertTrue(dialog.confirm.isVisible())
+        dialog.submit.click()
+        self.assertTrue(dialog.message.isVisible())
+
     def test_close_and_second_submit_during_export(self):
         active, release = threading.Event(), threading.Event()
 
@@ -200,14 +259,19 @@ class ServerDialogTests(DesktopUiCase):
             self.app.processEvents()
             self.assertTrue(form.rect().contains(form.submit.geometry()))
             self.assertEqual(form.scroll.horizontalScrollBar().maximum(), 0)
-            form.mode.setCurrentIndex(form.mode.findData("plan"))
+            form.reject()
+            self.button(self.window.page, "restoreServer")
+            form = self.window.active_file_dialog
             self.assertFalse(form.file.text())
             form.done_task("plan", dict(source=ID, versions=VERSIONS, apps=APPS, ports=[(443, "tcp")],
+                                        created=1700000000, username="operator", roles=ROLES,
                                         clients=2, inbounds=3))
             self.assertFalse(form.confirm.isHidden())
             self.assertFalse(form.confirm.isChecked())
             self.assertFalse(form.findChild(QPushButton, "browse").isEnabled())
-            form.mode.setCurrentIndex(form.mode.findData("verify"))
+            form.reject()
+            self.button(self.window.page, "verifyServer")
+            form = self.window.active_file_dialog
             self.assertTrue(form.password.isEnabled())
             self.assertTrue(form.findChild(QPushButton, "browse").isEnabled())
             form.reject()
@@ -215,7 +279,7 @@ class ServerDialogTests(DesktopUiCase):
         self.button(self.window.active_file_dialog, "checkServerFile")
         form = self.window.active_file_dialog
         self.assertIsNone(form.state)
-        self.assertEqual(form.mode.currentData(), "verify")
+        self.assertEqual(form.action, "verify")
         self.assertFalse(self.backend.network)
         form.reject()
 
@@ -227,6 +291,7 @@ class RecoveryFailures(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name)
+        self.raw = payload()
         self.request = dict(installation=ID, username="operator", roles=ROLES, apps=APPS, path="/test/")
         self.active, self.previous = root / gen.ACTIVE, root / gen.PREVIOUS
         self.catalog = {"xui": "1"}
@@ -319,7 +384,9 @@ class RecoveryFailures(unittest.TestCase):
         self.assertEqual((self.root / gen.PUBLICATIONS).read_bytes(), ports.port_text(managed).encode())
 
     def call(self, action, expected=None):
-        return remote.execute(dict(self.request, action=action, expected=expected), payload())
+        if action in ("undo", "keep") and expected is None:
+            expected = records.decode(self.call("status")).get("token")
+        return remote.execute(dict(self.request, action=action, expected=expected), self.raw)
 
     def unchanged(self):
         self.assertEqual(self.catalog, {"xui": "1"})
@@ -346,6 +413,29 @@ class RecoveryFailures(unittest.TestCase):
                         self.call("undo")
                 self.assertEqual(self.call("undo"), b"rolled-back")
                 self.unchanged()
+
+    def test_status_distinguishes_uncertain_commit_and_rejects_stale_confirmation(self):
+        self.assertEqual(records.decode(self.call("status")), {})
+        ready = self.call("plan")
+        self.cut = "activated"
+        with self.assertRaises(SystemExit):
+            self.call("apply", ready.decode())
+        partial = records.decode(self.call("status"))
+        self.assertEqual(partial["actions"], ["undo"])
+        with self.assertRaises((ValueError, ports.OperatorError)):
+            self.call("keep", partial["token"])
+        self.call("undo", partial["token"])
+        self.unchanged()
+        self.call("apply", self.call("plan").decode())
+        current = records.decode(self.call("status"))
+        self.assertEqual(current["actions"], ["undo", "keep"])
+        self.assertEqual(current["archive"], gen.digest(self.raw))
+        for action in ("undo", "keep"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.call(action, partial["token"])
+        self.assertTrue(self.previous.exists())
+        self.call("keep", current["token"])
+        self.assertEqual(records.decode(self.call("status")), {})
 
     def test_successful_generation_retained_until_undo_or_keep(self):
         for choice in ("undo", "keep"):

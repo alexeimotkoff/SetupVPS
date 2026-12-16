@@ -834,6 +834,12 @@ def install(args, log, *, guard=None):
             for app_id in app_ids:
                 prepare_app_credentials(state, app_id, settings.get(app_id, {}))
             state["strict_ssh"] = True
+        recovery = getattr(args, "server_recovery", None)
+        if statepath.exists() and state.get("server_recovery") != recovery:
+            raise ValueError(tr("Продолжите восстановление с исходной копией сервера.",
+                                "Resume with the original server backup."))
+        if recovery:
+            state["server_recovery"] = recovery
         panel_settings = settings.get(PANEL_APP, {})
         requested_path = panel_settings.get("panel_path")
         has_panel = PANEL_APP in profiles.connection_apps(state)
@@ -1338,6 +1344,12 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
             send_tool_update(ssh, state, server.read_assets(TOOL_FILES), log, errors)
 
 
+def recovery_template(version, template):
+    from .server import provision as host, provision_3xui
+    release = host.ProvisionHost(provision_3xui, version)
+    return template.replace(host.IMAGE, release.IMAGE)
+
+
 def provision(
     args,
     host,
@@ -1460,6 +1472,12 @@ def provision(
     }
     if PANEL_APP in payload_ids:
         request["compose_yaml"] = app_assets[PANEL_APP]["compose.yaml"]
+        plan = getattr(args, "recovery_plan", None)
+        if plan:
+            request["recovery"] = plan
+            request["compose_yaml"] = recovery_template(plan["version"], request["compose_yaml"])
+            if state["server_recovery"].get("speedtest") == "failed":
+                request["speedtest"] = False
     if add_apps is not None:
         request.update(operation="add_apps", app_ids=list(add_apps))
     auth = desktop.bootstrap_environment() if desktop is not None and not resume else contextlib.nullcontext(None)

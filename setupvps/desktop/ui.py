@@ -16,13 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from .. import applications
-from .backup import create_title
+from .backup import ServerActions, ServerDialog, SetupChoice, create_title, profile_caption
 from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, UnconfirmedResult, validate_snapshot
 from .install import InstallRequest, KeyUnlockRequired, install_phases, install_progress
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, PasswordDialog, fields, inbound_title, label, line, panel_access_title, password_title, wrap_name,
+    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, inbound_title, label, line, panel_access_title, password_title, wrap_name,
 )
 from . import health
 from .widgets import IconButton, InstallLog, ProfileBusyOverlay
@@ -158,7 +158,7 @@ def table(headers):
     header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
     header.setStretchLastSection(True)
-    widget.setMinimumHeight(150)
+    widget.setMinimumHeight(110)
     return widget
 
 
@@ -290,7 +290,7 @@ class ProfilePage(QWidget):
         alias = state["alias"]
         layers = QGridLayout(self)
         layers.setContentsMargins(0, 0, 0, 0)
-        layers.setSpacing(12)
+        layers.setSpacing(6)
         heading = QHBoxLayout()
         heading.addLayout(profile_heading(alias, state.get("description")))
         if self.ready:
@@ -314,6 +314,7 @@ class ProfilePage(QWidget):
         heading.addWidget(remove)
         heading.addStretch(1)
         export = button(create_title(), "createBackup", lambda: owner.create_backup(state))
+        export.setToolTip(profile_caption())
         self.header_buttons.append(export)
         if self.ready:
             check = button(health.title(), "serverHealth", owner.show_health)
@@ -323,18 +324,18 @@ class ProfilePage(QWidget):
             actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             actions.addRow(export, check)
-            from .backup import ServerDialog, server_title
-            data = button(server_title(), "serverData", lambda: owner.file_dialog(ServerDialog(owner, state)))
-            self.header_buttons.append(data)
             inspect = None
             if self.has_panel:
                 from .recovery import RecoveryDialog, title
                 inspect = button(title(), "inspectRecovery", lambda: owner.file_dialog(RecoveryDialog(owner, state)))
                 self.header_buttons.append(inspect)
-            actions.addRow(data, inspect)
+            actions.addRow(label(profile_caption(), "alias"), inspect)
             heading.addLayout(actions)
         else:
-            heading.addWidget(export)
+            profile = QVBoxLayout()
+            profile.addWidget(export)
+            profile.addWidget(label(profile_caption(), "alias"))
+            heading.addLayout(profile)
         layers.addLayout(heading, 0, 0)
         self.content = QWidget()
         self.profile_busy = ProfileBusyOverlay()
@@ -344,7 +345,7 @@ class ProfilePage(QWidget):
         layers.setRowStretch(1, 1)
         layout = QVBoxLayout(self.content)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(6)
         address = state.get("host", "")
         ssh = (state.get("ports") or {}).get("ssh")
         if ssh:
@@ -369,6 +370,7 @@ class ProfilePage(QWidget):
         if self.ready:
             self.loaded = label("", "muted")
             layout.addWidget(self.loaded)
+            layout.addWidget(ServerActions(owner, state, self.has_panel))
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(True)
         layout.addWidget(self.tabs, 1)
@@ -721,6 +723,10 @@ class InstallProgress(QWidget):
         layout.setSpacing(12)
         self.name = description or alias
         self.phases = install_phases(app_ids, adding=adding)
+        self.restoring = bool(request and request.recovery)
+        if self.restoring:
+            self.phases["import"] = (12, "Восстановление данных VPS", "Restoring VPS data")
+            self.phases["access"] = (5, "Проверка восстановленного VPS", "Verifying the recovered VPS")
         self.phase = next(iter(self.phases))
         self.steps_left = len(self.phases)
         heading = profile_heading(alias, description)
@@ -772,7 +778,7 @@ class InstallProgress(QWidget):
         self.indicator.setToolTip(estimate)
         self.percentage.setToolTip(estimate)
         self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
-        self._retry.setText(tr("Повторить установку", "Retry installation"))
+        self._retry.setText(tr("Повторить", "Retry") if self.restoring else tr("Повторить установку", "Retry installation"))
         self._back.setText(tr("Вернуться к параметрам", "Back to settings"))
         self.log_button.setText(tr("Журнал установки", "Installation log"))
 
@@ -913,6 +919,8 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.new)
         self.restore = button("", "restoreBackup", self.restore_backup)
         nav.addWidget(self.restore)
+        self.profile_hint = label("", "alias")
+        nav.addWidget(self.profile_hint)
         self.profiles = ProfileList()
         self.profiles.setItemDelegate(ProfileListDelegate(self.profiles))
         self.profiles.setObjectName("profiles")
@@ -970,6 +978,7 @@ class MainWindow(QMainWindow):
         self.profile_label.setText(tr("Мои VPS", "My VPS"))
         self.new.setText(tr("Настроить VPS", "Set up VPS"))
         self.restore.setText(tr("Восстановить из файла", "Restore from file"))
+        self.profile_hint.setText(profile_caption())
         self.reload.setText(tr("Обновить список", "Refresh list"))
         self.profiles.setAccessibleName(tr("Профили VPS", "VPS profiles"))
         self.set_theme(self.theme_preference)
@@ -990,7 +999,9 @@ class MainWindow(QMainWindow):
             return
         page = self.page
         scroll_position = self.scroll.verticalScrollBar().value()
-        if isinstance(page, InstallForm):
+        if isinstance(page, SetupChoice):
+            self.replace(SetupChoice(self))
+        elif isinstance(page, InstallForm):
             form = page.retranslated()
             form.submitted.connect(self.install)
             self.replace(form)
@@ -1141,7 +1152,8 @@ class MainWindow(QMainWindow):
             self.profiles.clear()
             index = -1
             for i, row in enumerate(rows):
-                status = (tr("Настроен", "Configured") if row.get("verified")
+                status = (tr("Восстановление прервано", "Restore interrupted") if row.get("recovering") else
+                          tr("Настроен", "Configured") if row.get("verified")
                           else tr("Установка прервана", "Installation interrupted"))
                 if row.get("error"):
                     status = tr("Ошибка профиля", "Profile error")
@@ -1260,7 +1272,8 @@ class MainWindow(QMainWindow):
         if ready:
             action = menu.addAction(tr("Подключиться", "Connect"), connect)
             action.setEnabled(not self.backend.is_connected(alias, state.get("installation")))
-        menu.addAction(create_title(), lambda: current() and self.create_backup(state))
+        menu.addAction(create_title(), lambda: current() and self.create_backup(state)).setToolTip(profile_caption())
+        menu.setToolTipsVisible(True)
         if ready:
             menu.addAction(tr("Удалить VPS…", "Remove VPS…"), lambda: current() and self.delete_profile(state))
         menu.aboutToHide.connect(menu.deleteLater)
@@ -1270,12 +1283,14 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         self.profiles.setCurrentRow(-1)
-        self.wizard()
+        self.replace(SetupChoice(self))
 
-    def wizard(self, profile=None, draft=None):
-        if self.busy:
+    def wizard(self, profile=None, draft=None, recovery=None):
+        if self.busy or self.active_file_dialog:
             return
-        wizard = InstallForm(profile, draft)
+        if profile and profile.get("server_recovery") and not recovery:
+            return self.file_dialog(ServerDialog(self, profile, "fresh"))
+        wizard = InstallForm(profile, draft, recovery)
         wizard.submitted.connect(self.install)
         self.replace(wizard)
 
@@ -1426,7 +1441,7 @@ class MainWindow(QMainWindow):
             ), True)
             return
         draft = {key: value for key, value in settings.items()
-                 if key not in ("bootstrap_password", "bootstrap_key_passphrase", "key_passphrase")}
+                 if key not in ("bootstrap_password", "bootstrap_key_passphrase", "key_passphrase", "recovery")}
         page = InstallProgress(alias, settings["host"], lambda: self.open_log(alias),
                                description=settings.get("description"), app_ids=applications.planned_apps(settings),
                                request=InstallRequest(settings), on_retry=self.start_installation,
@@ -1477,9 +1492,18 @@ class MainWindow(QMainWindow):
                 "Установка завершена. Данные для входа сохранены на этом ПК.",
                 "Installation complete. Your login details are saved on this PC."
             ))
+            if request.recovery:
+                message = tr("Данные восстановлены. SSH, панель и управление проверены. ",
+                             "Data restored. SSH, panel and management verified. ") + endpoint_hint()
             if warning:
-                message = speedtest_warning()
-            self.reload_profiles(preferred=alias, after=lambda: self.notice(message, bool(warning)))
+                message = message + " " + speedtest_warning() if request.recovery else speedtest_warning()
+            def show_result():
+                self.notice(message, bool(warning))
+                if request.recovery and isinstance(self.page, ProfilePage) and self.page.state == result:
+                    dialog = ServerDialog(self, result, "status")
+                    self.file_dialog(dialog)
+                    dialog.proceed()
+            self.reload_profiles(preferred=alias, after=show_result)
 
         def failed(error):
             page.interrupt(error)
@@ -1494,6 +1518,8 @@ class MainWindow(QMainWindow):
                           profile, success, result, added_apps=requested))
 
     def retry_install(self, alias, draft):
+        recovery = self.page.request.recovery if isinstance(self.page, InstallProgress) and self.page.request else None
+
         def resume():
             item = self.profiles.currentItem()
             row = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -1501,9 +1527,13 @@ class MainWindow(QMainWindow):
                 if row.get("error"):
                     self.notice(row["error"], True)
                 else:
-                    self.wizard(self.profile_states[row["alias"]], draft)
+                    state = self.profile_states[row["alias"]]
+                    if recovery and state.get("server_recovery", {}).get("digest") != recovery.info["digest"]:
+                        return self.notice(tr("Профиль изменился. Откройте его заново.",
+                                              "The profile changed. Open it again."), True)
+                    self.wizard(state, draft, recovery)
             else:
-                self.wizard(draft=draft)
+                self.wizard(draft=draft, recovery=recovery)
         self.reload_profiles(preferred=alias, preserve_page=True, select_first=False, after=resume)
 
     def open_log(self, alias):

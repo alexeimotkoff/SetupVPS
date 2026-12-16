@@ -28,6 +28,14 @@ ACTIVE = "server-restore.json"
 PREVIOUS = "server-previous.json"
 
 
+# SHA-256 of records.encode(records.layout(...)) for the pinned, fresh PostgreSQL 16 schemas.
+# The panel contract checks these against each upstream image revision.
+SCHEMAS = {
+    "3.12.0": "7cad8646e394267fadb867dc2d1f792ed17aab0896cefecda1ad90e526db7374",
+    "3.11.0": "4a2e816a71c2960f7291c9e2bc6f199f7ffe07155b8ac8af6bab0b0d4a5541f6",
+}
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -96,7 +104,7 @@ def unpack(raw):
     meta, payload = obj["manifest"], obj["contents"]
     check(set(meta) == {"format", "source", "username", "created", "apps", "versions", "roles", "files"})
     check(meta["format"] == 1 and str(uuid.UUID(meta["source"])) == meta["source"])
-    check(type(meta["created"]) is int and meta["created"] > 0 and
+    check(type(meta["created"]) is int and 0 < meta["created"] <= 253402300799 and
           re.fullmatch("[a-z_][a-z0-9_-]{0,31}", meta["username"]))
     roles, versions, apps = meta["roles"], meta["versions"], meta["apps"]
     check(apps.keys() <= {PANEL, "speedtest"} and all(v == "verified" or (k == "speedtest" and v == "failed")

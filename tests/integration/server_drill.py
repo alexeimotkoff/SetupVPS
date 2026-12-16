@@ -67,7 +67,7 @@ def metadata_only(vm):
 @contextlib.contextmanager
 def tunnel(vm, state):
     with subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                           "guest", "echo READY && cat >/dev/null"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           vm.ALIAS, "echo READY && cat >/dev/null"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc, openssh.ssh_deadline(proc, 150):
         vm.require(proc.stdout.readline().strip() == b"READY", "panel tunnel")
         endpoint = f"http://127.0.0.1:{state['ports']['local']}" + state["panel_path"]
@@ -131,10 +131,10 @@ def seed(vm, state, backend):
     vm.require(vm.console("cd /root/3x-ui/cert && openssl req -x509 -newkey rsa:2048 -nodes "
                           "-subj /CN=fixture.invalid -days 1 -keyout test.key -out test.crt && echo OK") == "OK",
                "temporary certificate")
-    backend.connect("guest", lambda _: None)
+    backend.connect(vm.ALIAS, lambda _: None)
     for proto in ("tcp", "udp"):
-        backend.manage("guest", "port.add", port=PORT, protocol=proto)
-    backend.disconnect("guest")
+        backend.manage(vm.ALIAS, "port.add", port=PORT, protocol=proto)
+    backend.disconnect(vm.ALIAS)
 
 
 def reboot(vm, state, *, interrupted=False):
@@ -143,7 +143,7 @@ def reboot(vm, state, *, interrupted=False):
     deadline = time.monotonic() + 200
     while time.monotonic() < deadline:
         try:
-            boot = vm.login("guest", f"id -un && cat /etc/setup-vps-install-id {vm.BOOT}")
+            boot = vm.login(vm.ALIAS, f"id -un && cat /etc/setup-vps-install-id {vm.BOOT}")
             if boot[:2] == [state["username"], state["installation"]] and UUID(boot[2]) != prior:
                 test = ("docker exec 3xui_postgres pg_isready -q -U xui -d postgres" if interrupted
                         else "docker top 3xui_app -eo pid,comm | grep -q ' xray'")
@@ -206,9 +206,11 @@ def drill(vm, role, shared):
     path, key = shared / "test.svbackup", shared / "key"
     backend = DesktopBackend()
     try:
-        state = backend.profile("guest")
+        state = backend.profile(vm.ALIAS)
         original = vm.identity(state)
-        if role == "source":
+        endpoints = None
+        is_source = role in ("source", "original")
+        if is_source:
             seed(vm, state, backend)
             key.write_text(secrets.token_hex(32))
         password = key.read_text()
@@ -216,6 +218,8 @@ def drill(vm, role, shared):
         def run(action, preview=None, file=path):
             vm.report("Server drill " + role + " " + action)
             try:
+                if action in ("keep", "undo"):
+                    preview = run("status")
                 return archive.operate(backend, state, action, file, password, "", threading.Event(),
                                        lambda _: None, preview)
             except archive.BackupError as exc:
@@ -225,19 +229,27 @@ def drill(vm, role, shared):
                 raise
 
         vm.require(backend.recovery(state)["status"] == "clean", "initial inspection")
-        if role == "source":
+        if is_source:
             before = vm.panel_snapshot(state)[:3]
-            run("export")
+            if role == "original":
+                from .wizard_drill import existing
+                endpoints = existing(vm, state, path, password, before)
+            else:
+                run("export")
             vm.require(vm.panel_snapshot(state)[:3] == before, "source credentials, assignments and routes after export")
         info = run("verify")
         vm.require(info["clients"] == 2 and info["inbounds"] == 3, "offline inventory")
-        if role == "target":
+        if not is_source:
             vm.require(info["source"] != state["installation"], "new installation")
-            interrupted_restore(vm, backend, state, run)
-            run("apply", run("plan"))
+            if role == "target":
+                interrupted_restore(vm, backend, state, run)
+                run("apply", run("plan"))
+            else:
+                vm.require("server_recovery" not in state and run("status")["phase"] == "verified",
+                           "wizard completed both import and verification")
             reboot(vm, state)
         _, files, db, managed = generation.unpack(archive.read(path, password)[0])
-        vm.require(vm.identity(backend.profile("guest")) == original, "target SSH credentials")
+        vm.require(vm.identity(backend.profile(vm.ALIAS)) == original, "target SSH credentials")
         with tunnel(vm, state) as panel:
             rows, clients = vps_client.inventory(panel)
             vm.require(len(rows) == 3 and sorted(len(c["inboundIds"]) for c in clients) == [1, 2], "assignments")
@@ -246,6 +258,13 @@ def drill(vm, role, shared):
                 vm.require(c["id"] == source["id"] and c["password"] == source["password"], "client credentials")
                 expected = sorted(r["inbound_id"] for r in db["rows"]["client_inbounds"] if r["client_id"] == c["id"])
                 vm.require(sorted(c["inboundIds"]) == expected, "exact assignment")
+            if role == "fresh":
+                from setupvps.server import vps_desktop
+                # Both SSH peers use loopback. Exercise the real panel links with a documentation IP.
+                record = panel.request(vps_client.CLIENTS + "get/fixture")
+                links = vps_desktop.with_qr(vps_client.client_links(panel, record, rows, "192.0.2.47"))["links"]
+                vm.require(links and all(link.get("qr") and vps_client.endpoint_link(link["url"])[0] == "192.0.2.47"
+                                         for link in links), "updated synthetic endpoint and QR")
             template = next(row["value"] for row in db["rows"]["settings"] if row["key"] == "xrayTemplateConfig")
             vm.require(vps_trojan.panel_template(panel)["routing"] == json.loads(template)["routing"], "routes")
         for name in ("test.crt", "test.key"):
@@ -255,18 +274,20 @@ def drill(vm, role, shared):
         observed = backend.recovery(state)
         vm.require(observed["status"] == "clean" and
                    observed["docker"] == [f"{p}/{t}" for p, t in sorted(managed)], "exact publications")
-        endpoints = forward_traffic(vm)
+        endpoints = endpoints or forward_traffic(vm)
         traffic(vm, endpoints)
-        snapshot = backend.connect("guest", lambda _: None)
+        snapshot = backend.connect(vm.ALIAS, lambda _: None)
         vm.require(len(snapshot["clients"]) == 2, "desktop snapshot")
-        if role == "target":
-            backend.manage("guest", "client.add", name="after-restore", ports=[29101])
-            backend.disconnect("guest")
+        if not is_source:
+            backend.manage(vm.ALIAS, "client.add", name="after-restore", ports=[29101])
+            backend.disconnect(vm.ALIAS)
             vm.require(run("export", file=shared / "second.svbackup")["clients"] == 3, "backup after restore")
+            vm.require(archive.read(shared / "second.svbackup", password)[1]["clients"] == 3, "second verification")
             run("keep")
+            vm.require(not run("status"), "no remaining rollback")
             vm.require(backend.recovery(state)["status"] == "clean", "final inspection")
         else:
-            backend.disconnect("guest")
+            backend.disconnect(vm.ALIAS)
             (shared / "ready").touch()
             deadline = time.monotonic() + 3000
             while not (shared / "restored").exists():

@@ -4,13 +4,15 @@ import os
 import re
 import shutil
 import struct
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 
-from .. import applications, installer, profiles
+from .. import applications, installer, profiles, server
+from ..server import provision, provision_3xui
 from ..server.setup_i18n import tr
-from ..server.standalone import generation, records
+from ..server.standalone import generation, records, server_data
 from . import archive
 from .archive import BackupError, check_cancel
 from .backend import server_script
@@ -29,8 +31,11 @@ ERRORS = {
     "pending": ("Проверьте блокировки, журналы и состояние VPS в диагностике.",
                 "Check locks, journals and VPS state in Diagnostics."),
     "nodes": ("Удалённые узлы не поддерживаются.", "Remote nodes are unsupported."),
+    "compose": ("Шаблон Compose не соответствует выпуску SetupVPS. Используйте совместимую установку.",
+                "Compose differs from this SetupVPS release. Use a matching installation."),
     "schema": ("Схема базы данных несовместима.", "Database schemas are incompatible."),
-    "version": ("Сверьте приложения, версии и шаблон Compose.", "Check applications, versions and Compose template."),
+    "version": ("Нет проверенной сборки для этих версий. Сверьте 3x-ui, Xray и PostgreSQL с руководством.",
+                "No verified build for these versions. Check 3x-ui, Xray and PostgreSQL against the guide."),
     "metadata": ("В архиве только сведения об установке.", "This archive contains installation metadata only."),
     "changed": ("Данные изменились. Повторите проверку.", "Data changed. Verify again."),
     "previous": ("Сначала подтвердите или отмените прошлое восстановление.", "Keep or undo the previous restore first."),
@@ -75,7 +80,8 @@ def decode(raw, password):
             raise ValueError
         payload = archive._cipher(password, salt).decrypt(nonce, raw[HEADER.size:], raw[:HEADER.size])
         meta, _, db, managed = generation.unpack(payload)
-        summary = dict(source=meta["source"], versions=meta["versions"], apps=meta["apps"],
+        summary = dict(source=meta["source"], username=meta["username"], created=meta["created"],
+                       roles=meta["roles"], versions=meta["versions"], apps=meta["apps"], archive=generation.digest(payload),
                        ports=sorted(managed), clients=len(db["rows"]["clients"]) if db else 0,
                        inbounds=len(db["rows"]["inbounds"]) if db else 0, digest=generation.digest(raw))
         return payload, summary
@@ -121,6 +127,8 @@ def exchange(backend, state, action, payload=b"", expected=None, phrase="", canc
                    length=len(payload), digest=generation.digest(payload))
     if applications.PANEL_APP in plan:
         request.update(path=installer.saved_panel_path(state), password=installer.panel_password(state), db=state["db"])
+    if state.get("server_recovery") and action in ("plan", "apply"):
+        request["fresh"] = state["server_recovery"]["archive"]
     source = server_script("sys.modules['server_data'].serve()", MODULES)
     try:
         with backend.server_task(state, source, "--server-data", 900, cancel, phrase) as proc:
@@ -146,12 +154,27 @@ def exchange(backend, state, action, payload=b"", expected=None, phrase="", canc
 def operate(backend, state, action, path, password, phrase, cancel, progress, preview=None):
     path = Path(path)
     check_cancel(cancel)
-    if action != "verify" and backend.is_connected(state["alias"], state["installation"]):
+    if action not in ("verify", "fresh") and backend.is_connected(state["alias"], state["installation"]):
         raise failure("connected")
+    if action == "status":
+        report = records.decode(exchange(backend, state, action, phrase=phrase, cancel=cancel))
+        if report and (report.get("actions") not in (["undo"], ["keep"], ["undo", "keep"])
+                       or not all(re.fullmatch("[a-f0-9]{64}", report.get(key, "")) for key in ("token", "archive"))):
+            raise failure("transfer")
+        if report and state.get("server_recovery"):
+            if report["archive"] != state["server_recovery"]["archive"]:
+                raise failure("changed")
+            # A fresh installation also needs the workstation's final access checks.
+            report["actions"] = [choice for choice in report["actions"] if choice == "undo"]
+        return report
     if action in ("keep", "undo"):
-        result = exchange(backend, state, action, phrase=phrase, cancel=cancel)
+        if not preview or action not in preview["actions"] or (action == "keep" and state.get("server_recovery")):
+            raise failure("changed")
+        result = exchange(backend, state, action, expected=preview["token"], phrase=phrase, cancel=cancel)
         if result != {"keep": b"kept", "undo": b"rolled-back"}[action]:
             raise failure("transfer")
+        if state.get("server_recovery"):
+            checkpoint(backend, state)
         return {}
     if action == "export":
         profiles.plain_path(path)
@@ -171,19 +194,146 @@ def operate(backend, state, action, path, password, phrase, cancel, progress, pr
         return save(path, password, payload, cancel)
     progress(tr("Проверка архива…", "Verifying archive…"))
     payload, info = read(path, password)
+    if action == "fresh":
+        deployment(payload)
+        return info
     if action == "verify":
         return info
     check_cancel(cancel)
+    if "3x-ui" not in info["apps"]:
+        raise failure("metadata")
     if action == "plan":
         progress(tr("Проверка целевого VPS…", "Checking target VPS…"))
         token = exchange(backend, state, action, payload, phrase=phrase, cancel=cancel)
         if not re.fullmatch(rb"[0-9a-f]{64}", token):
             raise failure("transfer")
         info["token"] = token.decode()
-    elif action == "apply" and info["digest"] == preview["digest"]:
+        info["target"] = state["installation"]
+    elif (action == "apply" and preview and info["digest"] == preview["digest"]
+          and state["installation"] == preview.get("target")):
         progress(tr("Импорт, запуск и проверка…", "Importing, starting and verifying…"))
         if exchange(backend, state, action, payload, preview["token"], phrase, cancel) != b"verified":
             raise failure("transfer")
     else:
         raise failure("changed")
     return info
+
+
+def deployment(payload):
+    meta, files, db, managed = generation.unpack(payload)
+    if db is None:
+        raise failure("metadata")
+    versions = meta["versions"]
+    version = versions["3x-ui"]
+    if version not in generation.SCHEMAS or versions["xray"] != provision.ProvisionHost(provision_3xui, version).XRAY_VERSION:
+        raise failure("version")
+    if generation.digest(records.encode(db["schema"])) != generation.SCHEMAS[version]:
+        raise failure("schema")
+    try:
+        profiles.validate_username(meta["username"])
+    except ValueError:
+        raise failure("account") from None
+    template = installer.recovery_template(version, server.read_assets(["compose.yaml"])["compose.yaml"])
+    try:
+        server_data.compose_block(files, meta, {"compose.yaml": template.encode()}, meta["roles"], managed)
+    except ValueError:
+        raise failure("compose") from None
+    avoid = [row["port"] for row in db["rows"]["inbounds"]]
+    avoid.extend(number for number, _ in managed)
+    if any(type(p) is not int or not 1 <= p <= 65535 or p == provision.SUBSCRIPTION_PORT for p in avoid):
+        raise failure("port")
+    # Only checked numeric port data and a release selector cross the bootstrap boundary.
+    return dict(version=version, ports=sorted(managed), avoid=sorted(set(avoid)))
+
+
+def checkpoint(backend, state, **changes):
+    """Update the encrypted profile only if it still belongs to the observed operation."""
+    alias = state["alias"]
+    with profiles.alias_lock(backend.store, alias):
+        current = backend.profile(alias, expected_installation=state["installation"])
+        if current != state:
+            raise failure("changed")
+        if changes:
+            current["server_recovery"].update(changes)
+        else:
+            current.pop("server_recovery")
+        path = profiles.active_statepath(backend.store, alias)
+        profiles.save_state(path, {key: value for key, value in current.items() if key != "alias"})
+        return current
+
+
+@dataclass
+class Recovery:
+    path: Path
+    password: str = field(repr=False)
+    info: dict
+
+    def run(self, request, backend, progress, on_phase):
+        profile = request.profile
+        alias = profile["alias"]
+        payload, info = read(self.path, self.password)
+        if (info["digest"] != self.info["digest"] or profile["username"] != info["username"]
+                or set(applications.planned_apps(profile)) != info["apps"].keys()):
+            raise failure("changed")
+        plan = deployment(payload)
+        del payload
+        if any(number == profile["initial_port"] for number, _ in plan["ports"]):
+            raise failure("port")
+        marker = dict(digest=info["digest"], archive=info["archive"], phase="setup",
+                      speedtest=info["apps"].get("speedtest"))
+        state = None
+        if profile["resume"]:
+            state = backend.profile(alias, expected_installation=profile["expected_installation"])
+            if (state["host"] != profile["host"] or state.get("server_recovery", {}).get("digest") != info["digest"]
+                    or state["installation"] == info["source"]):
+                raise failure("changed")
+        if not state or not state.get("verified"):
+            settings = dict(profile, server_recovery=marker, recovery_plan=plan)
+            installed = backend.install(settings, progress, on_phase=on_phase, guard=request.guard)
+            profile.update(resume=True, expected_installation=installed["installation"])
+            profile.pop("bootstrap_password", None)
+            profile.pop("bootstrap_key_passphrase", None)
+            request.files.clear()
+            state = backend.profile(alias, expected_installation=installed["installation"])
+        if (not state["verified"] or state["installation"] == info["source"]
+                or state["app_status"] != info["apps"] or state["username"] != info["username"]):
+            raise failure("version")
+
+        def operation(action, preview=None):
+            return operate(backend, state, action, self.path, self.password, "", None, progress, preview)
+
+        on_phase("import", "import")
+        saved = state["server_recovery"]
+        observed = operation("status")
+        if not observed:
+            if saved["phase"] == "verify":
+                raise failure("changed")
+            preview = operation("plan")
+            if preview["digest"] != info["digest"] or saved.get("target", preview["token"]) != preview["token"]:
+                raise failure("changed")
+            state = checkpoint(backend, state, phase="import", target=preview["token"])
+            operation("apply", preview)
+            observed = operation("status")
+        elif saved["phase"] == "setup":
+            raise failure("previous")
+        if observed.get("archive") != info["archive"]:
+            raise failure("previous")
+        if observed["phase"] != "verified":
+            raise failure("interrupted")
+        if saved.get("generation", observed["token"]) != observed["token"]:
+            raise failure("changed")
+        state = checkpoint(backend, state, phase="verify", generation=observed["token"])
+        on_phase("access", "access")
+        progress(tr("Проверка SSH, входа через туннель и управления VPS…",
+                    "Verifying SSH, panel login through the tunnel and management access…"))
+        if backend.verify_connection(state, None) != "panel":
+            raise failure("verify")
+        try:
+            snapshot = backend.connect(alias, progress, expected_installation=state["installation"])
+            if not isinstance(snapshot, dict):
+                raise failure("verify")
+        finally:
+            backend.disconnect(alias, state["installation"])
+        if operation("status") != observed:
+            raise failure("changed")
+        return checkpoint(backend, state)

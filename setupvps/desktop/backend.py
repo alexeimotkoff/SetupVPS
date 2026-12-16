@@ -559,7 +559,7 @@ class DesktopBackend:
                 host = profiles.normalize_ip(state["host"])
                 description = profiles.normalize_description(state.get("description", ""))
                 rows.append({"alias": path.stem, "host": host, "verified": state.get("verified") is True,
-                             "description": description})
+                             "description": description, **({"recovering": True} if state.get("server_recovery") else {})})
                 states[path.stem] = state
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 rows.append({"alias": path.stem, "host": "", "verified": False, "error": tr(

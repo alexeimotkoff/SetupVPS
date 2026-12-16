@@ -5,6 +5,7 @@ import binascii
 import ipaddress
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QRegularExpression, Qt, Signal
@@ -164,11 +165,35 @@ def saved_app_settings(state):
     return values
 
 
+def endpoint_hint():
+    return tr("Если IP изменился, получите новые ссылки и QR в разделе «Клиенты». "
+              "Для домена обновите DNS вручную.",
+              "If the IP changed, get updated links and QR codes under Clients. Update domain DNS manually.")
+
+
+def summary(info):
+    versions = ", ".join(f"{key} {value}" for key, value in info["versions"].items())
+    text = tr("Источник · {}", "Source · {}").format(wrap_name(info["source"]))
+    created = (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=info["created"])).strftime("%Y-%m-%d %H:%M UTC")
+    text += f"\n{created} · {info['username']} · SSH {info['roles']['ssh']}"
+    text += "\n" + (versions or tr("Только SSH", "SSH only"))
+    if info["apps"].get("speedtest") == "failed":
+        text += tr("\nSpeedtest не установлен.", "\nSpeedtest was not installed.")
+    if "3x-ui" in info["apps"]:
+        text += "\n" + tr("Входов {} · клиентов {}", "{} inbounds · {} clients").format(info["inbounds"], info["clients"])
+        text += "\n" + (", ".join(f"{p}/{proto}" for p, proto in info["ports"]) or tr("Нет портов VPN", "No VPN ports"))
+    else:
+        text += "\n" + tr("Только сведения об установке. Данных панели нет.",
+                          "Installation metadata only. No panel data.")
+    return text
+
+
 class InstallForm(QWidget):
     submitted = Signal(dict)
 
-    def __init__(self, profile=None, draft=None):
+    def __init__(self, profile=None, draft=None, recovery=None):
         super().__init__()
+        self.recovery = recovery
         self.profile = profile or {}
         self.resume = bool(profile)
         self.secured = bool(self.profile.get("ssh_secured"))
@@ -187,6 +212,8 @@ class InstallForm(QWidget):
         layout.setSpacing(12)
         resume_text = tr("Продолжить установку", "Resume installation")
         title = resume_text if self.resume else tr("Настроить новый VPS", "Set up a new VPS")
+        if recovery:
+            title = tr("Восстановление на новом VPS", "Restore to a new VPS")
         layout.addWidget(label(title, "title"))
         self.caption = label("", "muted")
         layout.addWidget(self.caption)
@@ -268,6 +295,15 @@ class InstallForm(QWidget):
         self.auth.currentIndexChanged.connect(self.show_auth)
         self.show_auth()
         self.steps.addWidget(connection)
+        if recovery:
+            self.provider.setRowVisible(self.alias, False)
+            self.provider.setRowVisible(self.description, False)
+            first.insertWidget(0, label(summary(recovery.info), "hint"))
+            self.review = label("")
+            self.steps.addWidget(self.review)
+            self.start.setText(tr("Установить и восстановить", "Install and restore"))
+            self.set_step(0)
+            return
 
         settings = QFrame()
         settings.setProperty("card", True)
@@ -344,17 +380,21 @@ class InstallForm(QWidget):
         self.set_step(0)
 
     def retranslated(self):
-        form = InstallForm(self.profile, {"apps": self.applications.selected(),
-                                          "app_settings": self.applications.values(self.applications.checks)})
+        draft = None if self.recovery else {"apps": self.applications.selected(),
+                                            "app_settings": self.applications.values(self.applications.checks)}
+        form = InstallForm(self.profile, draft, self.recovery)
         # A draft can contain blank or partially typed values, including both provider sign-in methods.
         for name in ("host", "alias", "description", "bootstrap_user", "password", "key_path", "provider_phrase",
                      "username", "key_phrase"):
+            if self.recovery and name in ("username", "key_phrase"):
+                continue
             source, target = getattr(self, name), getattr(form, name)
             target.setText(source.text())
             target.setCursorPosition(source.cursorPosition())
         form.auth.setCurrentIndex(self.auth.currentIndex())
         form.initial_port.setValue(self.initial_port.value())
-        form.remember.setChecked(self.remember.isChecked())
+        if not self.recovery:
+            form.remember.setChecked(self.remember.isChecked())
         step = self.steps.currentIndex()
         form.set_step(step)
         if not self.message.isHidden():
@@ -370,6 +410,24 @@ class InstallForm(QWidget):
     def set_step(self, index):
         self.message.hide()
         self.steps.setCurrentIndex(index)
+        if self.recovery:
+            self.back.setVisible(index > 0)
+            self.next.setVisible(index == 0)
+            self.start.setVisible(index == 1)
+            self.caption.setText(tr("Доступ к целевому VPS", "Target VPS access") if not index else
+                                 tr("Подтвердите план восстановления", "Confirm the recovery plan"))
+            if index:
+                self.review.setText(self.alias.text() + " · " + self.host.text().strip() + "\n\n" +
+                    summary(self.recovery.info) + "\n\n" + tr(
+                    "Только для чистого VPS. Мастер проверит сервер, настроит новый SSH-ключ и профиль, "
+                    "сменит пароли, перезагрузит VPS и установит указанные приложения. Затем заменит базу, "
+                    "файлы и порты VPN. Во время восстановления VPN недоступен. "
+                    "Ключ сервера закрепляется при первом входе. Проверьте адрес у провайдера. ",
+                    "Clean VPS only. Setup checks the server, creates a new SSH key and profile, changes passwords, "
+                    "reboots and installs the listed apps. It then replaces the database, files and VPN ports. "
+                    "VPN will be offline. Setup pins the host key on first login. Verify the provider address. ")
+                    + endpoint_hint())
+            return
         self.caption.setText((tr("Шаг 1 из 3 · Подключение к VPS", "Step 1 of 3 · Connect to the VPS"),
                               tr("Шаг 2 из 3 · Учётная запись", "Step 2 of 3 · Account"),
                               tr("Шаг 3 из 3 · Приложения", "Step 3 of 3 · Applications"))[index])
@@ -419,6 +477,9 @@ class InstallForm(QWidget):
                 "Введите IPv4- или IPv6-адрес сервера.",
                 "Enter the server's IPv4 or IPv6 address."
             ))
+        if self.recovery and not self.resume:
+            address = str(ipaddress.ip_address(self.host.text().strip()))
+            self.alias.setText("vps-" + address.replace(":", "-").replace(".", "-"))
         if not SAFE_ALIAS.fullmatch(self.alias.text().strip()):
             return self.invalid(self.alias, tr(
                 "Укажите SSH-алиас, например my-vps.",
@@ -444,10 +505,26 @@ class InstallForm(QWidget):
                         "Выберите существующий файл закрытого ключа.",
                         "Select an existing private key file."
                     ))
+        if self.recovery:
+            if not self.resume and self.bootstrap_user.text().strip() == self.recovery.info["username"]:
+                return self.invalid(self.bootstrap_user, tr(
+                    "Логин провайдера совпадает с логином из копии. Используйте root или другой вход с sudo.",
+                    "Provider and archived usernames match. Use root or another account with passwordless sudo."))
+            if any(port == self.initial_port.value() for port, _ in self.recovery.info["ports"]):
+                return self.invalid(self.initial_port, tr("Этот SSH-порт нужен для VPN. Проверьте настройки провайдера.",
+                                                          "VPN uses this SSH port. Check the provider settings."))
+            self.set_step(1)
+            return
         self.set_step(1)
         self.username.setFocus()
 
     def submit(self):
+        if self.recovery:
+            info = self.recovery.info
+            selected = list(applications.parse_app_ids(list(info["apps"])))
+            port = info["roles"]["inbound"]
+            options = {"3x-ui": {"vpn_port": port}} if (port, "tcp") in info["ports"] else {}
+            return self.send(info["username"], selected, options)
         selected = self.applications.selected()
         options = self.applications.values(selected)
         if self.resume and "apps" not in self.profile and "3x-ui" in selected:
@@ -462,19 +539,24 @@ class InstallForm(QWidget):
             options = installer.application_settings(selected, options, initial_port=self.initial_port.value())
         except ValueError as error:
             return self.invalid(self.applications, str(error))
+        self.send(self.username.text().strip(), selected, options)
+
+    def send(self, username, selected, options):
         auth = self.auth.currentData()
         provider_key = auth == "key"
-        include_secret = not self.secured or self.remember.isChecked()
+        remember = not self.recovery and self.remember.isChecked()
+        include_secret = not self.secured or remember
         self.submitted.emit({
             "host": self.host.text().strip(), "alias": self.alias.text().strip(),
-            "description": self.description.text(), "username": self.username.text().strip(),
+            "description": self.description.text(), "username": username,
             "initial_port": self.initial_port.value(), "bootstrap_user": self.bootstrap_user.text().strip(), "auth": auth,
             "bootstrap_key": self.key_path.text().strip() if provider_key else "",
             "bootstrap_password": self.password.text() if auth == "password" and include_secret else "",
             "bootstrap_key_passphrase": self.provider_phrase.text() if provider_key and include_secret else "",
-            "key_passphrase": self.key_phrase.text(), "apps": selected, "app_settings": options,
+            "key_passphrase": "" if self.recovery else self.key_phrase.text(), "apps": selected, "app_settings": options,
+            **({"recovery": self.recovery} if self.recovery else {}),
             **options.get("3x-ui", {}),
-            "remember": self.remember.isChecked(), "resume": self.resume,
+            "remember": remember, "resume": self.resume,
             "expected_installation": self.profile.get("installation"),
         })
 

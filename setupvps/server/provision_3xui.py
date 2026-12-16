@@ -19,6 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 SOURCE_URL = "https://github.com/MHSanaei/3x-ui.git"
 PREVIOUS_COMMIT = "c621ba9014a6aa21fd7c9ecf45655e44e24ebf13"
 PREVIOUS_IMAGE = "setup-vps/3x-ui:3.11.0"
+PREVIOUS_XRAY = "26.10.21"
 
 
 def panel_password(state):
@@ -298,7 +299,7 @@ class Stack:
         def verify(path, *, resume=False):
             git = ("git", "-C", path)
             revision = self.command(*git, "rev-parse", "HEAD", capture=True)
-            if resume and revision == PREVIOUS_COMMIT and not (self.DATA / "panel-configured").exists():
+            if resume and revision == PREVIOUS_COMMIT != self.COMMIT and not (self.DATA / "panel-configured").exists():
                 # Preflight cloned the previous release before the interrupted install.
                 require_clean(git)
                 self.retry_download(self.tr("Загрузка исходников 3x-ui", "Downloading the 3x-ui source"),
