@@ -444,7 +444,8 @@ def run_install(settings, progress, *, on_phase=None, guard=None):
                                                           "speedtest", "resume", "apps",
                                                           "app_settings")},
                                expected_installation=settings.get("expected_installation"), desktop=desktop,
-                               server_recovery=settings.get("server_recovery"), recovery_plan=settings.get("recovery_plan"))
+                               server_recovery=settings.get("server_recovery"), recovery_plan=settings.get("recovery_plan"),
+                               confirm_recovery=lambda: on_phase("confirm", "preflight"))
         try:
             return installer.install(args, log, guard=guard)
         except Exception as exc:

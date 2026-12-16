@@ -12,3 +12,9 @@ FILES = ("provision.py", "standalone/health.py", "standalone/os_password.py", "s
 def read_assets(names):
     """Read the server files for a fresh installation or an in-place update."""
     return {name: (DIRECTORY / name).read_text(encoding="utf8") for name in names}
+
+
+def recovery_template(version, template):
+    from . import provision as host, provision_3xui
+    release = host.ProvisionHost(provision_3xui, version)
+    return template.replace(host.IMAGE, release.IMAGE)

@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
-    QBoxLayout, QCheckBox, QFrame, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+    QBoxLayout, QCheckBox, QFrame, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 
@@ -473,6 +473,8 @@ class ServerActions(QFrame):
     def __init__(self, owner, state, panel):
         super().__init__()
         self.setProperty("card", True)
+        # Let the card shrink below the single-row hint before reflowing its buttons.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(self)
         layout.setSpacing(6)
         layout.setContentsMargins(8, 5, 8, 5)

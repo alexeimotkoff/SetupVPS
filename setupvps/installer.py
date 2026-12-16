@@ -1344,12 +1344,6 @@ def update_tools(alias, supplied_host, log, *, unlock=None):
             send_tool_update(ssh, state, server.read_assets(TOOL_FILES), log, errors)
 
 
-def recovery_template(version, template):
-    from .server import provision as host, provision_3xui
-    release = host.ProvisionHost(provision_3xui, version)
-    return template.replace(host.IMAGE, release.IMAGE)
-
-
 def provision(
     args,
     host,
@@ -1475,7 +1469,7 @@ def provision(
         plan = getattr(args, "recovery_plan", None)
         if plan:
             request["recovery"] = plan
-            request["compose_yaml"] = recovery_template(plan["version"], request["compose_yaml"])
+            request["compose_yaml"] = server.recovery_template(plan["version"], request["compose_yaml"])
             if state["server_recovery"].get("speedtest") == "failed":
                 request["speedtest"] = False
     if add_apps is not None:
@@ -1599,6 +1593,12 @@ def provision(
                 elif any(APPLICATIONS[app].forwards for app in add_apps):
                     profiles.merge_application_forwards(original, args.alias, state, deployment)
                 process.stdin.write(b"PORTS OK\n")
+                process.stdin.flush()
+            elif event.get("recovery_ready") is True:
+                if not request.get("recovery") or resume or not args.confirm_recovery():
+                    raise ValueError(tr("Установка не подтверждена. Доступ провайдера сохранён.",
+                                        "Setup was not confirmed. Provider access is unchanged."))
+                process.stdin.write(b"RECOVERY OK\n")
                 process.stdin.flush()
             elif "check_port" in event:
                 port = event["check_port"]

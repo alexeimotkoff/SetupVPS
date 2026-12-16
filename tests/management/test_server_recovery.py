@@ -99,3 +99,64 @@ class FreshTests(unittest.TestCase):
         with self.assertRaises(archive.BackupError) as error:
             archive.operate(None, None, "fresh", self.path, self.key, "", None, lambda _: None)
         self.assertEqual(str(error.exception), str(archive.failure("compose")))
+
+    def test_failed_optional_application_retries_only_the_missing_package(self):
+        request = self.prepare()
+        apps = {"3x-ui": "verified", "speedtest": "verified"}
+        raw = generation.manifest(ID, "operator", apps, dict(VERSIONS, speedtest="1.2.0.84-1.ea6b6773cf"), ROLES,
+                                  files())
+        request.recovery.info = archive.save(self.path, self.key, raw)
+        request.profile["apps"].append("speedtest")
+        state = self.install({**request.profile, "server_recovery": dict(
+            phase="setup", archive=generation.digest(raw), digest=request.recovery.info["digest"])})
+        state["app_status"] = dict(apps, speedtest="failed")
+        profiles.save_state(self.statepath, state)
+        request.profile.update(resume=True, expected_installation=state["installation"])
+        with patch.object(self.backend, "install", side_effect=AssertionError), patch.object(
+                self.backend, "add_applications", side_effect=ConnectionError) as add:
+            with self.assertRaises(ConnectionError):
+                request.run(self.backend, lambda _: None, lambda *args: None)
+        self.assertEqual(list(add.call_args.args[1]), ["speedtest"])
+
+    def test_invalid_subscription_or_missing_local_settings_block_the_clean_installer(self):
+        self.prepare()
+        for row in ({"key": "subPort", "value": "443"}, {"key": "subPort", "value": "NaN"}, None):
+            data = database()
+            if row:
+                data["rows"]["settings"].append(row)
+            else:
+                data["rows"]["settings"].clear()
+            parts = dict(files(), **{"postgres.json": records.encode(data)})
+            with self.assertRaises(archive.BackupError):
+                archive.deployment(generation.manifest(ID, "operator", APPS, VERSIONS, ROLES, parts))
+
+    def test_archive_rechecked_at_confirmation_before_ssh_cutover(self):
+        request = self.prepare()
+
+        def during_preflight(settings, progress, *, on_phase, guard):
+            archive.save(self.path, self.key, payload())
+            on_phase("confirm", "preflight")
+            self.fail("unexpected permission to proceed")
+
+        with patch.object(self.backend, "install", during_preflight), self.assertRaises(archive.BackupError):
+            request.run(self.backend, lambda _: None, lambda *_: True)
+
+    def test_changed_target_after_lost_transfer_requires_new_consent_without_reinstall(self):
+        request = self.prepare()
+        state = self.install({**request.profile, "server_recovery": dict(
+            phase="import", archive=self.info["archive"], digest=self.info["digest"], target="a" * 64)})
+        request.profile.update(resume=True, expected_installation=state["installation"])
+        confirmed = []
+
+        def decide(phase, checkpoint):
+            if phase == "confirm":
+                confirmed.append(checkpoint)
+                return len(confirmed) == 2
+
+        with patch.object(archive, "exchange", self.exchange):
+            for expected in [0, 1]:
+                with self.assertRaises(archive.BackupError):
+                    request.run(self.backend, lambda _: None, decide)
+                self.assertEqual(self.calls.count("apply"), expected)
+        self.assertEqual(confirmed, ["import", "import"])
+        self.assertEqual(self.calls.count("install"), 1)

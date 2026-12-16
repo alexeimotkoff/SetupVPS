@@ -10,7 +10,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QScrollArea, QSizePolicy, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
@@ -18,14 +18,14 @@ from PySide6.QtWidgets import (
 from .. import applications
 from .backup import ServerActions, ServerDialog, SetupChoice, create_title, profile_caption
 from .backend import DesktopBackend, SNAPSHOT_RETRY_DELAY, UnconfirmedResult, validate_snapshot
-from .install import InstallRequest, KeyUnlockRequired, install_phases, install_progress
+from .install import InstallRequest, KeyUnlockRequired
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, inbound_title, label, line, panel_access_title, password_title, wrap_name,
+    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, inbound_title, label, line, panel_access_title, password_title,
 )
 from . import health
-from .widgets import IconButton, InstallLog, ProfileBusyOverlay
+from .widgets import IconButton, InstallProgress, ProfileBusyOverlay, profile_heading
 from ..server.setup_i18n import get_language, set_language, system_language, tr
 from ..installer import speedtest_warning
 from ..server.vps_delete import inbound_deletion_impact
@@ -235,24 +235,6 @@ def fill_table(widget, rows, identity):
             selected = index
     if rows:
         widget.setCurrentCell(max(0, selected), 0)
-
-
-def profile_heading(alias, description, *, compact=False, prefix=""):
-    block = QVBoxLayout()
-    block.setContentsMargins(0, 0, 0, 0)
-    block.setSpacing(1)
-    name = description or alias
-    role = "profileName" if compact else "section" if len(name) > 24 else "title"
-    title = label(prefix + wrap_name(name), role)
-    title.setAccessibleName(prefix + name)
-    title.setObjectName("profileTitle")
-    block.addWidget(title)
-    if description:
-        subtitle = label(wrap_name(alias), "alias")
-        subtitle.setAccessibleName(alias)
-        subtitle.setObjectName("profileAlias")
-        block.addWidget(subtitle)
-    return block
 
 
 class ProfileList(QListWidget):
@@ -708,137 +690,6 @@ class ProfilePage(QWidget):
             self.disconnect.setEnabled(not busy or (reading and not self.owner.closing_after_job))
             if self.has_panel:
                 self.update_actions()
-
-
-class InstallProgress(QWidget):
-    phase_changed = Signal(str, str)
-
-    def __init__(self, alias, host, journal, *, description=None, app_ids=applications.DEFAULT_APPS, adding=False,
-                 request=None, on_retry=None, on_back=None):
-        super().__init__()
-        self.request = request
-        self.attempt = 0
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        self.name = description or alias
-        self.phases = install_phases(app_ids, adding=adding)
-        self.restoring = bool(request and request.recovery)
-        if self.restoring:
-            self.phases["import"] = (12, "Восстановление данных VPS", "Restoring VPS data")
-            self.phases["access"] = (5, "Проверка восстановленного VPS", "Verifying the recovered VPS")
-        self.phase = next(iter(self.phases))
-        self.steps_left = len(self.phases)
-        heading = profile_heading(alias, description)
-        self.title = heading.itemAt(0).widget()
-        layout.addLayout(heading)
-        details = QHBoxLayout()
-        self.address = label(host, "muted")
-        self.remaining = label("", "muted")
-        details.addWidget(self.address)
-        details.addStretch()
-        details.addWidget(self.remaining)
-        layout.addLayout(details)
-        self.current = label("", "section")
-        self.current.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self.current)
-        meter = QHBoxLayout()
-        self.indicator = QProgressBar()
-        self.indicator.setTextVisible(False)
-        self.indicator.setRange(0, 100)
-        self.indicator.setValue(0)
-        self.percentage = label("")
-        meter.addWidget(self.indicator, 1)
-        meter.addWidget(self.percentage)
-        layout.addLayout(meter)
-        self.history = InstallLog()
-        self.history.setReadOnly(True)
-        self.history.setMaximumBlockCount(500)
-        layout.addWidget(self.history, 1)
-        actions = QHBoxLayout()
-        self._retry = button("", "retryInstallation", on_retry, primary=True)
-        self._retry.hide()
-        actions.addWidget(self._retry)
-        self._back = button("", "retryInstall", on_back)
-        self._back.hide()
-        actions.addWidget(self._back)
-        self.log_button = button("", "openLog", journal)
-        actions.addWidget(self.log_button)
-        actions.addStretch()
-        layout.addLayout(actions)
-        self.phase_changed.connect(self.set_phase, Qt.ConnectionType.QueuedConnection)
-        self.retranslate()
-
-    def retranslate(self):
-        self.title.setText(tr("Установка · {name}", "Installation · {name}").format(name=self.name))
-        self._show_progress()
-        self.indicator.setAccessibleName(tr("Выполнено", "Installation completion"))
-        estimate = tr("Процент рассчитывается по завершённым этапам. Длительность зависит от VPS.",
-                      "The percentage is based on completed stages. The duration depends on the VPS.")
-        self.indicator.setToolTip(estimate)
-        self.percentage.setToolTip(estimate)
-        self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
-        self._retry.setText(tr("Повторить", "Retry") if self.restoring else tr("Повторить установку", "Retry installation"))
-        self._back.setText(tr("Вернуться к параметрам", "Back to settings"))
-        self.log_button.setText(tr("Журнал установки", "Installation log"))
-
-    def append(self, text):
-        self.history.appendPlainText(text)
-
-    def _show_progress(self):
-        title = (tr("Ожидание освобождения блокировки APT", "Waiting for the APT lock") if self.phase == "apt_wait"
-                 else tr(*self.phases[self.phase][1:]))
-        if not self.steps_left:
-            title = tr("Установка завершена", "Installation complete")
-        elif not self._back.isHidden():
-            title = tr("Установка прервана · {}", "Installation interrupted · {}").format(title)
-        self.current.setText(title)
-        self.percentage.setText(f"{self.indicator.value()}%")
-        self.remaining.setText(tr("Осталось шагов: {}", "Steps remaining: {}").format(self.steps_left))
-
-    @Slot(str, str)
-    def set_phase(self, phase, checkpoint):
-        if not self.steps_left or not self._back.isHidden() or (phase not in self.phases and phase != "apt_wait"):
-            return
-        self.phase = phase
-        percent, remaining = install_progress(checkpoint, self.phases)
-        if percent > self.indicator.value():
-            self.indicator.setValue(percent)
-            self.steps_left = remaining
-        self._show_progress()
-
-    def begin(self):
-        self.attempt += 1
-        attempt = self.attempt
-        self._retry.hide()
-        self._back.hide()
-        self.history.clear()
-        self.phase = next(iter(self.phases))
-        self.steps_left = len(self.phases)
-        self.indicator.setValue(0)
-        self._show_progress()
-
-        def phase_changed(phase, checkpoint):
-            if self.attempt == attempt and self.request is not None:
-                self.phase_changed.emit(phase, checkpoint)
-
-        return phase_changed
-
-    def complete(self):
-        self.request = None
-        self.steps_left = 0
-        self.indicator.setValue(100)
-        self._show_progress()
-
-    def interrupt(self, error):
-        self.history.appendPlainText(str(error))
-        self._retry.setVisible(self.request is not None)
-        self._back.show()
-        self._show_progress()
-
-    def set_busy(self, busy):
-        self._retry.setEnabled(not busy and self.request is not None and not self._retry.isHidden())
-        self._back.setEnabled(not busy)
 
 
 class MainWindow(QMainWindow):
@@ -1972,6 +1823,7 @@ class MainWindow(QMainWindow):
         if self.health_dialog:
             self.health_dialog.reject()
         if isinstance(self.page, InstallProgress):
+            self.page.decide(False)
             self.page.request = None
             self.page.set_busy(True)
         if self.busy:

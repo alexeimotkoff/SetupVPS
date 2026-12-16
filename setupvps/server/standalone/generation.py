@@ -36,6 +36,13 @@ SCHEMAS = {
 }
 
 
+def fresh_settings(rows):
+    # records.adapt requires the same target-owned settings on both sides.
+    keys = [row["key"] for row in rows["settings"]]
+    return (all(isinstance(key, str) for key in keys) and len(keys) == len(set(keys))
+            and set(records.LOCAL_SETTINGS) <= set(keys))
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 

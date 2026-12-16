@@ -96,10 +96,12 @@ def contract(stack, panel):
     postgres = stack.database()
     if stack.version in ("3.11.0", "3.12.0"):
         from setupvps.server.standalone import records
-        from setupvps.server.standalone.generation import SCHEMAS, digest
+        from setupvps.server.standalone.generation import SCHEMAS, digest, fresh_settings
 
-        schema = records.layout(postgres["container"])
-        check(digest(records.encode(schema)) == SCHEMAS[stack.version], "Unexpected recovery schema")
+        provision.ProvisionHost(provision_3xui, stack.version).configure_panel(panel, 2053, "/test/")
+        data = records.snapshot(postgres["container"])
+        check(digest(records.encode(data["schema"])) == SCHEMAS[stack.version], "Unexpected recovery schema")
+        check(fresh_settings(data["rows"]), "Unexpected fresh panel settings")
     generation = pins.generation()
     check(stack.settings({"panel": 2053}).strip("/") == "test", "Unexpected panel settings")
     check(vps_client.inventory(panel) == ([], []), "Unexpected initial inventory")

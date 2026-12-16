@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from setupvps.desktop.ui import MainWindow, ProfilePage
@@ -24,7 +23,8 @@ def desktop(vm):
     def wait():
         deadline = time.monotonic() + 2400
         while window.busy and time.monotonic() < deadline:
-            QTest.qWait(40)
+            QApplication.processEvents()
+            time.sleep(0.03)
         app.processEvents()
         vm.require(not window.busy, "desktop deadline")
 
@@ -60,10 +60,18 @@ def fresh(vm, distro, port, shared):
         form.initial_port.setValue(port)
         form.auth.setCurrentIndex(form.auth.findData("key"))
         form.key_path.setText(str(vm.HOME / "provider"))
-        click(form, "nextStep")
-        vm.require(vm.HOST in form.review.text() and "3x-ui" in form.review.text(), "target plan")
+        form.next.click()
+        deadline = time.monotonic() + 1200
+        while window.busy and time.monotonic() < deadline:
+            confirm = window.page.findChild(QPushButton, "confirmRecovery")
+            if confirm and confirm.isVisible():
+                break
+            QApplication.processEvents()
+            time.sleep(0.03)
+        vm.require(window.busy and vm.HOST in window.page.address.text() and "3x-ui" in window.page.plan.text(),
+                   "target plan after preflight")
         vm.report("Clean OS, empty keyring and profile list. Starting recovery through the setup wizard")
-        result = click(form, "startInstall")
+        result = click(window.page, "confirmRecovery")
         vm.require(isinstance(window.page, ProfilePage) and result and result.observed and
                    result.observed["actions"] == ["undo", "keep"], "wizard completion and decisions")
         result.reject()

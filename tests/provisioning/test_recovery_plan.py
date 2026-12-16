@@ -22,7 +22,9 @@ class RecoveryPlanTests(unittest.TestCase):
     def test_recovery_checks_all_publications_and_preserves_provider_port(self):
         with patch.object(host, "docker_reserved_ports", return_value=set()), \
                 socket.socket(type=socket.SOCK_DGRAM) as busy:
-            busy.bind(("127.0.0.1", 0))
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                busy.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            busy.bind(("0.0.0.0", 0))
             port = busy.getsockname()[1]
             plan = dict(ports=[[port, "udp"]], avoid=[port])
             with self.assertRaisesRegex(ValueError, str(port)):

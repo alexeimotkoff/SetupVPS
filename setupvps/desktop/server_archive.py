@@ -79,12 +79,18 @@ def decode(raw, password):
         if (magic, version, log_n, r, p) != (MAGIC, 1, *archive.COST):
             raise ValueError
         payload = archive._cipher(password, salt).decrypt(nonce, raw[HEADER.size:], raw[:HEADER.size])
-        meta, _, db, managed = generation.unpack(payload)
+        try:
+            meta, _, db, managed = generation.unpack(payload)
+        except ValueError as exc:
+            raise failure(str(exc) if str(exc) in ("account", "nodes", "files", "schema", "version", "pending")
+                          else "invalid") from None
         summary = dict(source=meta["source"], username=meta["username"], created=meta["created"],
                        roles=meta["roles"], versions=meta["versions"], apps=meta["apps"], archive=generation.digest(payload),
                        ports=sorted(managed), clients=len(db["rows"]["clients"]) if db else 0,
                        inbounds=len(db["rows"]["inbounds"]) if db else 0, digest=generation.digest(raw))
         return payload, summary
+    except BackupError:
+        raise
     except (ValueError, KeyError, TypeError, RecursionError, AttributeError, IndexError, OverflowError, InvalidTag):
         raise failure("invalid") from None
 
@@ -227,13 +233,19 @@ def deployment(payload):
     version = versions["3x-ui"]
     if version not in generation.SCHEMAS or versions["xray"] != provision.ProvisionHost(provision_3xui, version).XRAY_VERSION:
         raise failure("version")
-    if generation.digest(records.encode(db["schema"])) != generation.SCHEMAS[version]:
+    if versions.get("speedtest", provision.SPEEDTEST_PACKAGE_VERSION) != provision.SPEEDTEST_PACKAGE_VERSION:
+        raise failure("version")
+    rows = db["rows"]
+    if (generation.digest(records.encode(db["schema"])) != generation.SCHEMAS[version]
+            or not generation.fresh_settings(rows)):
         raise failure("schema")
+    if sum(row["username"] == meta["username"] for row in rows["users"]) != 1:
+        raise failure("account")
     try:
         profiles.validate_username(meta["username"])
     except ValueError:
         raise failure("account") from None
-    template = installer.recovery_template(version, server.read_assets(["compose.yaml"])["compose.yaml"])
+    template = server.recovery_template(version, server.read_assets(["compose.yaml"])["compose.yaml"])
     try:
         server_data.compose_block(files, meta, {"compose.yaml": template.encode()}, meta["roles"], managed)
     except ValueError:
@@ -242,6 +254,16 @@ def deployment(payload):
     avoid.extend(number for number, _ in managed)
     if any(type(p) is not int or not 1 <= p <= 65535 or p == provision.SUBSCRIPTION_PORT for p in avoid):
         raise failure("port")
+    settings = {row["key"]: row["value"] for row in rows["settings"]}
+    enabled = str(settings.get("subEnable", "true")).lower()
+    if enabled not in ("0", "false", "f"):
+        try:
+            subscription = int(settings.get("subPort", provision.SUBSCRIPTION_PORT))
+        except (ValueError, TypeError, OverflowError):
+            raise failure("port") from None
+        if enabled not in ("1", "true", "t") or not 1 <= subscription <= 65535 or subscription in avoid:
+            raise failure("port")
+        avoid.append(subscription)
     # Only checked numeric port data and a release selector cross the bootstrap boundary.
     return dict(version=version, ports=sorted(managed), avoid=sorted(set(avoid)))
 
@@ -287,16 +309,29 @@ class Recovery:
             if (state["host"] != profile["host"] or state.get("server_recovery", {}).get("digest") != info["digest"]
                     or state["installation"] == info["source"]):
                 raise failure("changed")
+
+        def phase_changed(phase, checkpoint):
+            approved = on_phase(phase, checkpoint)
+            if phase == "confirm" and approved and read(self.path, self.password)[1]["digest"] != info["digest"]:
+                raise failure("changed")
+            return approved
+
         if not state or not state.get("verified"):
             settings = dict(profile, server_recovery=marker, recovery_plan=plan)
-            installed = backend.install(settings, progress, on_phase=on_phase, guard=request.guard)
+            installed = backend.install(settings, progress, on_phase=phase_changed, guard=request.guard)
             profile.update(resume=True, expected_installation=installed["installation"])
             profile.pop("bootstrap_password", None)
             profile.pop("bootstrap_key_passphrase", None)
             request.files.clear()
             state = backend.profile(alias, expected_installation=installed["installation"])
         if (not state["verified"] or state["installation"] == info["source"]
-                or state["app_status"] != info["apps"] or state["username"] != info["username"]):
+                or state["username"] != info["username"] or state["server_recovery"]["archive"] != info["archive"]):
+            raise failure("changed")
+        if (info["apps"].get("speedtest") == "verified" and
+                state["app_status"].get("speedtest") in ("pending", "failed")):
+            backend.add_applications(state, [applications.SPEEDTEST_APP], {}, progress, on_phase=on_phase)
+            state = backend.profile(alias, expected_installation=state["installation"])
+        if state["app_status"] != info["apps"]:
             raise failure("version")
 
         def operation(action, preview=None):
@@ -309,7 +344,11 @@ class Recovery:
             if saved["phase"] == "verify":
                 raise failure("changed")
             preview = operation("plan")
-            if preview["digest"] != info["digest"] or saved.get("target", preview["token"]) != preview["token"]:
+            if preview["digest"] != info["digest"]:
+                raise failure("changed")
+            # A reboot changes the database start time. A new plan must still pass
+            # fresh-target checks and have explicit consent before any import.
+            if saved.get("target", preview["token"]) != preview["token"] and not phase_changed("confirm", "import"):
                 raise failure("changed")
             state = checkpoint(backend, state, phase="import", target=preview["token"])
             operation("apply", preview)

@@ -41,6 +41,7 @@ IMAGE = "setup-vps/3x-ui:" + VERSION
 COMMIT = "0ed4e0355cf1fe94a396d60cb637745a2ded28ec"
 XRAY_VERSION = "26.11.9"
 SUBSCRIPTION_PORT = 2096
+SPEEDTEST_PACKAGE_VERSION = "1.2.0.84-1.ea6b6773cf"
 APT_DAILY_WAIT = "Ожидание фонового обновления APT"
 APT_DAILY_READY = "Блокировка фонового обновления APT освобождена."
 APT_DAILY_WAIT_EN = "Waiting for the background APT update"
@@ -974,8 +975,6 @@ def probe_port(port, kind):
                 try:
                     v6.bind(("::", port))
                 except OSError as e:
-                    import errno
-
                     if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
                         raise
 
@@ -1750,7 +1749,7 @@ for archive in sys.stdin:
 def speedtest_package(arch):
     if arch not in SPEEDTEST_HASH:
         raise ValueError(tr("Нет пакета Ookla Speedtest для {}.", "No Ookla Speedtest package for {}.").format(arch))
-    filename = f"speedtest_1.2.0.84-1.ea6b6773cf_{arch}.deb"
+    filename = f"speedtest_{SPEEDTEST_PACKAGE_VERSION}_{arch}.deb"
     cache = DATA / filename
     limit = 4 * 1024 * 1024 + 1
     if cache.is_file():
@@ -3959,6 +3958,10 @@ def deploy(req):
                 else:
                     handler.preflight_sources()
             if recovery:
+                check_recovery_ports(recovery, initial)
+                event(recovery_ready=True)
+                if sys.stdin.buffer.readline().strip() != b"RECOVERY OK":
+                    raise RuntimeError(tr("Восстановление не подтверждено.", "Recovery was not confirmed."))
                 check_recovery_ports(recovery, initial)
         if not prepare_ssh(req, ports, provider_accounts):
             return

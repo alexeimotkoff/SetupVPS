@@ -250,6 +250,9 @@ def resolve(request):
     else:
         check(phase in (*PHASES, "rollback"), "changed")
         check(restore.oid in (restore.oid_for("xui"), restore.oid_for(restore.old)), "changed")
+        # A crash can leave ACTIVE between final verification and publishing PREVIOUS.
+        if phase == "verified":
+            phase = "verify"
     token = gen.digest(raw)
     if action == "status":
         return records.encode(dict(actions=actions, token=token, archive=checkpoint["archive"], phase=phase))

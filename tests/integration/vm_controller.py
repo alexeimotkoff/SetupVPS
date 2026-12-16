@@ -556,6 +556,16 @@ def smoke(distro, port, scenario):
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
                            bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
+    if scenario == "fresh" and os.environ.get("SETUPVPS_TEST_INSTALLED") == "1":
+        from . import installed_wizard, server_drill
+
+        vm = sys.modules[__name__]
+        shared = Path(os.environ["SETUPVPS_DRILL"])
+        original = installed_wizard.recover(vm, shared, distro, port)
+        verify(profiles.read_state(STATE), original, host_key, boot, selected)
+        verify_health(selected)
+        return server_drill.drill(vm, scenario, shared)
+
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
     interrupt = scenario == "ssh"
@@ -686,7 +696,9 @@ if __name__ == "__main__":
                          "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service",
                          "429", "toomanyrequests", "network is unreachable", "connection reset", "unexpected EOF",
                          "failed to fetch", "failed to solve", "no space left", "npm error", "proxy.golang.org",
-                         "registry-1.docker.io", "out of memory", "exit code: 137", "Docker Compose"):
+                         "registry-1.docker.io", "auth.docker.io", "failed to authorize", "failed to resolve source metadata",
+                         "failed to fetch anonymous token", "unexpected status", "unauthorized", "denied", "forbidden",
+                         "docker.io/library/", "no such host", "x509", "out of memory", "exit code: 137", "Docker Compose"):
                 if hint.lower() in diagnostic.lower():
                     report("Diagnostic category " + hint)
             for frame in traceback.extract_tb(error.__traceback__)[-5:]:

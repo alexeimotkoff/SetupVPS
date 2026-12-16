@@ -174,7 +174,8 @@ def endpoint_hint():
 def summary(info):
     versions = ", ".join(f"{key} {value}" for key, value in info["versions"].items())
     text = tr("Источник · {}", "Source · {}").format(wrap_name(info["source"]))
-    created = (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=info["created"])).strftime("%Y-%m-%d %H:%M UTC")
+    stamp = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=info["created"])
+    created = stamp.strftime("%Y-%m-%d %H:%M UTC")
     text += f"\n{created} · {info['username']} · SSH {info['roles']['ssh']}"
     text += "\n" + (versions or tr("Только SSH", "SSH only"))
     if info["apps"].get("speedtest") == "failed":
@@ -299,9 +300,15 @@ class InstallForm(QWidget):
             self.provider.setRowVisible(self.alias, False)
             self.provider.setRowVisible(self.description, False)
             first.insertWidget(0, label(summary(recovery.info), "hint"))
-            self.review = label("")
-            self.steps.addWidget(self.review)
-            self.start.setText(tr("Установить и восстановить", "Install and restore"))
+            if self.cutover:
+                self.next.setText(tr("Продолжить восстановление", "Resume restore"))
+            else:
+                self.next.setText(tr("Проверить VPS", "Check VPS"))
+                first.insertWidget(1, label(tr(
+                    "Только для чистого VPS. Сверьте адрес у провайдера. Проверка закрепит ключ сервера, "
+                    "сохранит профиль и подготовит пакеты. Перед сменой доступа потребуется подтверждение.",
+                    "Clean VPS only. Verify the provider address. Setup pins the host key, saves a profile and "
+                    "prepares packages. Confirm the plan before access changes."), "muted"))
             self.set_step(0)
             return
 
@@ -411,22 +418,9 @@ class InstallForm(QWidget):
         self.message.hide()
         self.steps.setCurrentIndex(index)
         if self.recovery:
-            self.back.setVisible(index > 0)
-            self.next.setVisible(index == 0)
-            self.start.setVisible(index == 1)
-            self.caption.setText(tr("Доступ к целевому VPS", "Target VPS access") if not index else
-                                 tr("Подтвердите план восстановления", "Confirm the recovery plan"))
-            if index:
-                self.review.setText(self.alias.text() + " · " + self.host.text().strip() + "\n\n" +
-                    summary(self.recovery.info) + "\n\n" + tr(
-                    "Только для чистого VPS. Мастер проверит сервер, настроит новый SSH-ключ и профиль, "
-                    "сменит пароли, перезагрузит VPS и установит указанные приложения. Затем заменит базу, "
-                    "файлы и порты VPN. Во время восстановления VPN недоступен. "
-                    "Ключ сервера закрепляется при первом входе. Проверьте адрес у провайдера. ",
-                    "Clean VPS only. Setup checks the server, creates a new SSH key and profile, changes passwords, "
-                    "reboots and installs the listed apps. It then replaces the database, files and VPN ports. "
-                    "VPN will be offline. Setup pins the host key on first login. Verify the provider address. ")
-                    + endpoint_hint())
+            self.back.hide()
+            self.start.hide()
+            self.caption.setText(tr("Доступ к целевому VPS", "Target VPS access"))
             return
         self.caption.setText((tr("Шаг 1 из 3 · Подключение к VPS", "Step 1 of 3 · Connect to the VPS"),
                               tr("Шаг 2 из 3 · Учётная запись", "Step 2 of 3 · Account"),
@@ -457,7 +451,7 @@ class InstallForm(QWidget):
         field.setFocus()
 
     def advance(self):
-        if self.steps.currentIndex() == 1:
+        if not self.recovery and self.steps.currentIndex() == 1:
             name = self.username.text().strip()
             try:
                 validate_username(name)
@@ -513,7 +507,7 @@ class InstallForm(QWidget):
             if any(port == self.initial_port.value() for port, _ in self.recovery.info["ports"]):
                 return self.invalid(self.initial_port, tr("Этот SSH-порт нужен для VPN. Проверьте настройки провайдера.",
                                                           "VPN uses this SSH port. Check the provider settings."))
-            self.set_step(1)
+            self.submit()
             return
         self.set_step(1)
         self.username.setFocus()

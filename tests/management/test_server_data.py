@@ -23,7 +23,9 @@ APPS = {"3x-ui": "verified"}
 def database():
     rows = {
         "users": [{"username": "operator", "password": "private-fixture"}],
-        "settings": [{"key": "webPort", "value": "22002"}],
+        "settings": [{"key": k, "value": v} for k, v in (
+            ("webPort", "22002"), ("webBasePath", "/test/"), ("webListen", "0.0.0.0"),
+            ("webDomain", "127.0.0.1"), ("secret", "private-fixture"))],
         "clients": [{"id": 7, "email": "private-client"}],
         "inbounds": [{"id": 5, "port": 443}],
         "client_inbounds": [{"inbound_id": 5, "client_id": 7}],
@@ -67,6 +69,21 @@ class ServerArchiveTests(unittest.TestCase):
             with self.assertRaises(archive.BackupError) as error:
                 archive.operate(None, None, "fresh", self.path, self.password, "", None, lambda _: None)
             self.assertEqual(str(error.exception), str(archive.failure(reason)))
+
+    def test_panel_identity_is_target_local_even_if_only_one_panel_has_generated_it(self):
+        for source_has, target_has in ((False, True), (True, False), (True, True)):
+            source, target = database(), database()
+            for data, exists, value in ((source, source_has, "source"), (target, target_has, "target")):
+                data["counters"]["settings_id_seq"] = [20, True]
+                for i, row in enumerate(data["rows"]["settings"]):
+                    row["id"] = i + 1
+                if exists:
+                    data["rows"]["settings"].append({"key": "panelGuid", "id": 6, "value": value})
+            records.adapt(source, target, "operator")
+            values = [r["value"] for r in source["rows"]["settings"] if r["key"] == "panelGuid"]
+            self.assertEqual(values, ["target"] if target_has else [])
+            if target_has and not source_has:
+                self.assertEqual(source["counters"]["settings_id_seq"], [21, True])
 
     def test_roundtrip_integrity_wrong_key_and_incomplete_transfer(self):
         raw = payload()
@@ -202,6 +219,62 @@ class ServerDialogTests(DesktopUiCase):
         self.button(dialog, "openProfileBackup")
         self.assertEqual(self.window.active_file_dialog.file.text(), "test.setupvps")
         self.assertFalse(self.backend.network)
+
+    def test_clean_wizard_uses_archive_and_waits_for_permission_after_preflight(self):
+        from PySide6.QtWidgets import QPushButton
+
+        def install(settings, progress, *, on_phase, guard):
+            self.derived = settings
+            self.confirmed = on_phase("confirm", "preflight")
+            raise ConnectionError("controlled stop")
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.backend, "install", install):
+            path = Path(folder) / "before.svbackup"
+            key = profiles.password()
+            archive.save(path, key, payload())
+            schema = gen.digest(records.encode(database()["schema"]))
+            self.button(self.window, "newVps")
+            self.button(self.window.page, "restoreFresh")
+            dialog = self.window.active_file_dialog
+            dialog.file.setText(str(path))
+            dialog.password.setText(key)
+            with patch.dict(gen.SCHEMAS, {"3.12.0": schema}):
+                dialog.submit.click()
+                self.until(lambda: not self.window.busy)
+                form = self.window.page
+                form.host.setText("203.0.113.47")
+                form.initial_port.setValue(2222)
+                form.password.setText("synthetic-login")
+                self.button(form, "nextStep")
+                page = self.window.page
+                confirm = page.findChild(QPushButton, "confirmRecovery")
+                self.assertIsNotNone(confirm)
+                try:
+                    self.until(confirm.isVisible)
+                    self.assertTrue(self.window.busy)
+                    self.assertIn("203.0.113.47", page.address.text())
+                    self.assertIn("3.12.0", page.plan.text())
+                    self.assertFalse(hasattr(self, "confirmed"))
+                    self.assertNotIn(key, repr(self.derived))
+                    self.assertEqual(self.derived["username"], "operator")
+                    self.assertEqual(self.derived["apps"], ["3x-ui"])
+                    self.assertEqual(self.derived["vpn_port"], 443)
+                    self.assertEqual(self.derived["initial_port"], 2222)
+                    confirm.click()
+                    self.until(lambda: not self.window.busy)
+                    self.assertTrue(self.confirmed)
+                    self.assertFalse(confirm.isVisible())
+                    self.button(page, "retryInstallation")
+                    self.until(confirm.isVisible)
+                    self.button(page, "cancelRecovery")
+                    self.until(lambda: not self.window.busy)
+                    self.assertFalse(self.confirmed)
+                    self.button(page, "retryInstall")
+                    self.until(lambda: not self.window.busy)
+                    self.assertIsNotNone(self.window.page.recovery)
+                finally:
+                    if self.window.busy:
+                        self.window.close()
 
     def test_partial_generation_never_offers_acceptance(self):
         from PySide6.QtWidgets import QPushButton
@@ -437,6 +510,15 @@ class RecoveryFailures(unittest.TestCase):
         self.call("keep", current["token"])
         self.assertEqual(records.decode(self.call("status")), {})
 
+    def test_interruption_before_publishing_verified_generation_cannot_finish_the_wizard(self):
+        self.call("apply", self.call("plan").decode())
+        self.previous.replace(self.active)
+        status = records.decode(self.call("status"))
+        self.assertEqual(status["actions"], ["undo"])
+        self.assertNotEqual(status["phase"], "verified")
+        self.call("undo", status["token"])
+        self.unchanged()
+
     def test_successful_generation_retained_until_undo_or_keep(self):
         for choice in ("undo", "keep"):
             self.assertEqual(self.call("apply", self.call("plan").decode()), b"verified")
@@ -466,6 +548,22 @@ class RecoveryFailures(unittest.TestCase):
         self.unchanged()
         with self.assertRaisesRegex(ValueError, "files"):
             gen.filename("db/system_metrics.gob")
+
+    def test_another_payload_or_missing_rollback_cannot_replace_the_target(self):
+        token = self.call("plan").decode()
+        self.raw = gen.manifest(ID, "operator", APPS, VERSIONS, ROLES, {**files(), "db/new": b"changed"})
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.call("apply", token)
+        self.unchanged()
+        self.call("apply", self.call("plan").decode())
+        current = records.decode(self.call("status"))
+        previous = next(self.root.glob(".restore-*/prior-db"))
+        previous.rename(previous.with_name("missing"))
+        for action in ("status", "undo", "keep"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.call(action, current["token"])
+        self.assertTrue(self.started)
+        self.assertEqual(self.catalog["xui"], "2")
 
     def test_settings_and_certificate_changes_invalidate_preview(self):
         for name in ("db/settings", "cert/site.crt"):
