@@ -374,6 +374,23 @@ class ApplicationsTests(unittest.TestCase):
         for forward in (b"LocalForward 31700 127.0.0.1:8000", b"LocalForward 26700 127.0.0.1:26200"):
             self.assertEqual(config.read_bytes().count(forward), 1)
 
+    def test_only_initial_guest_os_read_reconnects_once_within_boot_budget(self):
+        from tests.integration import vm_controller as vm
+
+        reset = ConnectionResetError()
+        for replies in ([reset, "ubuntu 24.04"], [reset, reset], [TimeoutError()]):
+            with self.subTest(attempts=len(replies)), patch.object(vm, "console", side_effect=replies) as probe, \
+                    patch.object(vm, "report"), patch.object(vm.time, "monotonic", side_effect=[10, 23]):
+                if isinstance(replies[-1], Exception):
+                    with self.assertRaises(type(replies[-1])):
+                        vm.guest_release()
+                else:
+                    self.assertEqual(vm.guest_release(), "ubuntu 24.04")
+                self.assertEqual(probe.call_count, len(replies))
+                for call, timeout in zip(probe.call_args_list, (480, 467)):
+                    self.assertIn("/etc/os-release", call.args[0])
+                    self.assertEqual(call.kwargs, dict(booting=True, timeout=timeout))
+
     def test_guest_reboot_allows_only_a_reassigned_loopback_containerd_port(self):
         from tests.integration.vm_controller import containerd_port_changed
 
