@@ -16,6 +16,7 @@ else:
 EXCLUDED = {"client_change_logs", "inbound_client_ips", "node_client_ips",
             "xray_traffic_receipts", "tuic_traffic_receipts"}
 REQUIRED = {"users", "clients", "client_inbounds", "inbounds", "settings"}
+LOCAL_SETTINGS = ("webPort", "webBasePath", "webListen", "webDomain", "secret")
 LIMIT = 48 * 1024 * 1024
 
 
@@ -114,12 +115,30 @@ def adapt(data, target, username):
         return matches[0]
 
     admin(rows["users"])["password"] = admin(local["users"])["password"]
-    for key in ("webPort", "webBasePath", "webListen", "webDomain", "secret", "panelGuid"):
+    for key in LOCAL_SETTINGS:
         original = [row for row in rows["settings"] if row["key"] == key]
         current = [row for row in local["settings"] if row["key"] == key]
         check(len(original) == len(current) <= 1, "schema")
         if original:
             original[0]["value"] = current[0]["value"]
+
+    # Some releases create the panel GUID lazily. Never carry the source's identity
+    # onto a new machine or discard an identity that already exists on the target.
+    settings = rows["settings"]
+    source_guid = [row for row in settings if row["key"] == "panelGuid"]
+    target_guid = [row for row in local["settings"] if row["key"] == "panelGuid"]
+    check(len(source_guid) <= 1 and len(target_guid) <= 1, "schema")
+    if source_guid and not target_guid:
+        settings.remove(source_guid[0])
+    elif source_guid:
+        source_guid[0]["value"] = target_guid[0]["value"]
+    elif target_guid:
+        counter = data["counters"]["settings_id_seq"]
+        ident = max(counter[0], max(row["id"] for row in settings)) + 1
+        counter[:] = [ident, True]
+        settings.append(dict(target_guid[0], id=ident))
+        # The snapshot query orders this table by the text of its JSONB rows, starting with id.
+        settings.sort(key=lambda row: str(row["id"]))
 
 
 def populate(container, database, data):

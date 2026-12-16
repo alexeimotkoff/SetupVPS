@@ -350,6 +350,8 @@ def _snapshot(sshdir, selected, include, phrase):
         profiles.plain_path(path)
         state = profiles.read_state(path, allow_pending=True, expected_installation=selected["installation"])
         require(dict(state, alias=path.stem) == selected and not profiles.backup_directory(store, alias, state).exists())
+        # Recovery is bound to this workstation's operation, never to a portable profile.
+        state.pop("server_recovery", None)
         desktop = state.get("desktop", {})
         provider = desktop.pop("bootstrap_key", "")
         phrase = phrase or desktop.get("key_passphrase", "")

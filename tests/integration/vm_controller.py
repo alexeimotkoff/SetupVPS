@@ -22,7 +22,8 @@ from setupvps.log import RunLog
 
 HOME = Path.home()
 SSH = HOME / ".ssh"
-STATE = SSH / "vps-setup/guest.state"
+ALIAS = "vps-127-0-0-1" if sys.argv[-1:] == ["fresh"] else "guest"
+STATE = SSH / "vps-setup" / (ALIAS + ".state")
 HOST = "127.0.0.1"
 PENDING = "/var/lib/setup-vps/access-rollback/pending.json"
 BOOT = "/proc/sys/kernel/random/boot_id"
@@ -106,7 +107,7 @@ def login(*args):
 
 
 def identity(state):
-    key = SSH / profiles.identity_relative("guest", state)
+    key = SSH / profiles.identity_relative(ALIAS, state)
     return (state["installation"], state["username"], state["root"], state["user_password"], state["key"],
             state["ports"], key.read_bytes(), key.with_name("known_hosts").read_bytes())
 
@@ -117,12 +118,12 @@ def verify(state, original, host_key, boot, selected):
     mode("After reboot")
     require(console(f"cat {HOST_KEY}").split()[:2] == host_key.split()[:2], "guest host key")
     require(console(f"{FIREWALL} && test ! -e {PENDING} && echo OK") == "OK", "persistent firewall")
-    effective = openssh.ssh_config("guest")
+    effective = openssh.ssh_config(ALIAS)
     panel = "3x-ui" in selected
     require(len(effective.get("localforward", [])) == int(panel) and not effective.get("remoteforward")
             and not effective.get("dynamicforward"), "only requested forwards")
     require(effective.get("stricthostkeychecking") in (["true"], ["yes"]), "strict alias")
-    require(login("guest", f"id -un && cat /etc/setup-vps-install-id {BOOT}") ==
+    require(login(ALIAS, f"id -un && cat /etc/setup-vps-install-id {BOOT}") ==
             [state["username"], state["installation"], state["os_update_boot"]], "fresh alias login")
     require(UUID(state["os_update_boot"]) != boot, "changed boot ID")
     report("Fresh alias login after reboot passed with the same installation and host key, changed boot ID")
@@ -149,7 +150,7 @@ def verify_health(selected):
     require(len(before.splitlines()) == (9 if panel else 5), "state before health checks")
     backend = DesktopBackend()
     try:
-        profile = backend.profile("guest")
+        profile = backend.profile(ALIAS)
         for _ in range(2):
             started = time.monotonic()
             data, complete = backend.server_health(profile, threading.Event())
@@ -551,9 +552,20 @@ def smoke(distro, port, scenario):
     selected = list(applications.parse_app_ids({
         "ssh": "none", "speedtest": "speedtest", "retry": "none", "both": "speedtest,3x-ui",
         "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest", "source": "3x-ui", "target": "3x-ui",
+        "original": "3x-ui", "fresh": "3x-ui",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
                            bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
+    if scenario == "fresh" and os.environ.get("SETUPVPS_TEST_INSTALLED") == "1":
+        from . import installed_wizard, server_drill
+
+        vm = sys.modules[__name__]
+        shared = Path(os.environ["SETUPVPS_DRILL"])
+        original = installed_wizard.recover(vm, shared, distro, port)
+        verify(profiles.read_state(STATE), original, host_key, boot, selected)
+        verify_health(selected)
+        return server_drill.drill(vm, scenario, shared)
+
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
     interrupt = scenario == "ssh"
@@ -605,12 +617,25 @@ def smoke(distro, port, scenario):
             report("Installer phase " + name)
 
     def attempt():
+        if scenario == "fresh":
+            from .wizard_drill import fresh
+            step = RunLog.step
+
+            def observe(log, message, **kwargs):
+                if kwargs.get("phase"):
+                    phase(kwargs["phase"], None)
+                return step(log, message, **kwargs)
+
+            with patch.object(RunLog, "step", observe):
+                return fresh(sys.modules[__name__], distro, port, Path(os.environ["SETUPVPS_DRILL"]))
         if desktop:
             return request.run(backend, lambda _: None, phase)
         with RunLog(HOME, "guest", on_phase=phase) as log:
             return installer.install(args, log)
 
-    with patch.object(openssh, "public_key", prepare_key), patch.object(openssh, "check_key", check):
+    # A new desktop must create its own key and record the provider pin.
+    generate = public_key if scenario == "fresh" else prepare_key
+    with patch.object(openssh, "public_key", generate), patch.object(openssh, "check_key", check):
         if interrupt:
             try:
                 attempt()
@@ -637,7 +662,7 @@ def smoke(distro, port, scenario):
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
     verify_health(selected)
-    if scenario in ("source", "target"):
+    if scenario in ("source", "target", "original", "fresh"):
         from .server_drill import drill
         return drill(sys.modules[__name__], scenario, Path(os.environ["SETUPVPS_DRILL"]))
     if scenario in ("ssh", "speedtest"):
@@ -660,18 +685,33 @@ if __name__ == "__main__":
             report("Failed with " + type(error).__name__)
             # RunLog writes under the isolated controller home. Emit only known categories and locations.
             diagnostic = str(error)
-            for path in HOME.glob("logs/guest-*.log"):
+            for path in [*HOME.glob("logs/guest-*.log"), *STATE.parent.glob("logs/*.install.log")]:
                 lines = path.read_text(errors="replace").splitlines()
                 for line in lines:
                     location = re.search(r"\] (provision(?:_3xui)?\.py):(\d{1,5}) ", line)
                     if location:
                         report(f"Guest {location[1]} line {location[2]}")
-                diagnostic += "\n" + "\n".join(lines[-50:])
+                diagnostic += "\n" + "\n".join(lines[-80:])
+                # Identify a failing upstream build step without printing shell commands or output.
+                for line in lines:
+                    if "failed to solve:" in line.lower():
+                        for step in ("apk ", "npm ci", "npm run", "go build", "DockerInit.sh", "COPY ", "exporting"):
+                            if step in line:
+                                report("Build step " + step.strip())
+                        code = re.search(r"exit code: (\d{1,3})\b", line)
+                        if code:
+                            report("Build step exit " + code[1])
             for hint in ("APT", "certificate", "resolve", "timed out", "403 Forbidden", "host key",
                          "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service",
                          "429", "toomanyrequests", "network is unreachable", "connection reset", "unexpected EOF",
                          "failed to fetch", "failed to solve", "no space left", "npm error", "proxy.golang.org",
-                         "registry-1.docker.io", "out of memory", "exit code: 137", "Docker Compose"):
+                         "registry-1.docker.io", "auth.docker.io", "failed to authorize", "failed to resolve source metadata",
+                         "failed to fetch anonymous token", "unexpected status", "unauthorized", "denied", "forbidden",
+                         "temporary error", "try again later", "unable to select packages", "temporary failure",
+                         "alpinelinux.org", "registry.npmjs.org", "npm ERR!", "ECONNRESET", "EAI_AGAIN", "go: ",
+                         "DockerInit.sh", "curl: (", "failed to resolve reference", "network error", "I/O timeout",
+                         "bad gateway", "service unavailable", "rate limit", "checksum", "failed to copy", "no space",
+                         "docker.io/library/", "no such host", "x509", "out of memory", "exit code: 137", "Docker Compose"):
                 if hint.lower() in diagnostic.lower():
                     report("Diagnostic category " + hint)
             for frame in traceback.extract_tb(error.__traceback__)[-5:]:

@@ -41,6 +41,7 @@ IMAGE = "setup-vps/3x-ui:" + VERSION
 COMMIT = "0ed4e0355cf1fe94a396d60cb637745a2ded28ec"
 XRAY_VERSION = "26.11.9"
 SUBSCRIPTION_PORT = 2096
+SPEEDTEST_PACKAGE_VERSION = "1.2.0.84-1.ea6b6773cf"
 APT_DAILY_WAIT = "Ожидание фонового обновления APT"
 APT_DAILY_READY = "Блокировка фонового обновления APT освобождена."
 APT_DAILY_WAIT_EN = "Waiting for the background APT update"
@@ -943,7 +944,7 @@ def local_docker():
     os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
 
 
-def docker_reserved_ports():
+def docker_reserved_ports(protocol="tcp"):
     local_docker()
     if not shutil.which("docker") or command("systemctl", "is-active", "--quiet", "docker.service",
                                              check=False, quiet=True):
@@ -955,12 +956,45 @@ def docker_reserved_ports():
                        *containers[start:start + 100], capture=True)
         for row in rows.splitlines():
             for key, bindings in (json.loads(row) or {}).items():
-                if key.endswith("/tcp"):
+                if key.endswith("/" + protocol):
                     reserved.update(int(mapping["HostPort"]) for mapping in bindings or [])
     return reserved
 
 
-def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=False, roles=None, save=True):
+def probe_port(port, kind):
+    with socket.socket(socket.AF_INET, kind) as probe:
+        probe.bind(("0.0.0.0", port))
+    if socket.has_ipv6:
+        try:
+            v6 = socket.socket(socket.AF_INET6, kind)
+        except OSError:
+            v6 = None
+        if v6 is not None:
+            with v6:
+                v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                try:
+                    v6.bind(("::", port))
+                except OSError as e:
+                    if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                        raise
+
+
+def check_recovery_ports(plan, initial):
+    # Docker can own a port via NAT without a listening socket.
+    reserved = {proto: docker_reserved_ports(proto) for proto in ("tcp", "udp")}
+    for number, proto in plan["ports"]:
+        if proto not in reserved or type(number) is not int or not 1 <= number <= 65535:
+            raise ValueError(tr("Некорректная публикация VPN.", "Invalid VPN publication."))
+        try:
+            if number == initial or number in reserved[proto]:
+                raise OSError
+            probe_port(number, socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM)
+        except OSError:
+            raise ValueError(tr("На целевом VPS недоступен порт {}/{}.",
+                                "Port {}/{} is unavailable on the target VPS.").format(number, proto)) from None
+
+
+def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=False, roles=None, save=True, avoid=()):
     roles = port_roles(apps) if roles is None else roles
     ports = {}
     if path.exists():
@@ -991,24 +1025,10 @@ def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=Fals
         for port in candidates:
             if not 1 <= port <= 65535 or port == initial or port in ports.values() or port in reserved:
                 continue
+            if not fixed and port in avoid:
+                continue
             try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                    probe.bind(("0.0.0.0", port))
-                if socket.has_ipv6:
-                    try:
-                        v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-                    except OSError:
-                        v6 = None
-                    if v6 is not None:
-                        with v6:
-                            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                            try:
-                                v6.bind(("::", port))
-                            except OSError as e:
-                                import errno
-
-                                if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
-                                    raise
+                probe_port(port, socket.SOCK_STREAM)
             except OSError:
                 continue
             ports[role] = port
@@ -1729,7 +1749,7 @@ for archive in sys.stdin:
 def speedtest_package(arch):
     if arch not in SPEEDTEST_HASH:
         raise ValueError(tr("Нет пакета Ookla Speedtest для {}.", "No Ookla Speedtest package for {}.").format(arch))
-    filename = f"speedtest_1.2.0.84-1.ea6b6773cf_{arch}.deb"
+    filename = f"speedtest_{SPEEDTEST_PACKAGE_VERSION}_{arch}.deb"
     cache = DATA / filename
     limit = 4 * 1024 * 1024 + 1
     if cache.is_file():
@@ -3577,8 +3597,14 @@ def prepare_ssh(req, ports, provider_accounts):
 class ProvisionHost:
     """Expose base services and bind the selected module's stack operations to this host."""
 
-    def __init__(self, module):
+    def __init__(self, module, version=VERSION):
         self.module = module
+        if version != VERSION:
+            if version != module.PREVIOUS_IMAGE.split(":")[1]:
+                raise ValueError(tr("Нет совместимой сборки 3x-ui.", "No compatible 3x-ui build."))
+            self.VERSION, self.TAG = version, "v" + version
+            self.COMMIT, self.IMAGE = module.PREVIOUS_COMMIT, module.PREVIOUS_IMAGE
+            self.XRAY_VERSION = module.PREVIOUS_XRAY
 
     def __getattr__(self, name):
         if name in globals():
@@ -3659,7 +3685,8 @@ def application_plan(req, platform, *, adding=False):
         name = registry.APPLICATIONS[app_id].server_module
         source = req.get("app_modules", {}).get(app_id)
         module = payload_module(name, source)
-        handler = module.Application(ProvisionHost(module), req, *platform)
+        version = req.get("recovery", {}).get("version", VERSION)
+        handler = module.Application(ProvisionHost(module, version), req, *platform)
         handler.dependencies = registry.APPLICATIONS[app_id].dependencies
         if adding and app_id not in saved:
             handler.check_destination()
@@ -3858,6 +3885,11 @@ def deploy(req):
                 "Выбранный логин отличается от сохранённого на VPS",
                 "The selected login differs from the one saved on the VPS",
             ))
+        recovery = req.get("recovery")
+        if recovery and not req.get("resume"):
+            if Path("/etc/setup-vps-install-id").exists() or (DATA / "panel-configured").exists():
+                raise RuntimeError(tr("Для восстановления нужен чистый VPS.", "Recovery requires a clean VPS."))
+            check_recovery_ports(recovery, req["initial_port"])
         if not owner.exists():
             if PROJECT.exists():
                 raise RuntimeError(tr("Обнаружена существующая установка. Используйте чистый VPS",
@@ -3878,7 +3910,10 @@ def deploy(req):
             atomic(login_file, username)
         initial = req["initial_port"]
         record, handlers, roles = application_plan(req, platform)
-        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"), roles=roles, save=False)
+        avoid = set(recovery["avoid"]) if recovery else set()
+        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"), roles=roles, save=False, avoid=avoid)
+        if recovery and avoid.intersection((ports["ssh"], ports.get("panel"))):
+            raise ValueError(tr("Порт VPN занят службой VPS.", "A VPS service occupies a VPN port."))
         atomic(DATA / "applications.json", json.dumps(record))
         atomic(DATA / "ports.json", json.dumps(ports))
         confirm_ports(ports)
@@ -3917,7 +3952,17 @@ def deploy(req):
                         ) + ", ".join(missing))
         if not req.get("resume"):
             for handler in handlers.values():
-                handler.preflight_sources()
+                if recovery and isinstance(handler, Speedtest):
+                    if not speedtest_binary():
+                        speedtest_package(arch)
+                else:
+                    handler.preflight_sources()
+            if recovery:
+                check_recovery_ports(recovery, initial)
+                event(recovery_ready=True)
+                if sys.stdin.buffer.readline().strip() != b"RECOVERY OK":
+                    raise RuntimeError(tr("Восстановление не подтверждено.", "Recovery was not confirmed."))
+                check_recovery_ports(recovery, initial)
         if not prepare_ssh(req, ports, provider_accounts):
             return
         event(phase="firewall", progress=tr(

@@ -510,7 +510,7 @@ class BackupUiTests(ProfileCase):
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QLineEdit, QPushButton, QScrollArea
 
-        for name in ("restoreBackup", "createBackup"):
+        for name in ("restoreBackup", "createBackup", "serverData", "verifyServer"):
             dialog = self.click(name)
             path = "/very-long-directory" * 20 + "/file.setupvps"
             dialog.file.setText(path)

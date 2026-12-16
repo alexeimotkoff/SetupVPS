@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         guest: [debian, debian13, ubuntu]
-        scenario: [ssh, speedtest, retry, both, panel, server]
+        scenario: [ssh, speedtest, retry, both, panel, server, wizard]
         include:
           - guest: debian
             scenario: add-both
@@ -35,6 +35,12 @@ jobs:
           ref: 344601aa26de73047a2a0b69234059f2883ff9af
           path: pre-fix
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.scenario == 'wizard'
+        with:
+          ref: cc15acb0ea14522c8c4d2ae84b79b8024971ba08
+          path: pre-fix
+          persist-credentials: false
       - name: Prepare disposable KVM runner
         run: |
           sudo apt-get update -qq
@@ -43,9 +49,9 @@ jobs:
           test -c /dev/kvm
           mkdir -m700 "$RUNNER_TEMP/guests"
       - name: Prepare the desktop recovery drill
-        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel'
+        if: matrix.scenario == 'ssh' || matrix.scenario == 'panel' || matrix.scenario == 'wizard'
         run: |
-          sudo apt-get install -y --no-install-recommends python3-venv libegl1 libgl1 libxkbcommon0
+          sudo apt-get install -y --no-install-recommends python3-venv libegl1 libgl1 libxkbcommon0 qrencode
           /usr/bin/python3 -m venv "$RUNNER_TEMP/desktop"
           "$RUNNER_TEMP/desktop/bin/python" -m pip install -r requirements-desktop.txt
       - name: Check cancellation cleanup with a live guest

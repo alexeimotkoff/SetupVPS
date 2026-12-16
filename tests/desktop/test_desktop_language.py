@@ -116,6 +116,7 @@ class DesktopLanguageTests(unittest.TestCase):
     def test_wizard_switch_keeps_values_step_and_password(self):
         window = self.window()
         window.new_wizard()
+        window.page.findChild(QPushButton, "installScratch").click()
         form = window.page
         form.host.setText("192.0.2.10")
         form.alias.setText("demo-wizard")
@@ -199,6 +200,7 @@ class DesktopLanguageTests(unittest.TestCase):
     def test_visible_validation_and_standard_qt_menu_switch_with_the_form(self):
         window = self.window()
         window.new_wizard()
+        window.page.findChild(QPushButton, "installScratch").click()
         window.page.advance()
         self.assertIn("IPv4 or IPv6", window.page.message.text())
         for code, command, error in (("ru", "Копировать", "IPv4- или IPv6"), ("en", "Copy", "IPv4 or IPv6")):

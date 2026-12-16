@@ -1,8 +1,16 @@
 """Qt controls for the installation output, profile operations and themed icon buttons."""
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer
+import threading
+
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextCursor
-from PySide6.QtWidgets import QFrame, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import (
+    QFrame, QHBoxLayout, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+from .. import applications
+from .forms import button, endpoint_hint, label, summary, wrap_name
+from .install import install_phases, install_progress
 
 from ..server.setup_i18n import tr
 
@@ -201,3 +209,201 @@ class IconButton(QPushButton):
                                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(path)
         self.setIcon(QIcon(pixmap))
+
+
+def profile_heading(alias, description, *, compact=False, prefix=""):
+    block = QVBoxLayout()
+    block.setContentsMargins(0, 0, 0, 0)
+    block.setSpacing(1)
+    name = description or alias
+    role = "profileName" if compact else "section" if len(name) > 24 else "title"
+    title = label(prefix + wrap_name(name), role)
+    title.setAccessibleName(prefix + name)
+    title.setObjectName("profileTitle")
+    block.addWidget(title)
+    if description:
+        subtitle = label(wrap_name(alias), "alias")
+        subtitle.setAccessibleName(alias)
+        subtitle.setObjectName("profileAlias")
+        block.addWidget(subtitle)
+    return block
+
+
+class InstallProgress(QWidget):
+    phase_changed = Signal(str, str)
+
+    def __init__(self, alias, host, journal, *, description=None, app_ids=applications.DEFAULT_APPS, adding=False,
+                 request=None, on_retry=None, on_back=None):
+        super().__init__()
+        self.request = request
+        self.attempt = 0
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        self.name = description or alias
+        self.phases = install_phases(app_ids, adding=adding)
+        self.restoring = bool(request and request.recovery)
+        if self.restoring:
+            self.phases["import"] = (12, "Восстановление данных VPS", "Restoring VPS data")
+            self.phases["access"] = (5, "Проверка восстановленного VPS", "Verifying the recovered VPS")
+        self.phase = next(iter(self.phases))
+        self.steps_left = len(self.phases)
+        heading = profile_heading(alias, description)
+        self.title = heading.itemAt(0).widget()
+        layout.addLayout(heading)
+        details = QHBoxLayout()
+        self.address = label(host, "muted")
+        self.remaining = label("", "muted")
+        details.addWidget(self.address)
+        details.addStretch()
+        details.addWidget(self.remaining)
+        layout.addLayout(details)
+        self.current = label("", "section")
+        self.current.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.current)
+        meter = QHBoxLayout()
+        self.indicator = QProgressBar()
+        self.indicator.setTextVisible(False)
+        self.indicator.setRange(0, 100)
+        self.indicator.setValue(0)
+        self.percentage = label("")
+        meter.addWidget(self.indicator, 1)
+        meter.addWidget(self.percentage)
+        layout.addLayout(meter)
+        self.history = InstallLog()
+        self.history.setReadOnly(True)
+        self.history.setMaximumBlockCount(500)
+        if self.restoring:
+            self.plan = label(summary(request.recovery.info) + "\n\n" + tr(
+                "Проверены ресурсы, порты и источники установки. Мастер изменит SSH-доступ и пароли, "
+                "перезагрузит VPS, установит приложения и заменит базу, файлы и порты VPN. "
+                "Ожидается перерыв в работе VPN. ",
+                "Resources, ports and installation sources checked. Setup will change SSH access and passwords, "
+                "reboot, install applications and replace the database, files and VPN ports. Expect VPN downtime. ")
+                + endpoint_hint(), "hint")
+            layout.addWidget(self.plan)
+            choices = QHBoxLayout()
+            self.plan.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+            self.approve = button(tr("Установить и восстановить", "Install and restore"),
+                                  "confirmRecovery", lambda: self.decide(True), True)
+            self.decline = button(tr("Отмена", "Cancel"), "cancelRecovery", lambda: self.decide(False))
+            choices.addWidget(self.decline)
+            choices.addWidget(self.approve)
+            choices.addStretch()
+            layout.addLayout(choices)
+            self.show_plan(False)
+        layout.addWidget(self.history, 1)
+        actions = QHBoxLayout()
+        self._retry = button("", "retryInstallation", on_retry, primary=True)
+        self._retry.hide()
+        actions.addWidget(self._retry)
+        self._back = button("", "retryInstall", on_back)
+        self._back.hide()
+        actions.addWidget(self._back)
+        self.log_button = button("", "openLog", journal)
+        actions.addWidget(self.log_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.phase_changed.connect(self.set_phase, Qt.ConnectionType.QueuedConnection)
+        self.retranslate()
+
+    def retranslate(self):
+        title = tr("Восстановление · {name}", "Recovery · {name}") if self.restoring else tr(
+            "Установка · {name}", "Installation · {name}")
+        self.title.setText(title.format(name=self.name))
+        self._show_progress()
+        self.indicator.setAccessibleName(tr("Выполнено", "Installation completion"))
+        estimate = tr("Процент рассчитывается по завершённым этапам. Длительность зависит от VPS.",
+                      "The percentage is based on completed stages. The duration depends on the VPS.")
+        self.indicator.setToolTip(estimate)
+        self.percentage.setToolTip(estimate)
+        self.history.setAccessibleName(tr("Ход установки", "Installation progress"))
+        self._retry.setText(tr("Повторить", "Retry") if self.restoring else tr("Повторить установку", "Retry installation"))
+        self._back.setText(tr("Вернуться к параметрам", "Back to settings"))
+        self.log_button.setText(tr("Журнал установки", "Installation log"))
+
+    def append(self, text):
+        self.history.appendPlainText(text)
+
+    def _show_progress(self):
+        title = (tr("Ожидание освобождения блокировки APT", "Waiting for the APT lock") if self.phase == "apt_wait"
+                 else tr(*self.phases[self.phase][1:]))
+        if not self.steps_left:
+            title = tr("Установка завершена", "Installation complete")
+        elif not self._back.isHidden():
+            title = tr("Установка прервана · {}", "Installation interrupted · {}").format(title)
+        self.current.setText(title)
+        self.percentage.setText(f"{self.indicator.value()}%")
+        self.remaining.setText(tr("Осталось шагов: {}", "Steps remaining: {}").format(self.steps_left))
+
+    def show_plan(self, visible):
+        for widget in (self.plan, self.approve, self.decline):
+            widget.setVisible(visible)
+
+    def decide(self, approved):
+        if self.restoring and not self.decision.is_set():
+            self.approved = approved
+            self.show_plan(False)
+            self.decision.set()
+
+    @Slot(str, str)
+    def set_phase(self, phase, checkpoint):
+        if self.restoring and phase == "confirm" and not self.decision.is_set():
+            if checkpoint == "import":
+                self.plan.setText(summary(self.request.recovery.info) + "\n\n" + tr(
+                    "Состояние VPS изменилось. Сверьте адрес и копию. Приложения уже установлены. "
+                    "Восстановление заменит базу, файлы и порты VPN с перерывом в работе.",
+                    "The VPS state changed. Check the address and backup. Setup already finished. "
+                    "Recovery will replace the database, files and VPN ports. Expect VPN downtime."))
+                self.approve.setText(tr("Восстановить данные", "Restore data"))
+            self.show_plan(True)
+            self.current.setText(tr("Подтвердите план восстановления", "Confirm the recovery plan"))
+            return
+        if not self.steps_left or not self._back.isHidden() or (phase not in self.phases and phase != "apt_wait"):
+            return
+        self.phase = phase
+        percent, remaining = install_progress(checkpoint, self.phases)
+        if percent > self.indicator.value():
+            self.indicator.setValue(percent)
+            self.steps_left = remaining
+        self._show_progress()
+
+    def begin(self):
+        self.attempt += 1
+        attempt = self.attempt
+        if self.restoring:
+            self.approved = False
+            self.decision = threading.Event()
+        self._retry.hide()
+        self._back.hide()
+        self.history.clear()
+        self.phase = next(iter(self.phases))
+        self.steps_left = len(self.phases)
+        self.indicator.setValue(0)
+        self._show_progress()
+
+        def phase_changed(phase, checkpoint):
+            if self.attempt == attempt and self.request is not None:
+                self.phase_changed.emit(phase, checkpoint)
+                if self.restoring and phase == "confirm":
+                    # Initial approval waits under the setup lock. Import rechecks its plan under lock.
+                    return self.decision.wait(300) and self.approved
+
+        return phase_changed
+
+    def complete(self):
+        self.request = None
+        self.steps_left = 0
+        self.indicator.setValue(100)
+        self._show_progress()
+
+    def interrupt(self, error):
+        self.decide(False)
+        self.history.appendPlainText(str(error))
+        self._retry.setVisible(self.request is not None)
+        self._back.show()
+        self._show_progress()
+
+    def set_busy(self, busy):
+        self._retry.setEnabled(not busy and self.request is not None and not self._retry.isHidden())
+        self._back.setEnabled(not busy)

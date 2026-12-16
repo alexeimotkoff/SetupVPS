@@ -683,6 +683,7 @@ class DesktopUiTests(DesktopUiCase):
             self.assertEqual(self.window.profiles.count(), len(self.backend.states))
             self.assertIn(host, self.window.message.text())
             self.assertIn("провайдер", self.window.message.text().casefold())
+        self.button(self.window.page, "installScratch")
         self.assertIsNotNone(self.window.page.findChild(QPushButton, "nextStep"))
         self.assertFalse(self.backend.network)
 
@@ -1297,6 +1298,7 @@ class DesktopUiTests(DesktopUiCase):
 
     def test_new_install_collects_only_chosen_auth_and_reports_real_progress(self):
         self.button(self.window, "newVps")
+        self.button(self.window.page, "installScratch")
         wizard = self.window.page
         self.button(wizard, "nextStep")
         self.assertEqual(wizard.steps.currentIndex(), 0)
@@ -1356,6 +1358,7 @@ class DesktopUiTests(DesktopUiCase):
         extra = applications.Application("extra", ("Пример", "Example"))
         with patch.dict(applications.APPLICATIONS, extra=extra):
             self.button(self.window, "newVps")
+            self.button(self.window.page, "installScratch")
             wizard = self.window.page
             button_y = wizard.next.y()
             wizard.set_step(2)
@@ -1386,6 +1389,7 @@ class DesktopUiTests(DesktopUiCase):
         extra = applications.Application("extra", ("Пример", "Example"), settings=options)
         with patch.dict(applications.APPLICATIONS, extra=extra):
             self.button(self.window, "newVps")
+            self.button(self.window.page, "installScratch")
             wizard = self.window.page
             button_y = wizard.next.y()
             wizard.set_step(2)
@@ -1412,6 +1416,7 @@ class DesktopUiTests(DesktopUiCase):
 
     def test_base_setup_submits_an_explicit_empty_plan_and_skips_panel_settings(self):
         self.button(self.window, "newVps")
+        self.button(self.window.page, "installScratch")
         wizard = self.window.page
         wizard.host.setText("192.0.2.24")
         wizard.alias.setText("base")
@@ -1428,6 +1433,7 @@ class DesktopUiTests(DesktopUiCase):
 
     def test_install_form_waits_for_profile_refresh_before_submitting(self):
         self.button(self.window, "newVps")
+        self.button(self.window.page, "installScratch")
         form = self.window.page
         form.host.setText("192.0.2.24")
         form.alias.setText("workstation-test")

@@ -151,6 +151,22 @@ def main():
         if dialog.message.isVisible() or dialog.file.text() or dialog.password.text():
             raise RuntimeError("Offline server backup verification failed")
         dialog.reject()
+        from PySide6.QtWidgets import QPushButton
+        from .server_archive import failure
+
+        window.findChild(QPushButton, "newVps").click()
+        window.findChild(QPushButton, "restoreFresh").click()
+        dialog = window.active_file_dialog
+        dialog.file.setText(str(server_file))
+        dialog.password.setText(password)
+        dialog.submit.click()
+        wait_for_job()
+        if not dialog.message.isVisible() or dialog.message.text() != str(failure("metadata")):
+            raise RuntimeError("The wizard must reject a metadata-only file before setup")
+        dialog.reject()
+        window.findChild(QPushButton, "installScratch").click()
+        if not window.findChild(QPushButton, "nextStep"):
+            raise RuntimeError("Standard setup did not open")
         inspect = RecoveryDialog(window, {"alias": "test"})
         window.file_dialog(inspect)
         app.processEvents()

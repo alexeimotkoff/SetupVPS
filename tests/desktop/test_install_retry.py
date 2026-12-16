@@ -31,6 +31,7 @@ if QT_AVAILABLE:
 class InstallRetryTests(DesktopUiCase):
     def start(self, apps=(), *, key=None, remember=False, managed="managed-fixture"):
         self.button(self.window, "newVps")
+        self.button(self.window.page, "installScratch")
         form = self.window.page
         form.host.setText("203.0.113.10")
         form.alias.setText("my-vps")

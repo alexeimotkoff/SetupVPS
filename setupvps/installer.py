@@ -834,6 +834,12 @@ def install(args, log, *, guard=None):
             for app_id in app_ids:
                 prepare_app_credentials(state, app_id, settings.get(app_id, {}))
             state["strict_ssh"] = True
+        recovery = getattr(args, "server_recovery", None)
+        if statepath.exists() and state.get("server_recovery") != recovery:
+            raise ValueError(tr("Продолжите восстановление с исходной копией сервера.",
+                                "Resume with the original server backup."))
+        if recovery:
+            state["server_recovery"] = recovery
         panel_settings = settings.get(PANEL_APP, {})
         requested_path = panel_settings.get("panel_path")
         has_panel = PANEL_APP in profiles.connection_apps(state)
@@ -1460,6 +1466,12 @@ def provision(
     }
     if PANEL_APP in payload_ids:
         request["compose_yaml"] = app_assets[PANEL_APP]["compose.yaml"]
+        plan = getattr(args, "recovery_plan", None)
+        if plan:
+            request["recovery"] = plan
+            request["compose_yaml"] = server.recovery_template(plan["version"], request["compose_yaml"])
+            if state["server_recovery"].get("speedtest") == "failed":
+                request["speedtest"] = False
     if add_apps is not None:
         request.update(operation="add_apps", app_ids=list(add_apps))
     auth = desktop.bootstrap_environment() if desktop is not None and not resume else contextlib.nullcontext(None)
@@ -1581,6 +1593,12 @@ def provision(
                 elif any(APPLICATIONS[app].forwards for app in add_apps):
                     profiles.merge_application_forwards(original, args.alias, state, deployment)
                 process.stdin.write(b"PORTS OK\n")
+                process.stdin.flush()
+            elif event.get("recovery_ready") is True:
+                if not request.get("recovery") or resume or not args.confirm_recovery():
+                    raise ValueError(tr("Установка не подтверждена. Доступ провайдера сохранён.",
+                                        "Setup was not confirmed. Provider access is unchanged."))
+                process.stdin.write(b"RECOVERY OK\n")
                 process.stdin.flush()
             elif "check_port" in event:
                 port = event["check_port"]

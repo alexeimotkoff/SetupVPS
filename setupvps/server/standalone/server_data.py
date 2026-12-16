@@ -56,6 +56,9 @@ def preflight(request, raw):
     current = gen.read_files()
     original = records.snapshot(ident["container"])
     records.validate(original)
+    if "fresh" in request:
+        check(request["fresh"] == gen.digest(raw) and meta["source"] != request["installation"]
+              and not original["rows"]["clients"] and not original["rows"]["inbounds"], "changed")
     records.adapt(data, original, request["username"])
     files["compose.yaml"] = compose_block(files, meta, current, roles, managed)
     original_ports = set(ports.Block(current["compose.yaml"], roles["inbound"]).ports)
@@ -216,40 +219,73 @@ class Restore:
         finish(path)
 
 
+def resolve(request):
+    """Report only decisions that apply to this generation under the installation lock."""
+    action = request["action"]
+    check(not (DATA / ports.JOURNAL).exists() and not any(DATA.glob("setup-vps-delete-*.json"))
+          and not (DATA / "trojan-routes-transaction.json").exists(), "pending")
+    check(not ACTIVE.is_symlink() and not PREVIOUS.is_symlink() and
+          not (ACTIVE.exists() and PREVIOUS.exists()), "changed")
+    path = ACTIVE if ACTIVE.exists() else PREVIOUS
+    if not path.exists() and action == "status":
+        return records.encode({})
+    check(path.is_file(), "absent")
+    raw = path.read_bytes()
+    checkpoint = records.decode(raw)
+    stack = ports.Stack(PROJECT)
+    restore = Restore(request, stack, checkpoint)
+    phase = checkpoint["phase"]
+    actions = ["undo"]
+    if phase in ("activate", "verify", "verified"):
+        check(all((restore.folder / name).is_dir() and not (restore.folder / name).is_symlink()
+                  for name in ("prior-db", "prior-cert")), "changed")
+    if path == PREVIOUS:
+        check(phase in ("verified", "accepted"), "changed")
+        check(stack.database()["database"] == restore.cluster + "|" + checkpoint["replacement"], "changed")
+        if phase == "verified":
+            check(restore.oid_for(restore.old) == restore.oid, "changed")
+            actions.append("keep")
+        else:
+            actions = ["keep"]  # An explicit acceptance was interrupted during cleanup.
+    else:
+        check(phase in (*PHASES, "rollback"), "changed")
+        check(restore.oid in (restore.oid_for("xui"), restore.oid_for(restore.old)), "changed")
+        # A crash can leave ACTIVE between final verification and publishing PREVIOUS.
+        if phase == "verified":
+            phase = "verify"
+    token = gen.digest(raw)
+    if action == "status":
+        return records.encode(dict(actions=actions, token=token, archive=checkpoint["archive"], phase=phase))
+    check(action in actions and request.get("expected") == token, "changed")
+    if action == "keep":
+        gen.verify_panel(stack, request)
+        check(ports.inspect_locked()["status"] == "clean", "pending")
+        checkpoint["phase"] = "accepted"
+        atomic(PREVIOUS, records.encode(checkpoint))
+        restore.discard(restore.old, PREVIOUS)
+        return b"kept"
+    if path == PREVIOUS:
+        rename(PREVIOUS, ACTIVE)
+    restore.undo()
+    return b"rolled-back"
+
+
 def execute(request, raw):
     action = request["action"]
-    with ports.installation_lock(DATA, mode="rb", restoring=action == "undo"):
+    with ports.installation_lock(DATA, mode="rb", restoring=action in ("status", "undo")):
         if action == "export":
             return gen.export(request)
-        if action in ("undo", "keep"):
-            check(not (DATA / ports.JOURNAL).exists() and not any(DATA.glob("setup-vps-delete-*.json"))
-                  and not (DATA / "trojan-routes-transaction.json").exists(), "pending")
-            path = ACTIVE if ACTIVE.exists() else PREVIOUS
-            check(path.is_file() and not path.is_symlink(), "absent")
-            checkpoint = records.decode(path.read_bytes())
-            stack = ports.Stack(PROJECT)
-            restore = Restore(request, stack, checkpoint)
-            if path == PREVIOUS:
-                check(stack.database()["database"] == restore.cluster + "|" + checkpoint["replacement"], "changed")
-                if action == "keep":
-                    gen.verify_panel(stack, request)
-                    check(ports.inspect_locked()["status"] == "clean", "pending")
-                    checkpoint["phase"] = "accepted"
-                    atomic(PREVIOUS, records.encode(checkpoint))
-                    restore.discard(restore.old, PREVIOUS)
-                    return b"kept"
-                check(checkpoint["phase"] == "verified", "changed")
-                rename(PREVIOUS, ACTIVE)
-            restore.undo()
-            return b"rolled-back"
+        if action in ("status", "undo", "keep"):
+            return resolve(request)
 
         check(action in ("plan", "apply"))
-        stack, ident, token, current, files, data, managed = preflight(request, raw)
+        stack, ident, observed, current, files, data, managed = preflight(request, raw)
+        token = gen.digest(records.encode([observed, gen.digest(raw)]))
         if action == "plan":
             return token.encode()
         check(request["expected"] == token, "changed")
         saved = {"compose.yaml": current["compose.yaml"], **owners(current)}
-        checkpoint = {"token": uuid.uuid4().hex, "target": request["installation"], "observed": token,
+        checkpoint = {"token": uuid.uuid4().hex, "target": request["installation"], "observed": observed,
                       "original": ident["database"], "archive": gen.digest(raw),
                       "saved": {name: base64.b64encode(value).decode() for name, value in saved.items()}}
         restore = Restore(request, stack, checkpoint)

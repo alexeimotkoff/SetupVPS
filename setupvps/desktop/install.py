@@ -98,6 +98,7 @@ class InstallRequest:
     def __init__(self, profile, added_apps=None, options=None):
         self.profile = (dict(profile) if added_apps is None else
                         {k: profile[k] for k in ("alias", "host", "installation", "description") if k in profile})
+        self.recovery = self.profile.pop("recovery", None)
         self.added_apps = added_apps
         self.options = options
         self.files = {}
@@ -109,6 +110,8 @@ class InstallRequest:
         if self.profile.get("bootstrap_key") and not self.files:
             provider = Path(self.profile["bootstrap_key"]).expanduser().absolute()
             self.files[provider] = _digest(provider)
+        if self.recovery:
+            return self.recovery.run(self, backend, progress, on_phase)
         return backend.install(self.profile, progress, on_phase=on_phase, guard=self.guard)
 
     @contextlib.contextmanager
@@ -440,7 +443,9 @@ def run_install(settings, progress, *, on_phase=None, guard=None):
                                                           "bootstrap_user", "bootstrap_key", "vpn_port", "panel_path",
                                                           "speedtest", "resume", "apps",
                                                           "app_settings")},
-                               expected_installation=settings.get("expected_installation"), desktop=desktop)
+                               expected_installation=settings.get("expected_installation"), desktop=desktop,
+                               server_recovery=settings.get("server_recovery"), recovery_plan=settings.get("recovery_plan"),
+                               confirm_recovery=lambda: on_phase("confirm", "preflight"))
         try:
             return installer.install(args, log, guard=guard)
         except Exception as exc:

@@ -94,6 +94,14 @@ def contract(stack, panel):
     check(int(version) // 10000 == 16, "Wrong PostgreSQL version")
     print(f"Authenticated to 3x-ui {stack.version}, PostgreSQL 16.{int(version) % 10000}", flush=True)
     postgres = stack.database()
+    if stack.version in ("3.11.0", "3.12.0"):
+        from setupvps.server.standalone import records
+        from setupvps.server.standalone.generation import SCHEMAS, digest, fresh_settings
+
+        provision.ProvisionHost(provision_3xui, stack.version).configure_panel(panel, 2053, "/test/")
+        data = records.snapshot(postgres["container"])
+        check(digest(records.encode(data["schema"])) == SCHEMAS[stack.version], "Unexpected recovery schema")
+        check(fresh_settings(data["rows"]), "Unexpected fresh panel settings")
     generation = pins.generation()
     check(stack.settings({"panel": 2053}).strip("/") == "test", "Unexpected panel settings")
     check(vps_client.inventory(panel) == ([], []), "Unexpected initial inventory")
