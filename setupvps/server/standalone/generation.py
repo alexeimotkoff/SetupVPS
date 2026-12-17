@@ -225,6 +225,15 @@ def resources(stack):
     return ident
 
 
+def container_versions(container):
+    # These are mandatory checks. Read both binaries from the inspected container
+    # without the short, optional Compose discovery probe used for API compatibility.
+    panel = ports.command(["docker", "exec", container, "/app/x-ui", "-v"])
+    core = ports.command(["docker", "exec", container, "sh", "-ec", "/app/bin/xray-linux-* version"]).split()
+    check(len(core) >= 2, "version")
+    return panel, core[1]
+
+
 def components(request):
     check(not any((DATA / path).exists() for path in ("access-rollback/pending.json", "initial-publication",
               "trojan-routes-transaction.json", ports.JOURNAL, ACTIVE)) and
@@ -245,9 +254,7 @@ def components(request):
     check(env.splitlines() == ["POSTGRES_PASSWORD=" + request["db"], "PANEL_PORT=" + str(roles["panel"]),
                                "XRAY_PORT=" + str(roles["inbound"])], "changed")
     stack = ports.Stack(PROJECT)
-    versions[PANEL] = stack.panel_version()
-    versions["xray"] = stack.compose("exec", "-T", "3xui", "sh", "-ec",
-                                     "/app/bin/xray-linux-* version").split()[1]
+    versions[PANEL], versions["xray"] = container_versions(stack.inspect("3xui")["id"])
     versions["docker"] = ports.command(["docker", "version", "--format", "{{.Server.Version}}"])
     identity = resources(stack)
     versions["postgres"] = records.sql(identity["container"], "xui", "SHOW server_version;", readonly=True).split()[0]
