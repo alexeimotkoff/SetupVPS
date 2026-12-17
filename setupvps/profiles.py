@@ -13,7 +13,6 @@ import stat
 import string
 import subprocess
 import sys
-import tempfile
 import unicodedata
 import uuid
 from pathlib import Path
@@ -143,7 +142,18 @@ def password():
 
 
 def atomic(path, data, mode=0o600, *, before_publish=None, publish=None):
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
+    # On Windows mkstemp can mistake an ACL denial for a name collision and
+    # retry up to TMP_MAX times. Only retry an actual existing filename.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(8):
+        tmp = path.with_name(f".{path.name}-{secrets.token_urlsafe(6)}")
+        try:
+            fd = os.open(tmp, flags, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(tr("Не удалось создать временный файл.", "Could not reserve a temporary file."))
     try:
         with os.fdopen(fd, "wb") as stream:
             if os.name != "nt":
@@ -152,10 +162,10 @@ def atomic(path, data, mode=0o600, *, before_publish=None, publish=None):
             stream.flush()
             os.fsync(stream.fileno())
         if before_publish is not None:
-            before_publish(Path(tmp))
-        (publish or os.replace)(Path(tmp), path)
+            before_publish(tmp)
+        (publish or os.replace)(tmp, path)
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
 
 
 def dpapi(data, encrypt):
