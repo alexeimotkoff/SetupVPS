@@ -255,6 +255,15 @@ class DesktopRecoveryTests(DesktopUiCase):
             self.assertGreaterEqual(health.width(), health.sizeHint().width())
             self.assertTrue(page.rect().contains(health.geometry()))
 
+    def test_qr_without_notes_is_fully_visible_on_open(self):
+        from setupvps.desktop.forms import LinksDialog
+
+        dialog = LinksDialog(self.window, [dict(label="demo", url="", qr=self.backend.qr)], [])
+        dialog.open()
+        self.app.processEvents()
+        self.assertFalse(dialog.qr.pixmap().isNull())
+        self.assertTrue(dialog.qr.visibleRegion().boundingRect().contains(dialog.qr.rect()))
+
     def test_scaled_work_area(self):
         # The platform plugin reads its screen configuration before QApplication starts.
         with tempfile.TemporaryDirectory(dir=".") as directory:
@@ -304,6 +313,8 @@ if __name__ == "__main__":
                             inputs = (dialog.url,)
                         self.app.processEvents()
                         self.check_bounds(dialog)
+                        if isinstance(dialog, LinksDialog):
+                            self.assertGreaterEqual(dialog.form_scroll.viewport().height(), dialog.qr.pixmap().height())
                         for field in inputs:
                             self.assertGreaterEqual(field.height(), field.sizeHint().height())
                         action = getattr(dialog, "submit", None) or dialog.findChild(QPushButton, "closeLinks")

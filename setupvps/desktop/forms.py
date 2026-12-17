@@ -599,7 +599,11 @@ class FormDialog(QDialog):
             width = self.width() - margins.left() - margins.right()
             self.body.activate()
             fixed = self.outer.minimumSize().height() - self.form_scroll.minimumSizeHint().height()
-            self.resize(self.width(), fixed + self.body.totalHeightForWidth(width))
+            # A QR code without wrapping notes has no height-for-width calculation.
+            height = self.body.totalHeightForWidth(width)
+            if height < 0:
+                height = self.body.sizeHint().height()
+            self.resize(self.width(), fixed + height)
         fit_window(self)
 
     def validation_error(self, message):
