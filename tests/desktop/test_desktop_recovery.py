@@ -17,6 +17,51 @@ if QT_AVAILABLE:
 
 
 class DesktopRecoveryTests(DesktopUiCase):
+    def test_accessible_selection_targets_the_highlighted_client_and_survives_refresh(self):
+        from PySide6.QtGui import QAccessible
+
+        self.load_snapshot()
+        page = self.window.page
+        data = dict(page.snapshot, clients=[{"name": name, "id": i, "ports": [21000]}
+                                            for i, name in enumerate(("first", "second"), 1)])
+        page.show_snapshot(data)
+        page.tabs.setCurrentWidget(page.clients_page)
+        self.app.processEvents()
+        grid = page.clients
+        interface = QAccessible.queryAccessibleInterface(grid)
+        cell = next(child for i in range(interface.childCount()) if (child := interface.child(i))
+                    and child.text(QAccessible.Text.Name) == "second")
+        cell.actionInterface().doAction("Toggle")
+        self.assertEqual([item.row() for item in grid.selectionModel().selectedRows()], [1])
+        self.button(page, "deleteClient")
+        dialog = self.app.activeModalWidget()
+        self.assertIn("second", dialog.text())
+        dialog.reject()
+        self.assertEqual(self.backend.network, [("demo", "snapshot", {})])
+        translated = page.retranslated()
+        self.addCleanup(translated.deleteLater)
+        self.assertEqual(translated.clients.currentRow(), 1)
+        page.show_snapshot(data)
+        self.assertEqual(grid.currentRow(), 1)
+        self.button(page, "showClient")
+        self.until(lambda: self.window.job is None)
+        self.assertIn(("demo", "client.show", {"name": "second", "client_id": 2}), self.backend.network)
+
+    def test_deselected_rows_cannot_supply_a_stale_client_or_port(self):
+        self.load_snapshot()
+        page = self.window.page
+        page.clients.clearSelection()
+        page.ports.clearSelection()
+        for action in (page.links, page.attach, page.remove_client, page.close_port):
+            with self.subTest(action=action.objectName()):
+                self.assertFalse(action.isEnabled())
+        translated = page.retranslated()
+        self.addCleanup(translated.deleteLater)
+        self.assertFalse(translated.links.isEnabled())
+        self.assertFalse(translated.close_port.isEnabled())
+        self.window.remove_port()
+        self.assertIsNone(self.app.activeModalWidget())
+
     def test_malformed_profiles_are_isolated_across_reload_and_restart(self):
         from setupvps import profiles
         from setupvps.desktop.backend import DesktopBackend

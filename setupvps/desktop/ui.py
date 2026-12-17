@@ -165,11 +165,16 @@ def table(headers):
     return widget
 
 
+def selected_row(widget):
+    # Accessibility tools can select a row without moving the keyboard focus.
+    rows = widget.selectionModel().selectedRows()
+    return rows[0].row() if len(rows) == 1 else -1
+
+
 def selected_record(widget):
-    row = widget.currentRow()
-    if row >= 0 and widget.item(row, 0) is not None:
-        return widget.item(row, 0).data(Qt.ItemDataRole.UserRole)
-    return None
+    row = selected_row(widget)
+    item = widget.item(row, 0) if row >= 0 else None
+    return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
 
 
 def client_identity(client):
@@ -636,7 +641,7 @@ class ProfilePage(QWidget):
                 page.show_snapshot(data, updated_at=self.updated_at)
                 for before, after in ((self.inbounds, page.inbounds), (self.clients, page.clients),
                                       (self.ports, page.ports)):
-                    after.setCurrentCell(before.currentRow(), before.currentColumn())
+                    after.setCurrentCell(selected_row(before), before.currentColumn())
             if self.refresh.property("refreshRequired"):
                 page.require_refresh()
         return page
@@ -682,14 +687,12 @@ class ProfilePage(QWidget):
     def update_actions(self):
         loaded = self.connected and self.snapshot is not None and not self.owner.busy
         self.trojan.setEnabled(loaded)
-        self.remove_inbound.setEnabled(loaded and self.inbounds.selectionModel().hasSelection()
-                                       and inbound_identity(selected_record(self.inbounds)) is not None)
+        self.remove_inbound.setEnabled(loaded and inbound_identity(selected_record(self.inbounds)) is not None)
         self.open_port.setEnabled(loaded)
         self.close_port.setEnabled(loaded and selected_record(self.ports) is not None)
         self.add.setEnabled(loaded and bool(self.available_inbounds()))
         client = selected_record(self.clients)
-        self.remove_client.setEnabled(loaded and self.clients.selectionModel().hasSelection()
-                                      and type((client or {}).get("id")) is int)
+        self.remove_client.setEnabled(loaded and type((client or {}).get("id")) is int)
         self.links.setEnabled(loaded and bool(client))
         self.attach.setEnabled(loaded and bool(client) and bool(self.available_inbounds(client)))
 
