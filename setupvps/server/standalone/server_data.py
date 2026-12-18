@@ -58,8 +58,10 @@ def update_trojan_addresses(files, inbounds):
         owner = records.decode(raw)
         port = int(re.fullmatch(gen.OWNER, name)[1])
         row = local.get((port, owner["tag"]))
-        if row and row.get("share_addr_strategy") == "custom" and row.get("share_addr") == owner["address"]:
-            row["share_addr"] = str(address)
+        # 3x-ui stores IPv6 literals in URL form, unlike the local owner file.
+        old = owner["address"]
+        if row and row.get("share_addr_strategy") == "custom" and row.get("share_addr") in (old, f"[{old}]"):
+            row["share_addr"] = f"[{address}]" if address.version == 6 else str(address)
         owner["address"] = str(address)
         files[name] = records.encode(owner)
 
