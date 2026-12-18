@@ -30,6 +30,15 @@ MTG = {
                "1f5d62e78a421dd38339e985667500144b056dd938c3101409d05db5ab4f42e3"),
 }
 
+# The latest tag can be published before either routing file is available.
+# Pin both files to the same complete release for new builds and recovery.
+RULES_PROJECT = "runetfreedom/russia-v2ray-rules-dat/releases"
+RULES_RELEASE = RULES_PROJECT + "/download/202612180054"
+RULES_SHA256 = {
+    "geoip": "3684766ecd83b36feec0ec31726c96fa9187ed7170e94c5859d561b35b485487",
+    "geosite": "70d6f8a30b8f73307b799c0380c46c6faa077bd9d7260d3986239b352f845b5b",
+}
+
 
 def panel_password(state):
     """Profiles created before separate credentials keep their original password."""
@@ -114,6 +123,10 @@ class Application:
     def preflight_sources(self):
         self.host.preflight_build_resources(self.snapshotter)
         self.host.preflight_external_sources(self.arch)
+        for name in RULES_SHA256:
+            url = f"https://github.com/{RULES_RELEASE}/{name}.dat"
+            self.host.fetch_bytes(Request(url, headers={"Range": "bytes=0-0"}), 1, 30,
+                                  self.host.tr(f"Проверка загрузки {name}_RU.dat", f"Checking {name}_RU.dat availability"))
         if self.request.get("recovery"):
             release = MTG[self.host.VERSION][0]
             url = (f"https://github.com/mhsanaei/mtg-multi/releases/download/v{release}/"
@@ -389,9 +402,12 @@ class Stack:
         pinned = (
             f'RUN case "$TARGETARCH" in amd64) MTG_SHA={amd} ;; arm64) MTG_SHA={arm} ;; *) exit 1 ;; esac && '
             f"export MTG_SHA && sed -i -e 's/^MTG_MULTI_VER=.*/MTG_MULTI_VER=v{release}/' "
+            f"-e 's|{RULES_PROJECT}/latest/download/|{RULES_RELEASE}/|g' "
             """-e 's/^tar -xzf /echo "$MTG_SHA  $MTG_PKG.tar.gz" | sha256sum -c -; tar -xzf /' DockerInit.sh && """
         ).encode()
-        upstream = upstream.replace(init, pinned + init[4:])
+        checks = "".join(f" && echo '{digest}  build/bin/{name}_RU.dat' | sha256sum -c -"
+                         for name, digest in RULES_SHA256.items())
+        upstream = upstream.replace(init, pinned + init[4:] + checks.encode())
         # BuildKit owns the retry budget for all stages; reuse npm's verified cache on its second build.
         install = b"\nRUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --fetch-retries=0\n"
         return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")
