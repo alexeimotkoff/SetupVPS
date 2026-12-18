@@ -65,9 +65,16 @@ class StackNetworkTests(unittest.TestCase):
         npm = "#6 12.0 npm error code ECONNRESET\nERROR: failed to solve: exit code: 1\n"
         go = "#8 15.6 go: GET https://proxy.example/mod.zip: read: connection reset by peer\n"
         registry = 'ERROR: failed to solve: failed to fetch anonymous token: 503 Service Unavailable'
+        # Parallel layer updates can push the npm error out of the last 40 lines.
+        late = "#6 npm error code ETIMEDOUT\n" + "#9 extracting\n" * 50 + "ERROR: failed to solve\n"
+        unsafe = "#6 npm error code EINTEGRITY\n" + late
         cases = (([(slow, 0)], True, 0), ([(stalled, -15), (slow, 0)], True, 1),
                  ([(zero, -15), (slow, 0)], True, 1),
                  ([(slow, 1)], False, 0), ([(stalled, -15), (stalled_again, -15)], False, 2),
+                 ([(late, 1), (slow, 0)], True, 0), ([(unsafe, 1)], False, 0),
+                 ([(late + "checksum mismatch", 1)], False, 0),
+                 ([(late + "sha256sum: WARNING: 1 computed checksum did NOT match", 1)], False, 0),
+                 ([("#6 npm error code EINTEGRITY\n" + stalled, -15)], False, 1),
                  ([(npm, 1), (go, 1)], False, 0), ([(registry, 1), (slow, 0)], True, 0),
                  ([("#6 npm error code EINTEGRITY\n", 1)], False, 0))
         for attempts, success, stopped in cases:

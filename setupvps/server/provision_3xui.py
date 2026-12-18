@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -412,7 +411,19 @@ class Stack:
         install = b"\nRUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --fetch-retries=0\n"
         return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")
 
-    def stalled_build_layer(self, output, idle_seconds, tail=None):
+    def stalled_build_layer(self, output, idle_seconds, failures=None):
+        def report(raw):
+            line = raw.decode("utf8", errors="replace").rstrip("\r")
+            print(line, file=sys.stderr, flush=True)
+            # BuildKit interleaves unrelated layers. Remember only the error
+            # categories for this attempt, even when the final summary is long.
+            if failures is not None:
+                if re.search(self.INVALID_TRANSFER, line, re.I) or "sha256sum: WARNING:" in line:
+                    failures.add("invalid")
+                elif re.search(self.TRANSIENT_TRANSFER, line, re.I):
+                    failures.add("transient")
+            return line
+
         # Only complete lines update a transfer. Reading chunks keeps a partial line from blocking the timer.
         progress = re.compile(r"^(#\d+ sha256:[0-9a-f]{64})\s+([\d.]+[a-zA-Z]+) / ([\d.]+[a-zA-Z]+) (\d+(?:\.\d+)?)s\b")
         layers = {}
@@ -442,18 +453,12 @@ class Stack:
                 chunk = output.buffer.read1(65536)
                 if not chunk:
                     if partial_line:
-                        line = partial_line.decode("utf8", errors="replace")
-                        print(line, file=sys.stderr, flush=True)
-                        if tail is not None:
-                            tail.append(line[-1600:])
+                        report(partial_line)
                     return None
                 lines = (partial_line + chunk).split(b"\n")
                 partial_line = lines.pop()
                 for raw in lines:
-                    line = raw.decode("utf8", errors="replace").rstrip("\r")
-                    print(line, file=sys.stderr, flush=True)
-                    if tail is not None:
-                        tail.append(line[-1600:])
+                    line = report(raw)
                     now = time.monotonic()
                     # Give quiet compilation and layer exports more time than registry transfers.
                     output_deadline = now + self.BUILD_OUTPUT_TIMEOUT
@@ -494,12 +499,12 @@ class Stack:
     def build_panel_image(self, *, no_cache):
         args = (*self.compose_project(self.COMPOSE_CLI, self.PROJECT, "3x-ui"), "build", *(["--no-cache"] if no_cache else []), "3xui")
         for idle_seconds in (180, 600):
-            tail = deque(maxlen=40)
+            failures = set()
             with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace", start_new_session=True,
                                   env=dict(os.environ, BUILDKIT_PROGRESS="plain")) as process:
                 try:
-                    reason = self.stalled_build_layer(process.stdout, idle_seconds, tail)
+                    reason = self.stalled_build_layer(process.stdout, idle_seconds, failures)
                     if reason is None:
                         try:
                             code = process.wait(timeout=idle_seconds)
@@ -514,7 +519,7 @@ class Stack:
                 if reason is None:
                     if not code:
                         return
-                    if not self.transient_transfer("\n".join(tail)):
+                    if failures != {"transient"}:
                         raise RuntimeError(self.tr(
                             "Docker Compose не собрал 3x-ui (код {code})",
                             "Docker Compose could not build 3x-ui (exit code {code})",
@@ -525,6 +530,11 @@ class Stack:
                     ).format(code=code)
                 else:
                     self.stop_image_build(process)
+                    if "invalid" in failures:
+                        raise RuntimeError(self.tr(
+                            "Сборка Docker остановлена без повтора. Проверьте журнал. {reason}.",
+                            "Docker build stopped after a non-retryable error. {reason}.",
+                        ).format(reason=reason))
             if idle_seconds == 180:
                 self.wait_download_retry(reason)
         raise RuntimeError(self.tr(
