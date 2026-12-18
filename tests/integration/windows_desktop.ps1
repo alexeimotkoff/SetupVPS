@@ -21,26 +21,32 @@ $root = [System.Windows.Automation.AutomationElement]::RootElement
 $children = [System.Windows.Automation.TreeScope]::Children
 $descendants = [System.Windows.Automation.TreeScope]::Descendants
 
-function Find-SetupControl([string] $name) {
+function Find-SetupControl([string] $name, [switch] $WaitUntilGone) {
     $deadline = [DateTime]::UtcNow.AddSeconds(25)
     $named = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $name)
     do {
+        $present = $false
         foreach ($appProcess in (Get-Process -Name SetupVPS -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)) {
             $owned = [System.Windows.Automation.PropertyCondition]::new(
                 [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $appProcess.Id)
             foreach ($window in $root.FindAll($children, $owned)) {
                 try {
                     $control = $window.FindFirst($descendants, $named)
-                    if ($control -and $control.Current.IsEnabled) { return $control }
+                    if ($control) {
+                        $present = $true
+                        if (-not $WaitUntilGone -and $control.Current.IsEnabled) { return $control }
+                    }
                 } catch [System.Windows.Automation.ElementNotAvailableException] {
                     # A dialog can disappear between the two UIA queries.
                     continue
                 }
             }
         }
+        if ($WaitUntilGone -and -not $present) { return }
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
+    if ($WaitUntilGone) { throw "Dialog still open in the packaged app: $name" }
     throw "Control unavailable in the packaged app: $name"
 }
 
@@ -54,6 +60,9 @@ Invoke-SetupButton 'Restore from file'
 Invoke-SetupButton 'Check .svbackup'
 Find-SetupControl 'Verify file' | Out-Null
 Invoke-SetupButton 'Cancel'
+# InvokePattern can return before Qt closes the modal dialog. The main
+# window can already expose enabled controls while the dialog is closing.
+Find-SetupControl 'Verify file' -WaitUntilGone
 Invoke-SetupButton 'Install from scratch'
 Invoke-SetupButton 'Next'
 Find-SetupControl "Enter the server's IPv4 or IPv6 address." | Out-Null
