@@ -1,6 +1,7 @@
 """Server-side staging and rollback. Invoked only inside a verified SSH channel."""
 
 import base64
+import ipaddress
 import os
 import re
 import shutil
@@ -42,6 +43,27 @@ def compose_block(files, meta, current, roles, managed):
     return old.with_body(body)
 
 
+def update_trojan_addresses(files, inbounds):
+    # The panel builds links from share_addr. Keep its value in sync with the
+    # CLI owner record only for a local inbound that still uses the generated IP.
+    managed = owners(files)
+    if not managed:
+        return
+    address = ipaddress.ip_address((DATA / "public-ip").read_text().strip())
+    if not address.is_global or address.is_multicast or getattr(address, "scope_id", None):
+        return  # A private management IP cannot replace an explicit external address.
+    local = {(row["port"], row.get("tag")): row for row in inbounds
+             if row.get("protocol") == "trojan" and not row.get("node_id")}
+    for name, raw in managed.items():
+        owner = records.decode(raw)
+        port = int(re.fullmatch(gen.OWNER, name)[1])
+        row = local.get((port, owner["tag"]))
+        if row and row.get("share_addr_strategy") == "custom" and row.get("share_addr") == owner["address"]:
+            row["share_addr"] = str(address)
+        owner["address"] = str(address)
+        files[name] = records.encode(owner)
+
+
 def preflight(request, raw):
     meta, files, data, managed = gen.unpack(raw)
     check(data is not None, "metadata")
@@ -70,11 +92,8 @@ def preflight(request, raw):
             stack.free(item)
         except (ValueError, OSError, RuntimeError):
             raise ValueError("port") from None
-    for name in files:
-        if re.fullmatch(gen.OWNER, name):
-            owner = records.decode(files[name])
-            owner["address"] = (DATA / "public-ip").read_text().strip()
-            files[name] = records.encode(owner)
+    if meta["source"] != request["installation"]:
+        update_trojan_addresses(files, data["rows"]["inbounds"])
     token = state_digest(request, current, ident, original)
     return stack, ident, token, current, files, data, managed
 

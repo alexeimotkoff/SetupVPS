@@ -486,6 +486,38 @@ class RecoveryFailures(unittest.TestCase):
         with ports.installation_lock(self.root, mode="rb"):
             pass
 
+    def test_restored_trojan_share_address_tracks_the_target_without_rewriting_custom_routes(self):
+        old, new = "4000:5376:706e::27", "4000:5376:706e::28"
+        (self.root / "public-ip").write_text(new)
+        source = database()
+        inbound = dict(id=5, port=443, protocol="trojan", node_id=None, tag="managed",
+                       share_addr_strategy="custom", share_addr=old)
+        source["rows"]["inbounds"] = [inbound, dict(inbound, id=6, port=444, tag="manual"),
+                                      dict(inbound, id=7, port=445, tag="edited", share_addr="vpn.example.org"),
+                                      dict(inbound, id=8, port=446, tag="other", share_addr_strategy="listen")]
+        source["schema"]["tables"]["inbounds"] = [[key, "text"] for key in inbound]
+        self.snapshot.return_value = source
+        parts = files()
+        parts["postgres.json"] = records.encode(source)
+        for port, tag in ((443, "managed"), (445, "edited"), (446, "other")):
+            parts[f"trojan-{port}.json"] = records.encode(dict(address=old, tag=tag, email="private"))
+        raw = gen.manifest(ID, "operator", APPS, VERSIONS, ROLES, parts)
+        target = dict(self.request, installation="ce7e5633-0214-4cae-b12f-396e4a6246da")
+        _, _, _, _, staged, data, _ = remote.preflight(target, raw)
+        self.assertEqual(records.decode(staged["trojan-443.json"])["address"], new)
+        self.assertEqual([row["share_addr"] for row in data["rows"]["inbounds"]],
+                         [new, old, "vpn.example.org", old])
+        self.assertEqual(data["rows"]["client_inbounds"], source["rows"]["client_inbounds"])
+        self.assertEqual(data["rows"]["clients"], source["rows"]["clients"])
+        self.assertEqual(gen.unpack(raw)[2]["rows"]["inbounds"][0]["share_addr"], old)
+
+        # On the original VPS a custom address may point at a NAT gateway.
+        for request, address in ((self.request, new), (target, "10.0.0.2")):
+            (self.root / "public-ip").write_text(address)
+            staged, data = remote.preflight(request, raw)[4:6]
+            self.assertEqual(records.decode(staged["trojan-443.json"])["address"], old)
+            self.assertEqual(data["rows"]["inbounds"][0]["share_addr"], old)
+
     def test_restart_after_each_destructive_step_and_during_rollback(self):
         for step in ("stop", "create", "import", "prior-db", "db", "prior-cert", "cert",
                      "switch", "activated", "start", "verify"):
