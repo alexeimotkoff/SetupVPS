@@ -51,6 +51,8 @@ class RecoveryPlanTests(unittest.TestCase):
                 services = host.ProvisionHost(panel, version)
                 generated = services.panel_dockerfile(recipe).decode()
                 self.assertIn("MTG_MULTI_VER=v" + tag, generated)
+                # DockerInit uses curl -sfL. Keep errors visible to the build retry classifier.
+                self.assertIn("s/^curl -s/curl -sS/", generated)
                 self.assertIn("sha256sum -c -", generated)
                 for arch in ("amd64", "arm64"):
                     with patch.object(services, "fetch_bytes", return_value=b"x") as fetch, \

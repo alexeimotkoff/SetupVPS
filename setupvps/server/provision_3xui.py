@@ -401,6 +401,8 @@ class Stack:
         pinned = (
             f'RUN case "$TARGETARCH" in amd64) MTG_SHA={amd} ;; arm64) MTG_SHA={arm} ;; *) exit 1 ;; esac && '
             f"export MTG_SHA && sed -i -e 's/^MTG_MULTI_VER=.*/MTG_MULTI_VER=v{release}/' "
+            # Silent curl hides transient errors from the single BuildKit retry.
+            "-e 's/^curl -s/curl -sS/' "
             f"-e 's|{RULES_PROJECT}/latest/download/|{RULES_RELEASE}/|g' "
             """-e 's/^tar -xzf /echo "$MTG_SHA  $MTG_PKG.tar.gz" | sha256sum -c -; tar -xzf /' DockerInit.sh && """
         ).encode()
@@ -418,7 +420,8 @@ class Stack:
             # BuildKit interleaves unrelated layers. Remember only the error
             # categories for this attempt, even when the final summary is long.
             if failures is not None:
-                if re.search(self.INVALID_TRANSFER, line, re.I) or "sha256sum: WARNING:" in line:
+                if (re.search(self.INVALID_TRANSFER, line, re.I) or "sha256sum: WARNING:" in line
+                        or "curl: (60)" in line):
                     failures.add("invalid")
                 elif re.search(self.TRANSIENT_TRANSFER, line, re.I):
                     failures.add("transient")

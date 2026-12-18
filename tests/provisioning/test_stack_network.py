@@ -68,10 +68,15 @@ class StackNetworkTests(unittest.TestCase):
         # Parallel layer updates can push the npm error out of the last 40 lines.
         late = "#6 npm error code ETIMEDOUT\n" + "#9 extracting\n" * 50 + "ERROR: failed to solve\n"
         unsafe = "#6 npm error code EINTEGRITY\n" + late
+        curl = "#8 0.3 curl: (7) Failed to connect to github.com port 443\n"
+        http = "#8 0.3 curl: (22) The requested URL returned error: "
         cases = (([(slow, 0)], True, 0), ([(stalled, -15), (slow, 0)], True, 1),
                  ([(zero, -15), (slow, 0)], True, 1),
                  ([(slow, 1)], False, 0), ([(stalled, -15), (stalled_again, -15)], False, 2),
                  ([(late, 1), (slow, 0)], True, 0), ([(unsafe, 1)], False, 0),
+                 ([(curl, 1), (slow, 0)], True, 0), ([(curl, 1), (curl, 1)], False, 0),
+                 ([(http + "503", 1), (slow, 0)], True, 0), ([(http + "404", 1)], False, 0),
+                 ([(curl + "#9 curl: (60) SSL certificate problem: certificate has expired", 1)], False, 0),
                  ([(late + "checksum mismatch", 1)], False, 0),
                  ([(late + "sha256sum: WARNING: 1 computed checksum did NOT match", 1)], False, 0),
                  ([("#6 npm error code EINTEGRITY\n" + stalled, -15)], False, 1),
