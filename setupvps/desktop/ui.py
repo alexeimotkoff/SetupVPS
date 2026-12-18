@@ -246,6 +246,21 @@ def fill_table(widget, rows, identity):
 
 
 class ProfileList(QListWidget):
+    def __init__(self):
+        super().__init__()
+        self.itemSelectionChanged.connect(self.follow_selection)
+
+    def follow_selection(self):
+        # UI Automation can select a row without moving the current index.
+        # Use the normal currentItemChanged path, including health cancellation.
+        if not self.isEnabled():
+            with QSignalBlocker(self):
+                self.setCurrentRow(self.currentRow())
+            return
+        selected = self.selectedItems()
+        if len(selected) == 1 and selected[0] is not self.currentItem():
+            self.setCurrentItem(selected[0])
+
     def mousePressEvent(self, event):
         # Selecting a connected row would start a refresh before its context menu opens.
         if event.button() == Qt.MouseButton.RightButton:

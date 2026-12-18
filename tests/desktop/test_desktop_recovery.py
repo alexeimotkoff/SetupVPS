@@ -17,6 +17,51 @@ if QT_AVAILABLE:
 
 
 class DesktopRecoveryTests(DesktopUiCase):
+    def select_accessible_profile(self, row):
+        from PySide6.QtGui import QAccessible
+
+        sidebar = QAccessible.queryAccessibleInterface(self.window.profiles)
+        sidebar.child(row).actionInterface().doAction("Toggle")
+        self.app.processEvents()
+
+    def test_accessible_profile_switch_cancels_health_and_opens_the_selected_profile(self):
+        checks = []
+
+        def delayed(state, cancel):
+            checks.append(cancel)
+            self.backend.release.wait(3)
+            return {"cpu": 99}, True
+
+        self.backend.server_health = delayed
+        self.backend.release.clear()
+        self.button(self.window.page, "serverHealth")
+        self.until(lambda: len(checks) == 1)
+        self.select_accessible_profile(1)
+        self.assertTrue(checks[0].is_set())
+        self.backend.release.set()
+        self.until(lambda: not self.window.busy)
+        self.assertIsNone(self.window.health_dialog)
+        self.assertEqual(self.window.profiles.currentRow(), 1)
+        self.assertEqual(self.window.page.state["alias"], "paused")
+        self.select_accessible_profile(0)
+        self.assertEqual(self.window.page.state["alias"], "demo")
+        self.assertFalse(self.backend.network)
+
+    def test_accessible_selection_cannot_move_a_disabled_sidebar_during_refresh(self):
+        self.load_snapshot()
+        self.backend.release.clear()
+        self.button(self.window, "refreshSnapshot")
+        self.until(lambda: len(self.backend.network) == 2)
+        sidebar = self.window.profiles
+        self.assertFalse(sidebar.isEnabled())
+        self.select_accessible_profile(1)
+        self.backend.release.set()
+        self.until(lambda: not self.window.busy)
+        self.assertEqual(sidebar.selectedItems(), [sidebar.item(0)])
+        self.assertEqual(sidebar.currentRow(), 0)
+        self.assertEqual(self.window.page.state["alias"], "demo")
+        self.assertEqual(self.backend.connections, ["demo"])
+
     def test_accessible_selection_targets_the_highlighted_client_and_survives_refresh(self):
         from PySide6.QtGui import QAccessible
 
