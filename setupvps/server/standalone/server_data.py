@@ -282,10 +282,13 @@ class Restore:
             # Keep proof across a lost SSH reply or failed workstation save, before removing ACTIVE.
             check(self.oid_for("xui") == self.oid, "changed")
             receipt = dict(installation=self.record["target"], original=self.record["original"],
-                           archive=self.record["archive"],
-                           token=gen.digest(records.encode([self.record["observed"], self.record["archive"]])))
+                           archive=self.record["archive"], token=plan_token(self.record))
             atomic(DATA / "last-server-undo.json", records.encode(receipt))
         finish(path)
+
+
+def plan_token(record):
+    return gen.digest(records.encode([record["observed"], record["archive"]]))
 
 
 def resolve(request):
@@ -310,7 +313,7 @@ def resolve(request):
     checkpoint = records.decode(raw)
     check(checkpoint.get("kind") != "upgrade", "upgrade")
     if request.get("fresh"):
-        check(checkpoint["archive"] == request["fresh"], "changed")
+        check(checkpoint["archive"] == request["fresh"] and request.get("plan") == plan_token(checkpoint), "changed")
     stack = ports.Stack(PROJECT)
     restore = Restore(request, stack, checkpoint)
     phase = checkpoint["phase"]

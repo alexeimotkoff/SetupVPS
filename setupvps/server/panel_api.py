@@ -224,6 +224,8 @@ def recover_access(data, username, stream, reply, *, rotate=False):
 
     with (data / "install.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (data / "server-restore.json").exists():
+            return "pending"
         port, path, old, new = json.loads(stream.readline())
         if json.loads((data / "ports.json").read_bytes())["panel"] != port:
             return "identity"

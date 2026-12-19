@@ -1899,6 +1899,11 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         settings = application_settings(requested, app_settings, initial_port=state["ports"]["ssh"])
         saved = planned_apps(state)
         present = installed_apps(state)
+        recovery = state.get("server_recovery")
+        if recovery and (not set(requested) <= set(saved)
+                         or SPEEDTEST_APP in requested and recovery.get("speedtest") == "failed"):
+            raise ValueError(tr("Сначала завершите восстановление данных сервера.",
+                                "Complete server data recovery first."))
         for app_id in requested:
             if app_id in saved:
                 check_saved_app_settings(state, app_id, settings.get(app_id, {}))

@@ -253,6 +253,8 @@ def _panel_reply(proc, expected):
             b"rejected": ("Вход отклонён. Проверьте пароль 3x-ui и настройки входа.",
                           "Sign-in rejected. Check your 3x-ui password and sign-in settings."),
             b"unavailable": ("Панель 3x-ui недоступна.", "The 3x-ui panel is unavailable."),
+            b"pending": ("Сначала завершите восстановление или обновление 3x-ui.",
+                         "Complete the 3x-ui restore or upgrade first."),
             b"identity": ("Не удалось подтвердить установку 3x-ui.", "Could not verify the 3x-ui installation."),
             b"unconfirmed": ("Не удалось подтвердить доступ в ОС или ключ управления.",
                              "Could not confirm OS access or the management key."),

@@ -650,6 +650,20 @@ class RecoveryFailures(unittest.TestCase):
         write.assert_called_once()
         self.unchanged()
 
+    def test_fresh_status_and_undo_require_the_original_plan_even_for_the_same_archive(self):
+        plan = self.call("plan").decode()
+        self.call("apply", plan)
+        token = records.decode(self.call("status"))["token"]
+        self.request.update(fresh=gen.digest(self.raw), plan="0" * 64)
+        for action in ("status", "undo"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.call(action, token)
+        self.assertTrue(self.started and self.previous.is_file())
+        self.assertEqual(self.catalog["xui"], "2")
+        self.request["plan"] = plan
+        self.call("undo", token)
+        self.unchanged()
+
     def test_lost_undo_reply_requires_matching_archive_plan_and_original_database(self):
         plan = self.call("plan").decode()
         self.call("apply", plan)
