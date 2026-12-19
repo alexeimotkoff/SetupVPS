@@ -1032,6 +1032,12 @@ def compare_workloads(baseline, observed, *, rebooted=False):
         if original["health"] == "healthy" and (not rebooted or "status" in fields):
             fields.append("health")
         for field in fields:
+            if field == "networks" and rebooted and current is not None:
+                # Docker can recreate its built-in bridge at boot. Require a live
+                # attachment on both sides and exact IDs for every custom network.
+                before, after = original.get(field) or {}, current.get(field) or {}
+                if before.get("bridge") and after.get("bridge") and dict(before, bridge=after["bridge"]) == after:
+                    continue
             if current is None or original.get(field) != current.get(field):
                 raise RuntimeError(tr("Установка остановлена. Изменился сторонний контейнер {} ({}). "
                                       "Проверьте сервис перед повтором.",

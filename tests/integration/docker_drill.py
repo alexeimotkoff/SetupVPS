@@ -215,6 +215,14 @@ def unhealthy_at_consent(vm, args, attempt, original):
     vm.report("New unhealthy container during consent blocked the reboot. Boot ID unchanged")
 
 
+def worker_network(vm):
+    observed = vm.console("docker inspect -f '{{.Id}} {{.State.Running}} {{.NetworkSettings.Networks.bridge.NetworkID}}' "
+                          "test-worker && docker network inspect -f '{{.Id}}' bridge").split()
+    vm.require(len(observed) == 4 and observed[1] == "true" and len(observed[2]) == 64
+               and observed[2] == observed[3], "worker attached to the current default bridge")
+    return observed[0], observed[2]
+
+
 def paused_update(vm, args, attempt, monitor, preinstalled, before):
     # Include the interrupted SSH handoff and rollback in the comparison.
     vm.require(snapshot(vm) == before, "unchanged workloads before update")
@@ -273,8 +281,12 @@ def paused_update(vm, args, attempt, monitor, preinstalled, before):
             monitor.stage = "reboot"
             return True
         args.reboot = reboot
+        worker, network = worker_network(vm)
         attempt()
         monitor.end_reboot()
+        resumed, current = worker_network(vm)
+        vm.require(worker == resumed, "same worker after authorized reboot")
+        vm.report("Worker running on verified default bridge. Bridge ID changed: " + str(network != current))
     after = snapshot(vm)
     vm.require([row[:-1] for row in before] == [row[:-1] for row in after], "same data, identities and policies")
     state = profiles.read_state(vm.STATE)

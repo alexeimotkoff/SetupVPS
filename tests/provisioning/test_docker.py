@@ -180,6 +180,22 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(bindings(loopback, ipv6), bindings(ipv6, loopback))
         self.assertNotEqual(bindings(loopback), bindings(dict(loopback, HostIp="0.0.0.0")))
 
+    def test_only_the_default_bridge_id_can_change_across_a_verified_boot(self):
+        row = dict(status="running", health="healthy", policy="always", ports={}, configured={},
+                   networks={"bridge": "old", "services": "fixed"})
+        before = {"worker": row}
+        after = {"worker": dict(row, networks={"bridge": "new", "services": "fixed"})}
+        server.compare_workloads(before, after, rebooted=True)
+        with self.assertRaisesRegex(RuntimeError, "networks"):
+            server.compare_workloads(before, after)
+        for networks in ({"bridge": "new"}, {"services": "fixed"}, {"bridge": "", "services": "fixed"},
+                         {"bridge": "new", "services": "other"}, {**row["networks"], "extra": "other"}):
+            with self.subTest(networks=networks), self.assertRaisesRegex(RuntimeError, "networks"):
+                server.compare_workloads(before, {"worker": dict(row, networks=networks)}, rebooted=True)
+        for change in (dict(status="exited"), dict(health="unhealthy"), dict(ports={"80/tcp": []}), dict(policy="no")):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                server.compare_workloads(before, {"worker": dict(after["worker"], **change)}, rebooted=True)
+
     def test_host_dnat_without_sockets_is_not_a_docker_reassignment(self):
         rule = {"rule": {"expr": [
             {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
