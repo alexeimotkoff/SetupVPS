@@ -352,7 +352,7 @@ class ReceiptTests(unittest.TestCase):
                 patch.object(openssh, "check_key", return_value=True), \
                 patch.object(installer, "provision") as provision, \
                 patch.object(installer, "update_configured_system",
-                             side_effect=lambda h, i, t, s, p, log: s.update(os_update_boot="boot")) as update, \
+                             side_effect=lambda h, i, t, s, p, log, **kwargs: s.update(os_update_boot="boot")) as update, \
                 patch.object(installer, "check_private_panel", return_value=None), \
                 patch.object(installer, "verify_tunnel", side_effect=tunnel_error), \
                 redirect_stdout(out), \

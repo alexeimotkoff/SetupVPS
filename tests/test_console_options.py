@@ -323,7 +323,7 @@ class OptionalSpeedtestTests(unittest.TestCase):
                 patch.object(provision, "change_packages") as required, patch.object(provision, "command"), \
                 patch.object(provision, "select_docker_packages", return_value=(["docker.io"], "28.0", None)), \
                 patch.object(provision, "install_docker_packages") as docker, \
-                patch.object(provision, "engine_version", return_value="28.0.0"), \
+                patch.object(provision, "verify_engine", return_value="28.0.0"), \
                 patch.object(provision, "find_compose", return_value=("docker", "compose")), \
                 patch.object(provision, "event") as events, \
                 patch.object(provision, "install_speedtest", side_effect=RuntimeError("apt failed")):

@@ -69,9 +69,17 @@ def main():
         "Имя нового пользователя ОС",
         "Username for the new OS account",
     ))
+    p.add_argument("--reboot", choices=("now", "defer"), help=tr(
+        "Перезагрузить после обновления ОС или отложить. Без согласия перезагрузка откладывается.",
+        "Reboot after the OS update or defer. Without consent setup defers the reboot.",
+    ))
+    p.add_argument("--check-tcp", type=int, action="append", metavar="PORT", help=tr(
+        "Разрешить проверки доступности указанного TCP-порта VPS с этого ПК.",
+        "Allow connection checks from this PC to this specific VPS TCP port.",
+    ))
     p.add_argument("--apps", action="append", metavar="IDS", help=tr(
-        "Приложения через запятую: 3x-ui, speedtest. Без параметра — 3x-ui. none — только SSH.",
-        "Comma-separated IDs: 3x-ui, speedtest. Defaults to 3x-ui. Use none for SSH only.",
+        "Приложения через запятую: 3x-ui, speedtest, docker. Для 3x-ui Docker устанавливается автоматически. Без параметра — 3x-ui. none — только SSH.",
+        "Comma-separated IDs: 3x-ui, speedtest, docker. 3x-ui includes Docker. Defaults to 3x-ui. Use none for SSH only.",
     ))
     p.add_argument("--speedtest", action="append_const", const=True, help=tr(
         "Также установить Ookla Speedtest CLI (по умолчанию выключено)",
@@ -142,8 +150,8 @@ def main():
         )
     )
     action.add_argument("--add-apps", action="append", nargs="?", const="", metavar="IDS", help=tr(
-        "Добавить 3x-ui, speedtest или оба приложения по --alias. Без списка открывается каталог.",
-        "Add 3x-ui, speedtest or both to --alias. Omit IDs to open the catalog.",
+        "Добавить 3x-ui, speedtest и/или docker по --alias. Без списка открывается каталог.",
+        "Add 3x-ui, speedtest and/or docker to --alias. Omit IDs to open the catalog.",
     ))
     action.add_argument(
         "--rollback-local",
@@ -256,7 +264,7 @@ def main():
                 raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
             present = installed_apps(state)
             if args.add_apps == "":
-                available = tuple(app_id for app_id in APPLICATIONS if app_id not in present)
+                available = tuple(app_id for app_id in APPLICATIONS if app_id not in present or app_id == "docker")
                 args.add_apps = prompt_applications(available, installed=present)
                 if args.add_apps:
                     args.app_settings = prompt_app_settings(
@@ -311,7 +319,7 @@ def main():
                     elif args.add_apps is not None:
                         state = installer.add_applications(
                             args.alias, args.add_apps, log, app_settings=args.app_settings,
-                            apt_security_mirror=args.apt_security_mirror,
+                            apt_security_mirror=args.apt_security_mirror, check_tcp=args.check_tcp,
                             expected_installation=state["installation"],
                         )
                         installer.print_installation_result(installer.saved_receipt(statepath.stem, state), state)
@@ -364,6 +372,9 @@ def prompt_applications(available, *, installed=()):
         print(tr("Все приложения уже установлены.", "All applications are already installed."))
         return []
     print(tr("Приложения", "Applications"))
+    if "3x-ui" in available:
+        print(tr("Для 3x-ui мастер проверит Docker и установит недостающие компоненты.",
+                 "3x-ui requires Docker. Setup checks it and installs missing components."))
     for number, app_id in enumerate(available, 1):
         print(f"  {number}. {APPLICATIONS[app_id].name}")
     while True:

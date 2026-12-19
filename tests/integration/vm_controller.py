@@ -24,11 +24,13 @@ HOME = Path.home()
 SSH = HOME / ".ssh"
 ALIAS = "vps-127-0-0-1" if sys.argv[-1:] == ["fresh"] else "guest"
 STATE = SSH / "vps-setup" / (ALIAS + ".state")
-HOST = "127.0.0.1"
+DIRECT = sys.argv[-1] in ("docker", "preinstalled")
+HOST = "198.18.52.2" if DIRECT else "127.0.0.1"
 PENDING = "/var/lib/setup-vps/access-rollback/pending.json"
 BOOT = "/proc/sys/kernel/random/boot_id"
 HOST_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
-FIREWALL = "ufw status | grep -qx 'Status: active' && nft list table inet setup_vps >/dev/null"
+FIREWALL = ("{ grep -qx shared /var/lib/setup-vps/ingress-mode || ufw status | grep -qx 'Status: active'; } "
+            "&& nft list table inet setup_vps >/dev/null")
 
 
 class InterruptedHandoff(Exception):
@@ -158,7 +160,7 @@ def verify_health(selected):
             require(complete and data["ssh"] == data["firewall"] == "running"
                     and isinstance(data["cpu"], (int, float)) and isinstance(data["ram"], list)
                     and isinstance(data["disk"], list), "health over pinned SSH")
-            require(("docker" in data) == panel and ("speedtest" in data) == ("speedtest" in selected),
+            require(("docker" in data) == (panel or "docker" in selected) and ("speedtest" in data) == ("speedtest" in selected),
                     "health uses only the verified plan")
             if panel:
                 require(data["docker"] == data["postgres"] == data["panel"] == "running"
@@ -490,6 +492,8 @@ def exercise_speedtest(scenario, state):
             require(panel_snapshot(state) == panel, "panel preserved on addition")
         else:
             panel = panel_snapshot(state, seed=True)
+    elif "docker" in state["apps"]:
+        require(console("test ! -d /root/3x-ui && docker info >/dev/null && echo OK") == "OK", "Docker without panel")
     else:
         require(console("test ! -d /root/3x-ui && ! command -v docker && echo OK") == "OK", "no panel or Docker")
     binary = verify_speedtest(state)
@@ -520,7 +524,7 @@ def exercise_speedtest(scenario, state):
     after = listeners()
     if after != before:
         low, high = map(int, console("cat /proc/sys/net/ipv4/ip_local_port_range").split())
-        require(panel and containerd_port_changed(before, after, low, high), "unchanged listeners after reboot")
+        require((panel or "docker" in state["apps"]) and containerd_port_changed(before, after, low, high), "unchanged listeners after reboot")
         report("Only the ephemeral loopback port owned by containerd changed")
     report("Post-install reboot passed with intact SSH, application state and listeners")
 
@@ -567,9 +571,11 @@ def smoke(distro, port, scenario):
         "ssh": "none", "speedtest": "speedtest", "retry": "none", "both": "speedtest,3x-ui",
         "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest", "source": "3x-ui", "target": "3x-ui",
         "original": "3x-ui", "fresh": "3x-ui", "maintenance": "3x-ui",
+        "docker": "docker", "preinstalled": "3x-ui,docker",
+        "docker-speedtest": "docker,speedtest", "all": "docker,speedtest,3x-ui",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
-                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
+                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected, reboot="now")
     if scenario == "fresh" and os.environ.get("SETUPVPS_TEST_INSTALLED") == "1":
         from . import installed_wizard, server_drill
 
@@ -580,10 +586,16 @@ def smoke(distro, port, scenario):
         verify_health(selected)
         return server_drill.drill(vm, scenario, shared)
 
+    bootstrap = installer
+    if scenario == "original" and os.environ.get("SETUPVPS_TEST_BASELINE"):
+        # The old exporter must run against a real legacy deployment. It cannot
+        # validate the newer bridge-scoped policy. Keep the target on this PR.
+        from pre_docker.setupvps import installer as bootstrap
+        report("Creating the legacy wizard source with 1e22bea")
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
-    interrupt = scenario == "ssh"
-    desktop = interrupt and distro != "debian"
+    interrupt = scenario in ("ssh", "preinstalled")
+    desktop = scenario == "ssh" and distro != "debian"
     if desktop:
         from setupvps.desktop.backend import DesktopBackend
         from setupvps.desktop.install import InstallRequest
@@ -603,7 +615,8 @@ def smoke(distro, port, scenario):
         nonlocal original, proved
         state = options["state"]
         if original is None:
-            forward(selected)
+            if not DIRECT:
+                forward(selected)
             original = identity(profiles.read_state(STATE))
         if params:  # Existing-installation probes may legitimately fail after rollback.
             return check_key(host, selected, key, *params, **options)
@@ -620,11 +633,13 @@ def smoke(distro, port, scenario):
         if firewall:
             require(console("cat /var/lib/setup-vps/installation") == state["installation"], "installation ID")
             proved = True
-            report("Fresh SSH login through active UFW and nftables passed")
+            report("Fresh SSH login through the active firewall passed")
         return ok
 
     def phase(name, checkpoint):
         nonlocal active_phase
+        if name == "ask_reboot":
+            return True  # Explicit authorization for this disposable guest only.
         active_phase = name
         if name in {"profile", "preflight", "ssh", "firewall", "packages", "reboot", "alias", "speedtest",
                     "build", "database", "panel", "tunnel"}:
@@ -645,11 +660,31 @@ def smoke(distro, port, scenario):
         if desktop:
             return request.run(backend, lambda _: None, phase)
         with RunLog(HOME, "guest", on_phase=phase) as log:
-            return installer.install(args, log)
+            return bootstrap.install(args, log)
 
     # A new desktop must create its own key and record the provider pin.
     generate = public_key if scenario == "fresh" else prepare_key
-    with patch.object(openssh, "public_key", generate), patch.object(openssh, "check_key", check):
+    with patch.object(bootstrap.openssh, "public_key", generate), patch.object(bootstrap.openssh, "check_key", check), \
+            contextlib.ExitStack() as cleanup:
+        vm = sys.modules[__name__]
+        if scenario in ("preinstalled", "docker"):
+            from . import docker_drill
+            preinstalled = scenario == "preinstalled"
+            if not preinstalled:
+                attempt()
+                verify(profiles.read_state(STATE), original, host_key, boot, selected)
+                verify_health(selected)
+                from .server_drill import metadata_only
+                metadata_only(vm)
+            else:
+                args.vpn_port = docker_drill.PUBLIC
+                args.check_tcp = [docker_drill.PUBLIC, 41002]
+            monitor = cleanup.enter_context(docker_drill.prepare(vm, preinstalled))
+            services = docker_drill.snapshot(vm)
+            monitor.observe("before", 30)
+            require(docker_drill.snapshot(vm) == services, "stable containers throughout baseline")
+            report("Baseline verified before SSH and package changes")
+            monitor.stage = "during"
         if interrupt:
             try:
                 attempt()
@@ -671,6 +706,10 @@ def smoke(distro, port, scenario):
                 report("Retrying the original desktop request")
             report("Rollback and fresh provider login passed, resuming the saved profile")
             interrupt = False
+        if scenario in ("preinstalled", "docker"):
+            state = docker_drill.paused_update(vm, args, attempt, monitor, preinstalled, services)
+            verify(state, original, host_key, boot, selected)
+            return docker_drill.finish(vm, state, monitor)
         if scenario == "maintenance":
             from .maintenance_drill import previous_release
             with previous_release(HOME):
@@ -680,11 +719,13 @@ def smoke(distro, port, scenario):
     require(proved, "post-firewall proof")
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
+    if bootstrap is not installer:
+        require(console("test ! -e /var/lib/setup-vps/ingress-mode && echo OK") == "OK", "legacy firewall")
     verify_health(selected)
     if scenario in ("source", "target", "original", "fresh", "maintenance"):
         from .server_drill import drill
         return drill(sys.modules[__name__], scenario, Path(os.environ["SETUPVPS_DRILL"]))
-    if scenario in ("ssh", "speedtest"):
+    if scenario in ("ssh", "speedtest", "docker-speedtest"):
         from .server_drill import metadata_only
         metadata_only(sys.modules[__name__])
     if scenario == "panel":
@@ -726,12 +767,23 @@ if __name__ == "__main__":
                         code = re.search(r"exit code: (\d{1,3})\b", line)
                         if code:
                             report("Build step exit " + code[1])
+            for field in ("health", "status", "restarts", "ports", "configured", "networks", "started", "policy"):
+                if f"({field})." in diagnostic:
+                    report("Workload check " + field)
+            for label in ("fail2ban-client", "apt-get", "docker inspect", "docker compose", "docker buildx",
+                          "systemctl", "nft", "dpkg", "ufw", "python3", "ssh", "docker"):
+                failure = re.search(re.escape(label) + r"(?: [a-z-]+)? (?:exited with code|завершился с кодом) (\d+)",
+                                    diagnostic)
+                if failure:
+                    report(f"Guest command {label} exit {failure[1]}")
             for hint in ("APT", "certificate", "resolve", "timed out", "403 Forbidden", "host key",
                          "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service",
                          "429", "toomanyrequests", "network is unreachable", "connection reset", "unexpected EOF",
                          "failed to fetch", "failed to solve", "no space left", "npm error", "proxy.golang.org",
                          "registry-1.docker.io", "auth.docker.io", "failed to authorize", "failed to resolve source metadata",
                          "failed to fetch anonymous token", "unexpected status", "unauthorized", "denied", "forbidden",
+                         "no installation candidate", "unmet dependencies", "could not get lock", "not installable",
+                         "blocked", "Protected service", "unable to correct", "unable to locate package",
                          "temporary error", "try again later", "unable to select packages", "temporary failure",
                          "alpinelinux.org", "registry.npmjs.org", "npm ERR!", "ECONNRESET", "EAI_AGAIN", "go: ",
                          "DockerInit.sh", "curl: (", "failed to resolve reference", "network error", "I/O timeout",

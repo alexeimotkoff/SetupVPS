@@ -66,8 +66,9 @@ class ApplicationsTests(unittest.TestCase):
             for selection, settings, expected in (
                 ("2", [], ["speedtest"]),
                 ("2,1,2", ["443", "/fixture/"], ["3x-ui", "speedtest"]),
-                ("3", [], ["diagnostics"]),
-                ("3,1", ["443", "/fixture/"], ["3x-ui", "diagnostics"]),
+                ("3", [], ["docker"]),
+                ("4", [], ["diagnostics"]),
+                ("4,1", ["443", "/fixture/"], ["3x-ui", "diagnostics"]),
             ):
                 with self.subTest(selection=selection):
                     code, install, _, error = self.command(
@@ -75,6 +76,22 @@ class ApplicationsTests(unittest.TestCase):
                     )
                     self.assertEqual(code, 0, error)
                     self.assertEqual(install.call_args.args[0].apps, expected)
+
+    def test_all_eight_plans_preserve_catalog_order_and_implicit_dependency(self):
+        for mask in range(8):
+            apps = [name for n, name in enumerate(("3x-ui", "speedtest", "docker")) if mask & 1 << n]
+            with self.subTest(apps=apps):
+                code, install, _, error = self.command(
+                    "203.0.113.10", "--alias", "demo", "--apps", ",".join(reversed(apps * 2)) or "none",
+                    "--reboot", "defer")
+                self.assertEqual(code, 0, error)
+                self.assertEqual(install.call_args.args[0].apps, apps)
+                self.assertEqual(provision.port_roles(apps),
+                                 ["ssh", "panel", "inbound"] if mask & 1 else ["ssh"])
+                state = {"apps": apps}
+                for app in apps:
+                    installer.prepare_app_credentials(state, app, {})
+                self.assertEqual("db" in state, bool(mask & 1))
 
     def test_explicit_choices_are_normalized_before_install(self):
         for flags, expected in (

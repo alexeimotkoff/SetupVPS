@@ -152,9 +152,22 @@ class SshBootPolicyTests(unittest.TestCase):
         provision.reboot_system("before", confirm=False)
 
         self.assertIn(("/usr/sbin/sshd", "-T"), self.commands)
-        self.assertIn(("systemctl", "--no-block", "reboot"), self.commands)
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
         for cmd in self.commands:
             self.assertFalse(cmd[0] == "systemctl" and {"start", "stop", "restart"}.intersection(cmd), cmd)
+
+    def test_failed_fresh_login_after_upgrade_stops_before_consent(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        self.properties["ssh.service"]["UnitFileState"] = "enabled"
+        self.properties["ssh.socket"]["UnitFileState"] = "disabled"
+        self.boot = {"ssh.service"}
+        with patch.object(provision, "wait_key", side_effect=RuntimeError("new login")) as login, \
+                patch.object(provision, "reboot_consent") as consent:
+            with self.assertRaisesRegex(RuntimeError, "new login"):
+                provision.reboot_system("before", hostkey="pinned")
+            login.assert_called_once_with(22512, "pinned", final=True)
+            consent.assert_not_called()
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
 
     def test_reboot_keeps_a_service_only_installation_with_an_unused_vendor_socket(self):
         (self.root / "ports.json").write_text(json.dumps(self.ports))
@@ -162,7 +175,7 @@ class SshBootPolicyTests(unittest.TestCase):
         self.properties["ssh.socket"]["UnitFileState"] = "disabled"
         self.boot = {"ssh.service"}
         provision.reboot_system("before", confirm=False)
-        self.assertIn(("systemctl", "--no-block", "reboot"), self.commands)
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
 
     def test_resumed_old_journal_snapshots_policy_files_before_repair_and_restores_on_lost_ack(self):
         before_main, before_binds = self.main.read_bytes(), self.binds.read_bytes()
@@ -309,12 +322,23 @@ class SshRebootTests(unittest.TestCase):
             Path("config"), "key", None, self.log, None, expect_new_boot=expect_new_boot, resume=True,
         )
 
+    def test_no_consent_or_dismissed_prompt_always_defers(self):
+        for choice in (None, "defer", lambda _: None):
+            self.args.reboot = choice
+            self.session.stdin.reset_mock()
+            self.assertIsNone(self.provision([{"reboot": OLD_BOOT}, {"deferred": True}], 0))
+            self.session.stdin.write.assert_any_call(b"STATE SAVED\n")
+            self.session.stdin.write.assert_any_call(b"DEFER\n")
+            self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
+            self.assertNotIn("os_update_boot", self.state)
+
     def test_announced_reboot_is_pending_until_a_different_boot_is_confirmed(self):
+        self.args.reboot = "now"
         for code in (0, 255, 4294967295):
             with self.subTest(code=code):
                 self.session.stdin.reset_mock()
                 self.assertEqual(self.provision([{"reboot": OLD_BOOT}], code), OLD_BOOT)
-                self.session.stdin.write.assert_any_call(b"REBOOT OK\n")
+                self.session.stdin.write.assert_any_call(b"REBOOT NOW\n")
                 self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
                 self.assertNotIn("os_update_boot", self.state)
 
@@ -347,7 +371,7 @@ class SshRebootTests(unittest.TestCase):
             profiles.save_state.side_effect = lambda path, state: saved.append(json.loads(json.dumps(state)))
 
             def lose_ack(data):
-                if data == b"REBOOT OK\n":
+                if data == b"STATE SAVED\n":
                     self.assertEqual(saved[-1]["os_reboot_from"], OLD_BOOT)
                     raise BrokenPipeError
 
@@ -375,6 +399,7 @@ class SshRebootTests(unittest.TestCase):
                 self.provision(events, code)
 
     def test_optional_failure_survives_reboot_without_downloading_again(self):
+        self.args.reboot = "now"
         self.state["speedtest"] = True
         self.provision([{"speedtest": {"error": "read timed out"}}, {"reboot": OLD_BOOT}], 255)
         self.assertEqual(self.state.get("speedtest_status"), "failed")
@@ -394,13 +419,15 @@ class SshRebootTests(unittest.TestCase):
         self.assertNotIn("speedtest_status", self.state)
         self.log.note.assert_any_call("Speedtest by Ookla 1.2")
 
-    def configured_update(self, events, code, probes):
-        self.session.stdout = server_output("SETUPVPS-ROOT-READY", events)
+    def configured_update(self, events, code, probes, *, choice="now"):
+        self.session.stdout = server_output("SETUPVPS-SU " + INSTALLATION + "\nSETUPVPS-ROOT-READY", events)
+        if any("reboot" in event for event in events):
+            probes.insert(1, (0, f"{INSTALLATION}\n{OLD_BOOT}\n{INSTALLATION}\n{OLD_BOOT}\n"))
         self.session.wait.return_value = code
         replies = [subprocess.CompletedProcess("ssh", rc, out.encode()) for rc, out in probes]
         with patch.object(installer, "staged_system_update", return_value=contextlib.nullcontext("update")), \
                 patch.object(subprocess, "run", side_effect=replies), patch.object(installer.time, "sleep"):
-            installer.update_configured_system("192.0.2.1", "identity", None, self.state, Path("state"), self.log)
+            installer.update_configured_system("192.0.2.1", "identity", None, self.state, Path("state"), self.log, reboot=choice)
 
     def test_configured_update_retries_disconnected_probes_and_waits_for_a_new_boot(self):
         initial = f"{INSTALLATION}\n{OLD_BOOT}\n"
@@ -412,6 +439,25 @@ class SshRebootTests(unittest.TestCase):
                 self.configured_update([{"reboot": OLD_BOOT}], session_code, probes)
                 self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
                 self.assertNotIn("os_reboot_from", self.state)
+
+    def test_configured_defer_again_then_manual_reboot(self):
+        self.state.update(verified=True, speedtest=False)
+        marker = f"{INSTALLATION}\n{OLD_BOOT}\n"
+        for choice in ("defer", lambda _: None):
+            self.session.stdin.reset_mock()
+            self.configured_update([{"reboot": OLD_BOOT}, {"deferred": True}], 0,
+                                   [(0, marker + marker)], choice=choice)
+            self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
+            self.assertNotIn("os_update_boot", self.state)
+            self.session.stdin.write.assert_any_call(b"STATE SAVED\n")
+            self.session.stdin.write.assert_called_with(b"DEFER\n")
+        self.session.stdin.reset_mock()
+        with patch.object(installer, "verify_configured_boot") as verify:
+            self.configured_update([], 0, [(0, f"{INSTALLATION}\n{NEW_BOOT}\n" + marker)])
+        verify.assert_called_once()
+        self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
+        self.assertNotIn("os_reboot_from", self.state)
+        self.session.stdin.write.assert_not_called()
 
     def test_configured_update_rejects_a_disconnect_before_the_reboot_event(self):
         with self.assertRaisesRegex(ValueError, "кодом 4294967295"):

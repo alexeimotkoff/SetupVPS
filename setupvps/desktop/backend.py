@@ -680,7 +680,7 @@ class DesktopBackend:
                 result = installer.add_applications(
                     alias, selected, log, app_settings=settings, expected_installation=state["installation"],
                     unlock=lambda current, identity: unlock_profile(current, identity, progress),
-                    guard=guard, expected_host=state["host"],
+                    guard=guard, expected_host=state["host"], check_tcp=state.get("check_tcp"),
                 )
                 self.disconnect(alias, state["installation"])
                 return result

@@ -2,6 +2,8 @@ import importlib.util
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -13,7 +15,7 @@ if QT_AVAILABLE:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QTextCursor
-    from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
+    from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QScrollArea
 
     from setupvps.desktop.ui import InstallProgress, ProfilePage, stylesheet
 
@@ -49,6 +51,56 @@ for index in range(100_000):
         self.addCleanup(delete_widget, scroll)
         self.app.processEvents()
         return scroll, page
+
+    def test_docker_choices_and_operator_ports_in_both_languages(self):
+        from setupvps.desktop.forms import ApplicationChoices
+
+        for language in ("ru", "en"):
+            with patch.dict(os.environ, SETUPVPS_LANGUAGE=language):
+                picker = ApplicationChoices()
+                self.addCleanup(delete_widget, picker)
+                self.assertEqual(tuple(picker.checks), ("3x-ui", "speedtest", "docker"))
+                self.assertIn("3x-ui", picker.checks["docker"].text())
+                self.assertEqual(picker.approved_ports(), ())
+                for mask in range(8):
+                    selected = [k for n, k in enumerate(picker.checks) if mask & (1 << n)]
+                    for key, check in picker.checks.items():
+                        check.setChecked(key in selected)
+                    self.assertEqual(picker.selected(), selected)
+                picker.findChild(QLineEdit, "approvedTcpPorts").setText("443, 8443,443")
+                self.assertEqual(picker.approved_ports(), (443, 8443))
+                recheck = ApplicationChoices(installed=["docker"])
+                self.addCleanup(delete_widget, recheck)
+                self.assertEqual(recheck.selected(), [])
+                recheck.checks["docker"].click()
+                self.assertEqual(recheck.selected(), ["docker"])
+
+    def test_reboot_approval_is_required_again_on_each_attempt(self):
+        for language in ("ru", "en"):
+            with self.subTest(language=language), patch.dict(os.environ, SETUPVPS_LANGUAGE=language):
+                _, page = self.progress()
+                page.request = object()
+                for choice in ("deferReboot", "rebootNow", "close"):
+                    phase, result = page.begin(), []
+                    worker = threading.Thread(target=lambda: result.append(phase("ask_reboot", "192.0.2.10")), daemon=True)
+                    worker.start()
+                    try:
+                        deadline = time.monotonic() + 3
+                        while not page.reboot_note.isVisible() and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        self.assertTrue(page.reboot_note.isVisible())
+                        self.assertEqual(page.reboot_note.text(), "192.0.2.10")
+                        self.assertTrue(worker.is_alive())
+                        if choice == "close":
+                            page.decide(False)
+                        else:
+                            page.findChild(QPushButton, choice).click()
+                    finally:
+                        page.decide(False)
+                        worker.join(3)
+                    self.assertEqual(result, [choice == "rebootNow"])
+                    self.assertFalse(page.reboot_note.isVisible())
 
     def test_long_messages_fit_inside_the_window_and_follow_the_last_line(self):
         scroll, page = self.progress()

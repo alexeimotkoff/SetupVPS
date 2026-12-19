@@ -21,7 +21,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import applications as catalog
-from . import openssh, profiles, server
+from . import availability, openssh, profiles, server
+from .reboot import authenticate_update, decide_reboot, record_updated_boot, updated_boot, verify_configured_boot
 from .applications import (
     APPLICATIONS, DEFAULT_APPS, PANEL_APP, SPEEDTEST_APP, app_forwards, installed_apps, parse_app_ids, planned_apps,
 )
@@ -102,12 +103,17 @@ def receipt(alias, host, key, state, *, sshdir=None):
     ports = state.get("ports")
     verified = state.get("verified", False)
     has_panel = PANEL_APP in profiles.connection_apps(state)
-    if verified:
+    if state.get("os_reboot_from"):
+        status = tr("Ожидает перезагрузки", "Reboot pending")
+    elif verified:
         status = tr("Установка завершена", "Installation complete")
     else:
         status = tr("Установка прервана · данные для восстановления", "Installation interrupted · recovery details")
     sections = [tr("SetupVPS · {}\nСервер    {} · {}", "SetupVPS · {}\nServer    {} · {}").format(status, alias, host)]
 
+    sections.extend(availability.port_notice(change) for change in state.get("port_changes", []))
+    if verified and "docker" in installed_apps(state):
+        sections.append(tr("Docker Engine и CLI проверены", "Docker Engine and CLI verified"))
     if verified:
         sections.append(tr("1. Подключитесь к VPS из терминала\n   ssh {}",
                            "1. Connect to the VPS from a terminal\n   ssh {}").format(alias))
@@ -330,23 +336,6 @@ def check_private_panel(host, port, local_port, base_path):
     return unclear
 
 
-def updated_boot(lines, installation):
-    if len(lines) < 2 or lines[0] != installation:
-        raise ValueError(tr(
-            "После обновления не подтверждён идентификатор VPS",
-            "Could not verify the VPS installation ID after the update",
-        ))
-    current = str(uuid.UUID(lines[1]))
-    if len(lines) == 2:
-        return None
-    if len(lines) < 4 or lines[2] != installation:
-        raise ValueError(tr(
-            "VPS не подтвердил запись об обновлении ОС",
-            "The VPS did not confirm the OS update record",
-        ))
-    return current if current != str(uuid.UUID(lines[3])) else None
-
-
 def set_speedtest_status(state, status):
     state["speedtest"] = True
     state.setdefault("app_status", {})[SPEEDTEST_APP] = status
@@ -365,18 +354,6 @@ def record_speedtest_result(statepath, state, log, result):
         error = result.get("error") or tr("VPS не подтвердил версию.", "The VPS did not report the version.")
         log.write(tr("ПРЕДУПРЕЖДЕНИЕ", "WARNING"), f"{speedtest_warning()} {error}")
         set_speedtest_status(state, "failed")
-    profiles.save_state(statepath, state)
-
-
-def record_updated_boot(statepath, state, current):
-    current = str(uuid.UUID(current))
-    if current == state.get("os_reboot_from"):
-        raise ValueError(tr(
-            "VPS всё ещё работает с прежним идентификатором загрузки",
-            "The VPS is still running with its previous boot ID",
-        ))
-    state["os_update_boot"] = current
-    state.pop("os_reboot_from", None)
     profiles.save_state(statepath, state)
 
 
@@ -435,7 +412,7 @@ exec(compile(source, "provision.py", "exec"), {"__name__": "__main__", "__file__
 
 @contextlib.contextmanager
 def staged_system_update(ssh, username, installation, errors, *, unattended=False, speedtest=True,
-                         apt_security_mirror=None):
+                         apt_security_mirror=None, verify_boot=None):
     source = (server.DIRECTORY / "provision.py").read_bytes()
     upload = remote_command("/usr/bin/python3", "-IB", "-c", STAGE_UPDATE_SOURCE, str(len(source)))
     guard = (
@@ -458,6 +435,10 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
         "/usr/bin/python3", "-IuB", "-c", STAGED_UPDATE_LOADER, path, str(len(source)),
         hashlib.sha256(source).hexdigest(), installation,
     ]
+    if verify_boot:
+        loader_args.extend(["--verify-boot", verify_boot])
+    elif availability.CURRENT.get():
+        loader_args.append("--check-services")
     if not speedtest:
         loader_args.append("--no-speedtest")
     if apt_security_mirror is not None:
@@ -478,9 +459,11 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
         raise
 
 
-def update_configured_system(host, identity, trust, state, statepath, log, *, unattended=False):
+def update_configured_system(host, identity, trust, state, statepath, log, *, unattended=False, reboot=None):
     installation = str(uuid.UUID(state["installation"]))
     username = state["username"]
+    # The update protocol needs an authenticated bidirectional pipe for the decision.
+    unattended = unattended or "root" in state
     options = [
         "BatchMode=yes",
         "IdentitiesOnly=yes",
@@ -508,7 +491,11 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
     speedtest = state.get("speedtest", SPEEDTEST_APP in planned_apps(state))
     record = "/etc/setup-vps-os-update-v1"
 
+    last_boot = None
+
     def check():
+        nonlocal last_boot
+        last_boot = None
         version_cmd = ""
         if speedtest:
             version_cmd = "; " + SPEEDTEST_PROBE
@@ -536,6 +523,8 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
             ))
         lines = r.stdout.decode("utf-8", errors="replace").strip().splitlines()
         current = updated_boot(lines, installation)
+        if len(lines) >= 4:
+            last_boot = str(uuid.UUID(lines[1]))
         version = lines[4] if len(lines) > 4 and re.match(SPEEDTEST_VERSION, lines[4]) else None
         return current, version
 
@@ -562,19 +551,7 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                     creationflags=openssh.NO_WINDOW if unattended else 0,
                 ) as process:
             if unattended:
-                marker = ("SETUPVPS-SU " + installation).encode("ascii")
-                if not any(raw.strip() == marker for raw in process.stdout):
-                    raise ValueError(tr(
-                        "Не удалось подтвердить установку VPS перед входом под root.",
-                        "Could not verify the VPS installation before switching to root.",
-                    ))
-                process.stdin.write(state["root"].encode("ascii") + b"\n")
-                process.stdin.close()
-                if not any(raw.strip() == b"SETUPVPS-ROOT-READY" for raw in process.stdout):
-                    raise ValueError(tr(
-                        "VPS не подтвердил вход через su под root.",
-                        "The VPS did not confirm root access through su.",
-                    ))
+                authenticate_update(process, installation, state)
             else:
                 wait_for_su(process.stdout)
             requested = False
@@ -585,7 +562,9 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                     log.write("VPS", line)
                     continue
                 item = json.loads(line[len("SETUPVPS ") :])
-                if "progress" in item:
+                if item.get("check_services") is True:
+                    availability.respond(process)
+                elif "progress" in item:
                     phase = item.get("phase")
                     checkpoint = "configured_" + phase if phase in ("update", "reboot") else None
                     log.step("VPS · " + item["progress"], phase=phase, checkpoint=checkpoint)
@@ -596,9 +575,19 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                     if "error" in item["speedtest"]:
                         speedtest = False
                 elif "reboot" in item:
-                    state["os_reboot_from"] = str(uuid.UUID(item["reboot"]))
-                    profiles.save_state(statepath, state)
-                    requested = True
+                    before = str(uuid.UUID(item["reboot"]))
+                    if not unattended:
+                        raise ValueError(tr("Для продолжения восстановите профиль root.", "Restore the root profile to resume."))
+                    # A second pinned login must still see this installation and the just-saved OS record.
+                    current, _ = check()
+                    if current or last_boot != before:
+                        raise ValueError(tr("Не подтверждён новый вход SSH перед перезагрузкой.",
+                                            "Fresh SSH login before reboot was not verified."))
+                    requested = decide_reboot(process, host, state, statepath, before, reboot, log)
+                elif item.get("deferred") is True and not requested and state.get("os_reboot_from"):
+                    if process.wait(timeout=30):
+                        raise ValueError(tr("Ошибка завершения обновления.", "Could not finish the update session."))
+                    return
                 elif "error" in item:
                     raise ValueError(item["error"])
             code = process.wait()
@@ -631,6 +620,8 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
         )})
     elif speedtest and SPEEDTEST_APP not in installed_apps(state):
         record_speedtest_result(statepath, state, log, {"version": version})
+    if state.get("verified") and state.get("os_reboot_from"):
+        verify_configured_boot(ssh, state, current, log, staged_system_update)
     record_updated_boot(statepath, state, current)
     log.note(tr(
         "Новая загрузка VPS и вход по ключу подтверждены.",
@@ -865,6 +856,8 @@ def install(args, log, *, guard=None):
         vpn_port = panel_settings.get("vpn_port")
         if vpn_port is not None:
             assigned = state.get("ports", {}).get("inbound")
+            if any(role == "inbound" and old == vpn_port for role, old, _ in state.get("port_changes", [])):
+                vpn_port = assigned
             if assigned is not None and assigned != vpn_port:
                 raise ValueError(tr(
                     "Для этой установки уже назначен порт VPN {}/tcp.",
@@ -918,7 +911,8 @@ def install(args, log, *, guard=None):
         identity = sshdir / key
         shared = state.get("layout") == 3
         trust = profiles.trust_option(key, state)
-        needs_system_update = not state.get("os_update_boot") or state.get("speedtest_status") == "pending"
+        needs_system_update = (not state.get("os_update_boot") or bool(state.get("os_reboot_from"))
+                               or state.get("speedtest_status") == "pending")
         checkpoint = saved_install_checkpoint(state, needs_system_update)
         log.step(tr("ПК · Подготовка ключа SSH", "PC · Preparing the SSH key"),
                  phase="profile", checkpoint=checkpoint)
@@ -991,7 +985,7 @@ def install(args, log, *, guard=None):
                     )
                 )
         if not finished:
-            with log.ssh_stderr() as errors:
+            with log.ssh_stderr() as errors, availability.ServiceChecks(host, getattr(args, "check_tcp", None), log):
                 secured = state.get("cutover") and openssh.check_key(
                     host,
                     state["ports"]["ssh"],
@@ -1060,9 +1054,15 @@ def install(args, log, *, guard=None):
                     )
         elif needs_system_update:
             unattended = {"unattended": True} if desktop is not None else {}
-            update_configured_system(host, identity, trust, state, statepath, log, **unattended)
+            with availability.ServiceChecks(host, getattr(args, "check_tcp", None), log):
+                update_configured_system(host, identity, trust, state, statepath, log,
+                                         reboot=getattr(args, "reboot", None), **unattended)
             updated_existing = True
-        if not state.get("os_update_boot") or state.get("os_reboot_from"):
+        if state.get("os_reboot_from"):
+            log.note(tr("Ожидает перезагрузки. Перезагрузите VPS вручную и продолжите с тем же IP и алиасом.",
+                        "Reboot pending. Reboot the VPS manually and resume with the same IP and alias."))
+            return state
+        if not state.get("os_update_boot"):
             raise ValueError(tr(
                 "VPS не подтвердил загрузку после обновления ОС",
                 "The VPS did not confirm a new boot after the OS update",
@@ -1455,6 +1455,7 @@ def provision(
         "speedtest": SPEEDTEST_APP in payload_ids and not getattr(args, "skip_speedtest", False),
         "apt_security_mirror": apt_security_mirror,
         "bootstrap_user": args.bootstrap_user,
+        "check_services": bool(availability.CURRENT.get()),
         "expect_new_boot": expect_new_boot,
         "resume": resume,
         "application_source": Path(catalog.__file__).read_text(encoding="utf8"),
@@ -1513,7 +1514,9 @@ def provision(
             if not line.startswith(b"SETUPVPS "):
                 continue
             event = json.loads(line[len(b"SETUPVPS ") :])
-            if "progress" in event:
+            if event.get("check_services") is True:
+                availability.respond(process)
+            elif "progress" in event:
                 log.step("VPS · " + event["progress"], phase=event.get("phase"))
             elif "info" in event:
                 log.note(event["info"])
@@ -1529,10 +1532,10 @@ def provision(
                             "The VPS requested another reboot instead of confirming a new boot ID",
                         )
                     )
-                state["os_reboot_from"] = reboot
-                profiles.save_state(statepath, state)
-                process.stdin.write(b"REBOOT OK\n")
-                process.stdin.flush()
+                if not decide_reboot(process, host, state, statepath, reboot, getattr(args, "reboot", None), log):
+                    reboot = None
+            elif event.get("deferred") is True and state.get("os_reboot_from") and not reboot:
+                completed = True
             elif "system_ready" in event:
                 record_updated_boot(statepath, state, event["system_ready"])
                 log.note(tr(
@@ -1559,20 +1562,9 @@ def provision(
                         "Сеанс установки вернул недопустимые порты",
                         "Invalid ports from bootstrap session",
                     ))
-                if request["vpn_port"] is not None and ports["inbound"] != request["vpn_port"]:
-                    raise ValueError(
-                        tr(
-                            "VPS вернул порт VPN {} вместо {}.",
-                            "The VPS returned VPN port {} instead of {}.",
-                        ).format(ports['inbound'], request['vpn_port'])
-                    )
+                availability.verify_port_changes(state, ports, request, event.get("port_changes"), log)
                 original = config.read_bytes() if config.exists() else b""
                 saved = state.get("ports", {})
-                if any(saved[k] != v for k, v in ports.items() if k in saved):
-                    raise ValueError(tr(
-                        "Порты сервера отличаются от сохранённых при установке",
-                        "Remote ports differ from the saved setup",
-                    ))
                 allocated = {**saved, **ports}
                 for app_id in deployment:
                     for local, remote_role in APPLICATIONS[app_id].forwards:
@@ -1580,7 +1572,10 @@ def provision(
                             allocated[local] = local_port(original, set(allocated.values()), config)
                 if saved != allocated:
                     state["ports"] = allocated
-                    if add_apps is not None and request["vpn_port"] is not None:
+                    if request["vpn_port"] is not None or event.get("port_changes"):
+                        request["vpn_port"] = ports["inbound"]
+                        if "desktop" in state:
+                            state["desktop"]["vpn_port"] = ports["inbound"]
                         state["vpn_port"] = ports["inbound"]
                         state.setdefault("app_settings", {}).setdefault(PANEL_APP, {})["vpn_port"] = ports["inbound"]
                     profiles.save_state(statepath, state)
@@ -1863,6 +1858,9 @@ def saved_app_settings(state, app_id):
 
 def check_saved_app_settings(state, app_id, settings):
     saved = saved_app_settings(state, app_id)
+    if app_id == PANEL_APP and any(role == "inbound" and old == settings.get("vpn_port")
+                                   for role, old, _ in state.get("port_changes", [])):
+        settings = dict(settings, vpn_port=saved.get("vpn_port"))
     if any(saved.get(key) != value for key, value in settings.items()
            if not (app_id == PANEL_APP and key == "vpn_port" and saved.get(key) is None
                    and state.get("app_status", {}).get(app_id) == "pending")):
@@ -1873,7 +1871,7 @@ def check_saved_app_settings(state, app_id, settings):
 
 
 def add_applications(alias, requested, log, *, app_settings=None, unlock=None, expected_installation=None,
-                     apt_security_mirror=None, guard=None, expected_host=None):
+                     apt_security_mirror=None, guard=None, expected_host=None, check_tcp=None):
     """Extend a verified profile and finish any pending checks for the requested apps."""
     if not profiles.SAFE_ALIAS.fullmatch(alias):
         raise ValueError(tr("Недопустимый SSH-алиас", "Invalid SSH alias"))
@@ -1887,8 +1885,8 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         alias = statepath.stem
         state.update(profiles.read_state(statepath, protect_legacy=True, expected_installation=expected_installation,
                                          expected_host=expected_host))
-        if not state.get("verified"):
-            raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
+        if not state.get("verified") or state.get("os_reboot_from"):
+            raise ValueError(tr("Сначала завершите настройку VPS.", "Complete VPS setup first."))
         if profiles.backup_directory(private, alias, state).exists():
             raise ValueError(tr("Для этого алиаса прерван локальный откат.",
                                 "Local rollback was interrupted for this alias."))
@@ -1899,7 +1897,7 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
             if app_id in saved:
                 check_saved_app_settings(state, app_id, settings.get(app_id, {}))
         # A CLI can be removed or installed manually between runs. Recheck it on explicit requests.
-        additions = tuple(app_id for app_id in requested if app_id not in present or app_id == SPEEDTEST_APP)
+        additions = tuple(app_id for app_id in requested if app_id not in present or app_id in (SPEEDTEST_APP, catalog.DOCKER_APP))
         if not additions:
             return state
 
@@ -1943,8 +1941,9 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
             profiles.save_state(statepath, state)
             args = SimpleNamespace(alias=alias, initial_port=22, bootstrap_key=None, bootstrap_user="root",
                                    vpn_port=settings.get(PANEL_APP, {}).get("vpn_port"))
-            provision(args, host, identity, state["key"], state, statepath, config, key, trust, log, errors,
-                      resume=True, add_apps=additions)
+            with availability.ServiceChecks(host, check_tcp, log):
+                provision(args, host, identity, state["key"], state, statepath, config, key, trust, log, errors,
+                          resume=True, add_apps=additions)
 
         # Only the version event can verify Speedtest. An applied base or panel is not proof.
         if SPEEDTEST_APP in additions:

@@ -98,9 +98,12 @@ class Application:
         if not host.shutil.which("docker") or not all(host.installed(p) for p in host.APP_PACKAGES):
             return False
         host.local_docker()
+        if host.command("systemctl", "is-active", "--quiet", "docker.service", check=False, quiet=True):
+            return False
         try:
             detected = host.find_compose(self.template)
-            if host.major_version(host.engine_version()) < 28 or not detected:
+            host.engine_version()
+            if not detected:
                 return False
             host.command("docker", "buildx", "version", quiet=True)
         except RuntimeError:
@@ -151,6 +154,7 @@ class Application:
 
     def install(self, ports, *, adding):
         host = self.host
+        host.check_workloads()
         host.check_stack_ports(ports)
         host.command("systemctl", "start", "setup-vps-xray-logrotate.service")
         host.command("systemctl", "enable", "--now", "setup-vps-xray-logrotate.timer")
@@ -570,7 +574,7 @@ class Stack:
                 "Deployment environment differs from the saved installation",
             ))
 
-    def check_stack_ports(self, ports):
+    def check_stack_ports(self, ports, attempts=3):
         # Docker may publish through DNAT without a listening host socket. Only our own
         # container may occupy a saved port during recovery.
         if __package__:
@@ -578,7 +582,7 @@ class Stack:
         else:
             from vps_ports import check_free
 
-        occupied = set()
+        occupied, conflicts = set(), set()
         running = self.command("docker", "ps", "--no-trunc", "-q", capture=True).splitlines()
         own = ""
         if (self.PROJECT / ".env").is_file() and (self.PROJECT / "compose.yaml").is_file():
@@ -598,10 +602,19 @@ class Stack:
                         number = int(listener["HostPort"])
                         if number in wanted:
                             if container != own:
-                                raise ValueError(self.tr("Порт {}/tcp уже опубликован Docker.",
-                                                    "Docker already publishes port {}/tcp.").format(number))
+                                conflicts.add(number)
                             occupied.add(number)
+        if conflicts:
+            if attempts and hasattr(self, "reassign"):
+                self.reassign(conflicts)
+                return self.check_stack_ports(ports, attempts - 1)
+            raise ValueError(self.tr("Порт {}/tcp уже опубликован Docker.",
+                                     "Docker already publishes port {}/tcp.").format(min(conflicts)))
+        forwarded = self.forwarded_ports("tcp")
         for number in sorted(wanted - occupied):
+            if number in forwarded:
+                raise ValueError(self.tr("Порт {}/tcp занят правилом перенаправления.",
+                                         "A forwarding rule occupies port {}/tcp.").format(number))
             check_free(number, "tcp")
 
     def build_stack(self, compose_yaml, state, ports):
@@ -776,8 +789,11 @@ class Stack:
                 container = self.compose("ps", "-a", "-q", service, capture=True)
                 if container and not self.uses_ingress_bridge(container):
                     recreate.add(service)
+        self.check_workloads()
         self.start_database(recreate="postgres" in recreate)
         first = not (self.DATA / "panel-configured").exists()
+        if hasattr(self, "reassign"):
+            self.check_stack_ports(ports)
         if first:
             self.event(phase="panel", progress=self.tr(
                 "Создание администратора 3x-ui в PostgreSQL",
@@ -788,9 +804,32 @@ class Stack:
             "Запуск контейнера 3x-ui и проверка версий",
             "Starting the 3x-ui container and checking versions",
         ))
+        self.check_workloads()
         if "3xui" in recreate:
             self.compose("up", "-d", "--no-deps", "--force-recreate", "3xui")
-        self.compose("up", "-d")
+        if first and hasattr(self, "reassign") and not migrating:
+            # Close the window between the administrator setup and publication.
+            # Retry a failed up only when Docker now proves a foreign binding.
+            configured_port = ports["panel"]
+            for attempt in range(3):
+                self.check_stack_ports(ports)
+                if configured_port != ports["panel"]:
+                    configured_port = ports["panel"]
+                    initialize_admin(self.compose, username, panel_password(state), configured_port, base_path)
+                    self.check_stack_ports(ports, attempts=0)
+                previous = ports.copy()
+                try:
+                    self.compose("up", "-d")
+                    break
+                except RuntimeError:
+                    if attempt == 2:
+                        raise
+                    self.check_workloads()
+                    self.check_stack_ports(ports)
+                    if previous == ports:
+                        raise
+        else:
+            self.compose("up", "-d")
         if first:
             self.compose("restart", "3xui", quiet=True)
         if self.compose("exec", "-T", "3xui", "/app/x-ui", "-v", capture=True) != self.VERSION:

@@ -45,6 +45,7 @@ class Application(NamedTuple):
 
 PANEL_APP = "3x-ui"
 SPEEDTEST_APP = "speedtest"
+DOCKER_APP = "docker"
 DEFAULT_APPS = (PANEL_APP,)
 APPLICATIONS = {
     PANEL_APP: Application(
@@ -73,6 +74,10 @@ APPLICATIONS = {
     ),
     SPEEDTEST_APP: Application(
         SPEEDTEST_APP, ("Ookla Speedtest CLI", "Ookla Speedtest CLI"), phases=("speedtest",),
+    ),
+    DOCKER_APP: Application(
+        DOCKER_APP, ("Docker Engine и CLI", "Docker Engine and CLI"),
+        dependencies=("docker",), phases=("packages",),
     ),
 }
 

@@ -188,7 +188,7 @@ class ApplicationProvisionTests(unittest.TestCase):
 
                 def command(*args, **kwargs):
                     nonlocal enabled
-                    if args == ("docker", "buildx", "version"):
+                    if args in (("docker", "buildx", "version"), ("systemctl", "is-active", "--quiet", "docker.service")):
                         return 0
                     if args == ("systemctl", "is-enabled", "docker.service"):
                         return enabled
@@ -401,7 +401,9 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertEqual(len(self.versions), 2)
         self.assertEqual(self.download.call_count, 2)
         self.assertEqual(json.loads((self.data / "ports.json").read_text()), req["state"]["ports"])
-        self.assertFalse(any(c[0] in ("docker", "ufw", "nft", "systemctl") for c in self.commands))
+        self.assertFalse(any(c[0] in ("docker", "ufw", "nft", "systemctl") and c not in (
+            ("nft", "-j", "list", "ruleset"), ("nft", "list", "tables"))
+                             for c in self.commands))
 
     def test_joint_request_installs_once_and_rejects_corrupted_cache(self):
         req = self.speedtest_host(panel=True)
@@ -598,16 +600,34 @@ class Application:
                          {"alpha":"verified", "beta":"verified"})
         self.assertEqual((self.data / "dependency").read_text(), "fixture\n")
 
-    def test_docker_nat_conflict_is_rejected_before_allocating_new_ports(self):
+    def test_docker_nat_conflict_replaces_only_the_new_publication(self):
         self.p(provision.shutil, "which", return_value="/usr/bin/docker")
         self.p(provision, "command", side_effect=[0, "other-container",
               '{"80/tcp":[{"HostPort":"20443","HostIp":"0.0.0.0"}]}'])
         self.p(provision, "event")
         path = self.root / "ports.json"
         path.write_text('{"ssh":21001}')
-        with self.assertRaisesRegex(ValueError, "VPN"):
-            provision.assigned_ports(path, None, 20443, extend=True)
-        self.assertEqual(json.loads(path.read_text()), {"ssh": 21001})
+        ports = provision.assigned_ports(path, None, 20443, extend=True)
+        self.assertEqual(ports["ssh"], 21001)
+        self.assertNotIn(20443, ports.values())
+        self.assertEqual(json.loads(path.read_text()), ports)
+
+    def test_explicit_docker_conflict_retries_are_bounded(self):
+        self.p(provision, "docker_reserved_ports", return_value={20443, 10001})
+        random = self.p(provision.secrets, "randbelow", return_value=0)
+        path = self.root / "ports.json"
+        with self.assertRaises(RuntimeError):
+            provision.assigned_ports(path, 22, 20443)
+        self.assertFalse(path.exists())
+        self.assertLessEqual(random.call_count, 256)
+
+    def test_udp_only_publication_does_not_consume_a_tcp_port(self):
+        self.p(provision.shutil, "which", return_value="/usr/bin/docker")
+        self.p(provision, "command", side_effect=[0, "other",
+              '{"80/udp":[{"HostPort":"23456","HostIp":"::"}]}'])
+        self.p(provision, "probe_port")
+        ports = provision.assigned_ports(self.root / "ports.json", 22, 23456)
+        self.assertEqual(ports["inbound"], 23456)
 
     def test_database_using_host_network_fails_isolation_check_even_without_published_ports(self):
         ports = {"ssh": 22001, "panel": 22002, "inbound": 443}

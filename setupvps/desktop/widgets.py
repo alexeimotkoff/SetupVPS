@@ -276,10 +276,10 @@ class InstallProgress(QWidget):
         if self.restoring:
             self.plan = label(summary(request.recovery.info) + "\n\n" + tr(
                 "Проверены ресурсы, порты и источники установки. Мастер изменит SSH-доступ и пароли, "
-                "перезагрузит VPS, установит приложения и заменит базу, файлы и порты VPN. "
+                "запросит разрешение на перезагрузку VPS, установит приложения и заменит базу, файлы и порты VPN. "
                 "Ожидается перерыв в работе VPN. ",
                 "Resources, ports and installation sources checked. Setup will change SSH access and passwords, "
-                "reboot, install applications and replace the database, files and VPN ports. Expect VPN downtime. ")
+                "ask before rebooting, install applications and replace the database, files and VPN ports. Expect VPN downtime. ")
                 + endpoint_hint(), "hint")
             layout.addWidget(self.plan)
             choices = QHBoxLayout()
@@ -292,6 +292,18 @@ class InstallProgress(QWidget):
             choices.addStretch()
             layout.addLayout(choices)
             self.show_plan(False)
+        self.reboot_note = label("", "hint")
+        self.reboot_now = button(tr("Перезагрузить сейчас", "Reboot now"), "rebootNow",
+                                 lambda: self.reboot_choice(True))
+        self.reboot_later = button(tr("Отложить перезагрузку", "Defer reboot"), "deferReboot",
+                                   lambda: self.reboot_choice(False))
+        layout.addWidget(self.reboot_note)
+        decisions = QHBoxLayout()
+        decisions.addWidget(self.reboot_later)
+        decisions.addWidget(self.reboot_now)
+        decisions.addStretch()
+        layout.addLayout(decisions)
+        self.show_reboot(False)
         layout.addWidget(self.history, 1)
         actions = QHBoxLayout()
         self._retry = button("", "retryInstallation", on_retry, primary=True)
@@ -340,7 +352,19 @@ class InstallProgress(QWidget):
         for widget in (self.plan, self.approve, self.decline):
             widget.setVisible(visible)
 
+    def show_reboot(self, visible):
+        for widget in (self.reboot_note, self.reboot_later, self.reboot_now):
+            widget.setVisible(visible)
+
+    def reboot_choice(self, now):
+        if not self.reboot_answer.is_set():
+            self.reboot_approved = now
+            self.reboot_answer.set()
+        self.show_reboot(False)
+
     def decide(self, approved):
+        if not approved and hasattr(self, "reboot_answer"):
+            self.reboot_choice(False)
         if self.restoring and not self.decision.is_set():
             self.approved = approved
             self.show_plan(False)
@@ -348,6 +372,12 @@ class InstallProgress(QWidget):
 
     @Slot(str, str)
     def set_phase(self, phase, checkpoint):
+        if phase == "ask_reboot":
+            if self.request and not self.reboot_answer.is_set():
+                self.reboot_note.setText(checkpoint)
+                self.show_reboot(True)
+                self.reboot_later.setFocus()
+            return
         if self.restoring and phase == "confirm" and not self.decision.is_set():
             if checkpoint == "import":
                 self.plan.setText(summary(self.request.recovery.info) + "\n\n" + tr(
@@ -371,6 +401,9 @@ class InstallProgress(QWidget):
     def begin(self):
         self.attempt += 1
         attempt = self.attempt
+        self.reboot_answer = threading.Event()
+        self.reboot_approved = False
+        self.show_reboot(False)
         if self.restoring:
             self.approved = False
             self.decision = threading.Event()
@@ -385,6 +418,8 @@ class InstallProgress(QWidget):
         def phase_changed(phase, checkpoint):
             if self.attempt == attempt and self.request is not None:
                 self.phase_changed.emit(phase, checkpoint)
+                if phase == "ask_reboot":
+                    return self.reboot_answer.wait(180) and self.reboot_approved
                 if self.restoring and phase == "confirm":
                     # Initial approval waits under the setup lock. Import rechecks its plan under lock.
                     return self.decision.wait(300) and self.approved

@@ -31,7 +31,7 @@ FIELDS = FLAGS | {
     "installation", "username", "description", "host", "root", "user_password", "panel_password", "db",
     "layout", "ports", "key", "os_update_boot", "os_reboot_from", "panel_path", "vpn_port", "desktop",
     "apps", "app_status", "app_settings", "speedtest_status", "apt_security_mirror", "add_apps_apt_security_mirror",
-    "password_change",
+    "password_change", "port_changes",
 }
 DESKTOP = {"alias", "host", "username", "initial_port", "bootstrap_user", "auth", "remember",
            "vpn_port", "panel_path", *OPTIONAL}
@@ -176,6 +176,16 @@ def _check_apps(state):
     ports = state.get("ports", {})
     require(isinstance(ports, dict) and all(map(_port, ports.values()))
             and len(ports) == len(set(ports.values())))
+    if "port_changes" in state:
+        history = state["port_changes"]
+        require(isinstance(history, list) and 1 <= len(history) <= 16)
+        current = {}
+        for change in history:
+            require(isinstance(change, list) and len(change) == 3 and change[0] in ("inbound", "panel")
+                    and _port(change[1]) and _port(change[2]) and 10001 <= change[2] <= 31999
+                    and change[1] != change[2] and current.get(change[0], change[1]) == change[1])
+            current[change[0]] = change[2]
+        require(all(ports.get(role) == value for role, value in current.items()))
     if state.get("ssh_secured"):
         require(state.get("cutover"))
     if ports or state.get("verified") or state.get("cutover") or "config_existed" in state:

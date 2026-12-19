@@ -21,7 +21,7 @@
 | Linux desktop | Debian 12/13 or Ubuntu 24.04 LTS, amd64. Install the `.deb` with APT and run SetupVPS as your logged-in user. Unlock the Secret Service keyring for profile access and use the session SSH agent for protected keys. |
 | Windows PC | For the console wizard from source, install Python 3.9 or later. Select **Add python.exe to PATH** if offered. For the desktop app from source use Python 3.10 or later. The standalone exe includes Python. [Python for Windows](https://www.python.org/downloads/windows/) |
 | SSH client | Linux uses `openssh-client`. Windows uses OpenSSH Client. If Windows cannot find `ssh`, open **Optional features** from Start and add **OpenSSH Client**. [OpenSSH on Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse) |
-| VPS | A fresh Ubuntu 20.04 LTS or later, or Debian 11 or later, on `amd64` or `arm64`, with systemd, system Python 3.8+. Installing 3x-ui also requires Docker Engine 28+ to be available for the release. The wizard installs the required packages. Debian 10 with its stock repositories is unsupported. |
+| VPS | Ubuntu 20.04 LTS or later, or Debian 11 or later, on `amd64` or `arm64`, with systemd, system Python 3.8+. Use a fresh OS or a supported host with an existing Docker service. A new Engine installation needs 28+ packages. The wizard installs the required packages. Debian 10 with its stock repositories is unsupported. |
 | Memory and storage | For the 3x-ui build, with less than 4 GiB of available VPS memory, the wizard requires at least 2 GiB of active swap and can create and verify a swap file before changing SSH. Allow 1 GiB for sources and 6 GiB for Docker image storage. If these share a filesystem, allow 7 GiB, or 9 GiB if the swap file will also go there. The wizard checks `/boot` for kernel and initramfs space before SSH cutover and again before upgrading packages. |
 | Outbound network | Base setup needs the OS package repositories. Installing 3x-ui also needs GitHub and the image and build dependency registries. An IPv6-only VPS needs NAT64 or a configured proxy to reach IPv4-only services. |
 | Provider access | Have the VPS IP, initial SSH port, username and initial password or private key ready. Check the provider's welcome email or control panel. The provider account needs `root` access or passwordless `sudo`. |
@@ -32,7 +32,7 @@ The original 3x-ui workflow, including reboot, panel access through the SSH tunn
 
 ## Command-line options
 
-Double-click `setup.cmd` to answer the wizard's questions. In the application catalog, press **Enter** for base setup only or type `1` for 3x-ui, `2` for Ookla Speedtest CLI or `1,2` for both. The desktop **Applications** step starts with all boxes clear. Speedtest can be selected independently.
+Double-click `setup.cmd` to answer the wizard's questions. In the application catalog, press **Enter** for base setup only or type `1` for 3x-ui, `2` for Ookla Speedtest CLI or `3` for Docker. Separate multiple choices with commas. The desktop **Applications** step starts with all boxes clear. Speedtest can be selected independently.
 
 To use options, open PowerShell in the extracted folder. For a new installation started with arguments, omitting `--apps` installs 3x-ui for compatibility. For example, `.\setup.cmd 203.0.113.10 --alias my-vps --apps none` prepares an SSH-only VPS. The wizard rejects unknown IDs and panel options supplied without 3x-ui, such as `--apps none --vpn-port 443`, before changing the server.
 
@@ -42,7 +42,9 @@ To use options, open PowerShell in the extracted folder. For a new installation 
 | `host` | IP of the new VPS. Enter the address immediately after `.\setup.cmd`. |
 | `--alias my-vps` | Short server name on this PC. Required when starting setup with arguments. |
 | `--description "Backup server"` | Optional local profile description, up to 20 characters. Omitting it keeps an existing description. |
-| `--apps IDS` | Use `none` for SSH only, `3x-ui` for the panel, `speedtest` for the CLI or `"3x-ui,speedtest"` for both. Order and duplicate IDs have no effect. |
+| `--apps IDS` | Use `none` for SSH only, or combine `3x-ui`, `speedtest` and `docker` with commas. Repeated IDs have no effect. |
+| `--reboot now` / `--reboot defer` | Allow one required OS reboot or pause. Without a choice, an interactive session asks and a noninteractive session defers. |
+| `--check-tcp PORT` | Allow the PC to test a specific service on this VPS during this run. Repeat for up to 16 TCP ports. |
 | `--add-apps [IDs]` | Add applications to the configured `--alias`. Supply comma-separated IDs or omit the value to choose interactively. |
 | `--username vpsuser` | New OS username, also used to sign in to 3x-ui when installed. Use up to 32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter or underscore. Choose a name distinct from `root` and the provider account. The wizard asks for it if omitted on a new installation. |
 | `--initial-port 22` | Provider's SSH port for the initial login. Defaults to `22`. |
@@ -86,6 +88,20 @@ Select the configured profile and click **Add applications** to see installed an
 ```
 
 The first opens the catalog. Press **Enter** for an empty selection and exit without changes. The remaining commands select applications directly. All use the saved SSH user, key, port and pinned host identity. The wizard checks the installation ID, installs the requested additions and verifies their access. This requires neither provider credentials nor another base OS upgrade, SSH cutover or reboot.
+
+<a name="docker"></a>
+
+### Docker, service checks and reboot choices
+
+Choose **Docker Engine and CLI** or use `--apps docker`. To check a previous installation or add Docker, use `.\setup.cmd --alias my-vps --add-apps docker`. Docker alone needs no panel credentials, tunnel, PostgreSQL, Xray or VPN publication. Setup uses the local socket, checks startup at boot and leaves Docker group membership and the daemon configuration alone. A stopped service may be started. The 3x-ui installer checks Compose and Buildx even if Docker was selected separately. If the package plan would replace an existing runtime, install compatible missing components in a maintenance window and retry.
+
+Before setup, check the provider firewall and keep console access. On a host with Docker or existing filtering rules, SetupVPS keeps the host policy and confines panel filtering to the loopback binding and the `svps3xui0` bridge. The operator’s rules must allow the new SSH login and intended VPN traffic. A failed login leaves rollback armed. Review packages held back for this transaction in the log and plan their security updates separately.
+
+Choose only services you control in **Allow TCP checks from this PC**, or pass `--check-tcp 443 --check-tcp 8443`. Each check opens and closes a TCP connection without sending application data. The log distinguishes unreachable and unverified endpoints. A lost or missing result for a previously reachable service pauses work at a safe boundary. Container health, restart counters, networks and bindings are checked separately. Without approved endpoints, external access remains unverified. Checks end with this run. Repeat the options when resuming.
+
+To add 3x-ui later, run `.\setup.cmd --alias my-vps --add-apps 3x-ui --vpn-port 443`. For a Docker conflict on a new TCP publication, the installer displays the requested and replacement ports and saves the effective value on both machines. Use it in the provider firewall. A regular listener on an explicit port requires another choice. Existing deployments and exact restores retain their ports.
+
+An OS update may require a reboot on a new VPS or an older configured one. **Reboot now** interrupts SSH and services. Check your containers’ restart policies first. **Defer reboot** schedules nothing. At **Reboot pending** you can close the app. Resume the same profile or rerun the original command with the same IP and alias. The installer checks the pinned SSH identity, installation and boot ID. If you have rebooted manually it continues with the remaining checks and applications. Otherwise it asks again. Connecting alone never approves a reboot. If the package step stopped before the update completed, retry that step even after a manual reboot.
 
 Speedtest needs no panel, Docker, extra ports, tunnels or services. A connected desktop checks `speedtest --version` and recognises an existing Ookla CLI, including manual installations. Offline it shows saved verification results. Setup never accepts a license or starts a speed measurement. If verification fails, SSH and the panel remain available. Retry with **Add applications** or `--add-apps speedtest`.
 
@@ -156,7 +172,7 @@ The original provider login can stop working before the local SSH alias is writt
 
 If an older profile is missing the panel path, take it from the last working URL and append it to the command, for example `--panel-path /team/desk/`. The wizard checks the path against the 3x-ui configuration and verifies access.
 
-If connectivity drops during SSH cutover or UFW activation, a four-minute timer on the VPS stops the unfinished change and restores previous access. A reboot triggers recovery at startup. After the PC confirms the new login through UFW, the wizard cancels the timer and proceeds.
+If connectivity drops during SSH cutover or UFW activation, a four-minute timer on the VPS stops the unfinished change and restores previous access. A reboot triggers recovery at startup. After the PC confirms the new login through the active firewall, the wizard cancels the timer and proceeds.
 
 Before cutover it saves the current UFW and nftables rules and the kernel settings UFW applies. Recovery commands have time limits. If UFW hangs or fails, the wizard still attempts to restore SSH and the firewall snapshot. The recovery service retries after failure.
 
@@ -235,7 +251,7 @@ To proceed, allow interruption and choose **Recover** or run `vps-port recover -
 
 ## Back up and recover server data
 
-Keep the [connection profile](#backup) (`.setupvps`) separately. A `.svbackup` contains confidential application data, including client credentials and private certificate keys. A replacement server requires a clean supported OS and provider access. SSH-only and Speedtest installations produce a record of the installation and available versions. They have no panel data to import.
+Keep the [connection profile](#backup) (`.setupvps`) separately. A `.svbackup` contains confidential application data, including client credentials and private certificate keys. A replacement server requires a clean supported OS and provider access. Without 3x-ui, the archive holds only installation metadata and available versions. Back up your own Docker containers, images, networks and volumes separately.
 
 1. Select the configured VPS, disconnect active sessions, and run [Diagnostics](#diagnostics) for 3x-ui. Resolve any pending changes first. Schedule downtime and stop other writers. The panel and VPN stop during capture. PostgreSQL keeps running.
 2. Choose **Server data → Back up VPS data**, select a new file on this PC and enter a unique password of at least 12 characters twice. Store the password separately. It cannot be recovered. Confirm the interruption. The app reads back the encrypted temporary file and checks the contents before replacing any existing copy.
@@ -397,15 +413,15 @@ Type `exit` to return from the root shell to the regular user. A second `exit` c
 
 1. Before changing SSH, the wizard downloads the APT packages needed for the upgrade and installation. When 3x-ui is selected, it also verifies the pinned 3x-ui commit and checks the Xray download. For a new Speedtest installation it downloads the Ookla package and verifies its SHA-256. A minimal image without trusted CA certificates defers the download until the base packages are installed. On Debian 11, if `bullseye-security` packages are unavailable, it verifies the signed packages can be downloaded from the official Debian archive before switching the affected source. It installs system Python and enables Ubuntu's `universe` component when needed.
 2. The wizard creates a separate Ed25519 key pair on the PC for each VPS. On the server it sets up `root` and the chosen unprivileged user with separate 36-character passwords. It installs the public key for the chosen user. Once access is verified, it disables shell access for the cloud image's default account.
-3. It saves SSH, UFW and the managed nftables table, and allows the new SSH port in UFW even if UFW is currently inactive. It verifies login from the PC on the new port, disables password and root SSH login, then checks key-based login. It accounts for the unit that will bind the port at the next boot, including an enabled but currently inactive `ssh.socket`. It checks the port again after package upgrades and before rebooting.
-4. UFW and nftables allow external traffic to SSH and published VPN ports on IPv4 and IPv6. The rules run before Docker forwards traffic and are loaded before Docker starts. They preserve required ICMP traffic and DHCP replies. The PC makes a fresh SSH connection after applying the rules and cancels rollback only after it succeeds. Before cutover the wizard reads the effective `MANAGE_BUILTINS` setting from `/etc/default/ufw` and `/etc/ufw/ufw.conf` and stops if it is `yes`. It prevents `nftables.service` from restarting or reloading the rules while it waits for background APT and completes its package operations.
-5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After upgrading packages it reboots the VPS, waits up to eight minutes for SSH and verifies that the boot ID changed. If selected, Speedtest is installed and its version checked after the required packages.
+3. It saves SSH settings and the managed nftables table. Where SetupVPS manages UFW, it saves that configuration and allows the new SSH port. It verifies login from the PC on the new port, disables password and root SSH login, then checks key-based login. It accounts for the unit that will bind the port at the next boot, including an enabled but currently inactive `ssh.socket`. It checks the port again after package upgrades and before rebooting.
+4. On a fresh host SetupVPS enables UFW with default deny for incoming and routed traffic. On a shared host it preserves the operator’s policy. It loads its own nftables table before Docker. The PC must prove a new SSH login through the firewall before cancelling rollback. SetupVPS guards against a package-triggered reload of `nftables.service`.
+5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After the update it asks for permission to reboot. When approved, it waits up to eight minutes for SSH and checks the new boot ID. If selected, Speedtest is installed and its version checked after the required packages.
 
 ### Panel, database and ports
 
 Base setup opens only the managed SSH port. Selecting 3x-ui adds the following components and checks.
 
-- The wizard selects Docker Engine **28.0.0+**, Buildx and a compatible Compose. It tries `docker compose` first, then standalone `docker-compose`. It checks whether each command can read the project and query the running engine. Packages come from the distribution or Docker's signed repository for the same OS release. The chosen command is recorded in the log. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+- The wizard checks the local Docker Engine, Buildx and Compose. A working engine can be reused even if its version is unknown. It tries `docker compose` first, then standalone `docker-compose`. It checks whether each command can read the project and query the running engine. Packages come from the distribution or Docker's signed repository for the same OS release. The chosen command is recorded in the log. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 - The Ubuntu 20.04 `focal` archive includes Docker CE **28.1.1**. [Docker Focal archive](https://download.docker.com/linux/ubuntu/dists/focal/pool/stable/amd64/) · [Supported Ubuntu versions](https://docs.docker.com/engine/install/ubuntu/)
 - If a Docker layer download stalls for three minutes or the build fails with a network error, the wizard waits one minute and retries. The second attempt allows ten minutes for a stalled layer. Queued layers may wait longer while others download. Compilation and export allow 15 minutes since the last BuildKit message.
 - If the PostgreSQL image is missing, Compose first tries the configured source for up to ten minutes. After a network failure the wizard waits 60 seconds and allows one hour for a second download. For an official PostgreSQL tag it resolves the manifest digest from Docker Hub and checks that `dockerhub.timeweb.cloud` serves it. Docker pulls by that digest and assigns the Compose tag after verifying the download. If the manifest is unavailable or the image uses a custom repository, the retry uses the configured source. The wizard then starts the container once.
