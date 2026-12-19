@@ -97,7 +97,7 @@ class StoragePreflightTests(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ))
         self.patch(provision.os, "geteuid", return_value=0, create=True)
         self.patch(provision.os, "umask")
-        self.patch(provision, "assigned_ports", return_value={})
+        self.patch(provision, "assigned_ports", return_value={"ssh": 22001, "panel": 22002, "inbound": 22003})
         self.patch(provision.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n")))
         self.patch(provision, "apt_daily_session", side_effect=contextlib.nullcontext)
         self.patch(provision, "preflight_os_packages", return_value=self.planned_snapshotter)

@@ -54,6 +54,8 @@ for link in /sys/class/net/*; do
         dev=$(basename "$link")
         ip link set dev "$dev" up
         ip address replace 198.18.52.2/29 dev "$dev"
+        boot=$(cat /proc/sys/kernel/random/boot_id)
+        grep -qsx "$boot" /root/test-boots || echo "$boot" >>/root/test-boots
         exit 0
     fi
 done

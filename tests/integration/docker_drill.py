@@ -135,6 +135,8 @@ def paused_update(vm, args, attempt, monitor, preinstalled):
     # simulating an older verified base with no OS update record on the guest.
     before = snapshot(vm)
     original = vm.console("cat " + vm.BOOT)
+    boots = vm.console("cat /root/test-boots").splitlines()
+    vm.require(boots[-1] == original and len(boots) == (1 if preinstalled else 2), "initial boot count")
     if not preinstalled:
         state = profiles.read_state(vm.STATE)
         state.pop("os_update_boot")
@@ -181,11 +183,13 @@ def paused_update(vm, args, attempt, monitor, preinstalled):
     vm.require([row[:-1] for row in before] == [row[:-1] for row in after], "same data, identities and policies")
     state = profiles.read_state(vm.STATE)
     vm.require(state["os_update_boot"] == vm.console("cat " + vm.BOOT) != original, "one boot transition")
+    vm.require(vm.console("cat /root/test-boots").splitlines() == boots + [state["os_update_boot"]],
+               "exactly one boot during update")
     vm.report("One boot transition. Restart counts zero. Published and private checks restored")
     return state
 
 
-def finish(vm, state, preinstalled, monitor):
+def finish(vm, state, monitor):
     before = snapshot(vm)
     with RunLog(vm.HOME, "guest") as log:
         for _ in range(2):
@@ -217,18 +221,18 @@ def finish(vm, state, preinstalled, monitor):
         backend.close()
     vm.verify_health(state["apps"])
     vm.require(before == snapshot(vm), "unchanged workloads after traffic")
-    if not preinstalled:
-        # Docker-first adds the panel after the configured updater reboot.
-        # Independently authorize a later boot to check the replacement survives.
-        monitor.stage = "reboot"
-        server_drill.reboot(vm, state)
-        monitor.end_reboot()
-        restored = snapshot(vm)
-        vm.require([row[:-1] for row in before] == [row[:-1] for row in restored], "services after later boot")
-        before = restored
-        vm.require(actual == json.loads(vm.console("cat /var/lib/setup-vps/ports.json")), "ports after later boot")
-        server_drill.traffic(vm, endpoints)
-        vm.report("Additional authorized boot preserved replacement and traffic")
+    # Reboot the fully configured guest independently of the OS update.
+    boots = vm.console("cat /root/test-boots").splitlines()
+    monitor.stage = "reboot-after-panel"
+    server_drill.reboot(vm, state)
+    monitor.end_reboot()
+    restored = snapshot(vm)
+    vm.require([row[:-1] for row in before] == [row[:-1] for row in restored], "services after later boot")
+    vm.require(vm.console("cat /root/test-boots").splitlines() == boots + [vm.console("cat " + vm.BOOT)],
+               "exactly one boot after installation")
+    vm.require(actual == json.loads(vm.console("cat /var/lib/setup-vps/ports.json")), "ports after later boot")
+    server_drill.traffic(vm, endpoints)
+    vm.report("Additional authorized boot preserved replacement and traffic")
     monitor.observe("after", 60)
-    vm.require(snapshot(vm) == before and monitor.http_status(41007), "final service and data checks")
+    vm.require(snapshot(vm) == restored and monitor.http_status(41007), "final service and data checks")
     vm.report("Final reachability, sentinel, original bindings and zero unintended restarts verified")

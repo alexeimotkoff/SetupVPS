@@ -2752,7 +2752,7 @@ def reboot_consent(stream):
             signal.signal(signal.SIGALRM, previous)
 
 
-def reboot_system(before, confirm=True):
+def reboot_system(before, confirm=True, *, hostkey=None):
     event(progress=tr("Проверка SSH перед перезагрузкой VPS", "Checking SSH before rebooting the VPS"))
     port = json.loads((DATA / "ports.json").read_bytes())["ssh"]
     # After an OpenSSH upgrade ssh.socket can be listening before ssh.service creates its runtime directory.
@@ -2772,6 +2772,10 @@ def reboot_system(before, confirm=True):
     event(phase="reboot", progress=tr("Ожидает перезагрузки после обновления ОС",
                                       "Reboot pending after the OS update"))
     check_workloads()
+    if hostkey is not None:
+        # Package scripts can change sshd. Require a new pinned login after the
+        # service and socket checks, before either deferral or reboot consent.
+        wait_key(port, hostkey, final=True)
     guard = ACTIVE_GUARD.get()
     if guard and guard.baseline:
         atomic(DATA / "workloads-before-reboot.json", json.dumps({"boot": before, "containers": guard.baseline}))
@@ -4443,10 +4447,7 @@ def deploy(req):
                             "reboot.",
                         )
                     )
-                # Package scripts can change sshd. Prove a new login after they finish.
-                event(phase="reboot", progress=tr("Проверка SSH после обновления", "Checking SSH after the update"))
-                wait_key(ports["ssh"], hostkey, final=True)
-                reboot_system(before)
+                reboot_system(before, hostkey=hostkey)
                 return
             event(phase="packages", progress=tr("Установка базовых служб VPS", "Installing base VPS services"))
             with protect_package_firewall(), apt_daily_session():

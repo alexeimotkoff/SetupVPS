@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 
 PORTS = (41001, 41002, 41003, 41004, 41005, 41006)
 PUBLIC = PORTS[0]
+REBOOTS = ("reboot", "reboot-after-panel")
 
 
 def containers(token, *, bind=""):
@@ -124,13 +125,13 @@ class Monitor:
                 self.report(f"sample {time.time():.3f} {stage} {name} {status}")
                 self.failure.setdefault(name, start)
                 self.recovered.discard(name)
-                if name == "persistent" and stage == "reboot" and self.connection:
+                if name == "persistent" and stage in REBOOTS and self.connection:
                     self.connection.close()
                     self.connection = None
             else:
                 if name in self.failure:
                     self.outage[stage] = max(self.outage[stage], start - self.failure.pop(name))
-                if stage == "reboot":
+                if stage in REBOOTS:
                     self.recovered.add(name)
             stats[status] += 1
             self.stop.wait(max(0, 0.75 - (time.monotonic() - start)))
@@ -143,7 +144,7 @@ class Monitor:
 
     def valid(self):
         return all(worker.is_alive() for worker in self.workers) and all(
-            not stats["gaps"] and (stage == "reboot" or not stats["errors"] + stats["timeouts"])
+            not stats["gaps"] and (stage in REBOOTS or not stats["errors"] + stats["timeouts"])
             for stage, stats in self.data.items())
 
     def observe(self, stage, duration):
@@ -173,6 +174,6 @@ class Monitor:
             summary = {k: stats[k] for k in ("expected", "success", "errors", "timeouts", "gaps")}
             self.report("Availability " + json.dumps(dict(stage=stage, longest=round(self.outage[stage], 3), **summary)))
             complete &= stats["expected"] == stats["success"] + stats["errors"] + stats["timeouts"]
-            complete &= stage == "reboot" or stats["expected"] == stats["success"]
+            complete &= stage in REBOOTS or stats["expected"] == stats["success"]
         if not kind and (not complete or self.failure or any(w.is_alive() for w in self.workers)):
             raise AssertionError("Incomplete or failed external probes")

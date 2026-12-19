@@ -700,7 +700,7 @@ def smoke(distro, port, scenario):
         if scenario in ("preinstalled", "docker"):
             state = docker_drill.paused_update(vm, args, attempt, monitor, preinstalled)
             verify(state, original, host_key, boot, selected)
-            return docker_drill.finish(vm, state, preinstalled, monitor)
+            return docker_drill.finish(vm, state, monitor)
         if scenario == "maintenance":
             from .maintenance_drill import previous_release
             with previous_release(HOME):

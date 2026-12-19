@@ -156,6 +156,19 @@ class SshBootPolicyTests(unittest.TestCase):
         for cmd in self.commands:
             self.assertFalse(cmd[0] == "systemctl" and {"start", "stop", "restart"}.intersection(cmd), cmd)
 
+    def test_failed_fresh_login_after_upgrade_stops_before_consent(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        self.properties["ssh.service"]["UnitFileState"] = "enabled"
+        self.properties["ssh.socket"]["UnitFileState"] = "disabled"
+        self.boot = {"ssh.service"}
+        with patch.object(provision, "wait_key", side_effect=RuntimeError("new login")) as login, \
+                patch.object(provision, "reboot_consent") as consent:
+            with self.assertRaisesRegex(RuntimeError, "new login"):
+                provision.reboot_system("before", hostkey="pinned")
+            login.assert_called_once_with(22512, "pinned", final=True)
+            consent.assert_not_called()
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+
     def test_reboot_keeps_a_service_only_installation_with_an_unused_vendor_socket(self):
         (self.root / "ports.json").write_text(json.dumps(self.ports))
         self.properties["ssh.service"]["UnitFileState"] = "enabled"
