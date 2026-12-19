@@ -1077,6 +1077,7 @@ class WorkloadGuard:
         self.panel = "3x-ui" in request["state"].get("apps", ["3x-ui"])
         self.remote = request.get("check_services", False)
         self.baseline = None
+        self.initially_unhealthy = set()
         self.request = request
 
     def begin(self):
@@ -1103,6 +1104,7 @@ class WorkloadGuard:
                     self.panel or "docker" in self.request["state"].get("apps", [])):
                 atomic(mode, "managed")
         if self.baseline is not None:
+            self.initially_unhealthy = {key for key, row in self.baseline.items() if row["health"] == "unhealthy"}
             bad = sum(row["health"] == "unhealthy" or row["status"] != "running"
                       for row in self.baseline.values())
             event(info=tr("Docker работает. Сторонних контейнеров — {}, исходно остановлены или нездоровы — {}. "
@@ -1121,6 +1123,10 @@ class WorkloadGuard:
             return
         saved = json.loads(snapshot.read_bytes())
         changed = saved["boot"] != boot_id()
+        if not changed and saved.get("deferred") is True:
+            # A deferred run has ended. The operator may have restarted services
+            # before resuming, so use this session's fresh baseline.
+            return
         # SSH often starts before Docker and its health checks. Wait only for
         # recovery across a confirmed boot transition. Never retry a live loss.
         deadline = time.monotonic() + 120
@@ -1137,7 +1143,7 @@ class WorkloadGuard:
         if changed:
             snapshot.unlink()
 
-    def check(self, *, local_only=False):
+    def check(self, *, local_only=False, before_reboot=False):
         if self.baseline is None and Path("/var/run/docker.sock").exists() and shutil.which("docker"):
             if command("systemctl", "is-active", "--quiet", "docker.service", check=False, quiet=True) == 0:
                 self.baseline = {}
@@ -1145,6 +1151,9 @@ class WorkloadGuard:
             observed = workload_snapshot(self.panel)
             compare_workloads(self.baseline, observed)
             for identifier, row in observed.items():
+                if before_reboot and row["health"] == "unhealthy" and identifier not in self.initially_unhealthy:
+                    raise RuntimeError(tr("Перед перезагрузкой контейнер {} не прошёл проверку здоровья.",
+                                          "Container {} failed its health check before reboot.").format(identifier[:12]))
                 previous = self.baseline.setdefault(identifier, row)
                 if row["health"] == "healthy":
                     previous["health"] = "healthy"
@@ -2743,9 +2752,11 @@ def reboot_consent(stream):
         previous = signal.signal(signal.SIGALRM, expired)
         signal.alarm(200)
     try:
-        return stream.readline(64) == b"STATE SAVED\n" and stream.readline(64) == b"REBOOT NOW\n"
+        if stream.readline(64) != b"STATE SAVED\n":
+            return None
+        return {b"REBOOT NOW\n": True, b"DEFER\n": False}.get(stream.readline(64))
     except (TimeoutError, OSError):
-        return False
+        return None
     finally:
         if timed:
             signal.alarm(0)
@@ -2777,19 +2788,23 @@ def reboot_system(before, confirm=True, *, hostkey=None):
         # service and socket checks, before either deferral or reboot consent.
         wait_key(port, hostkey, final=True)
     guard = ACTIVE_GUARD.get()
+    snapshot = DATA / "workloads-before-reboot.json"
     if guard and guard.baseline:
-        atomic(DATA / "workloads-before-reboot.json", json.dumps({"boot": before, "containers": guard.baseline}))
+        atomic(snapshot, json.dumps({"boot": before, "containers": guard.baseline}))
     event(reboot=before)
-    if not confirm or not reboot_consent(sys.stdin.buffer):
-        if guard:
-            guard.check(local_only=True)
-        event(deferred=True)
-        return
-    if boot_id() != before:
+    approved = confirm and reboot_consent(sys.stdin.buffer)
+    if approved and boot_id() != before:
         raise RuntimeError(tr("Загрузка уже изменилась.", "The boot ID has already changed."))
     if guard:
-        # The PC has just checked the approved TCP endpoints. Recheck Docker after the prompt.
-        guard.check(local_only=True)
+        # Include containers started while the operator was deciding, also for a manual reboot.
+        guard.check(local_only=True, before_reboot=approved)
+        if guard.baseline:
+            atomic(snapshot, json.dumps({"boot": before, "containers": guard.baseline, "deferred": approved is False}))
+        else:
+            snapshot.unlink(missing_ok=True)
+    if not approved:
+        event(deferred=True)
+        return
     command("systemctl", "--no-block", "reboot")
 
 
