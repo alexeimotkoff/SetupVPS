@@ -396,10 +396,10 @@ def pending(request, notify):
             return dict(phase="interrupted", step=phase, token=token)
         try:
             live_versions(work.stack, NEW, record["image"])
-        except (OSError, RuntimeError):
-            if phase != "verified":
+        except (OSError, RuntimeError, ValueError) as exc:
+            if phase != "verified" or (isinstance(exc, ValueError) and str(exc) != "version"):
                 raise
-            # A stopped new panel cannot authorize cleanup. A verified old copy can still be restored.
+            # A stopped panel or an unreadable version cannot authorize cleanup.
             work.check_retained()
             return dict(phase="interrupted", step="unavailable", token=token)
         return dict(phase="retained" if phase == "verified" else "cleanup", panel=NEW,
