@@ -667,21 +667,51 @@ def verify_ufw_policy(ssh, ports, *, containers):
             )
 
 
+def pending_matches(path, previous, active, ssh, panel):
+    if path.is_symlink() or not path.is_file():
+        return False
+    saved = json.loads(path.read_bytes())
+    if isinstance(saved, list):
+        return saved == [previous, active]
+    if not isinstance(saved, dict) or saved.get("snapshot") != previous:
+        return False
+    if saved.get("before") == active:
+        return True
+    # Only needed if the process died between the kernel commit and readback.
+    # Render our own rules in a private network namespace. Never replay a file
+    # as commands or touch the host table to decide whether it belongs to us.
+    target = saved.get("ports")
+    if saved.get("panel") != panel or not isinstance(target, list) or not all(
+        isinstance(item, list) and len(item) == 2 and type(item[0]) is int
+        and 1 <= item[0] <= 65535 and item[1] in ("tcp", "udp") for item in target
+    ):
+        return False
+    try:
+        expected = run("unshare", "--net", "--", "sh", "-ec",
+                       "nft -f - && nft -n -s list table inet setup_vps",
+                       data=scoped_rules(ssh, target, panel=panel))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(tr("Не удалось проверить прерванное изменение правил в отдельном сетевом пространстве.",
+                              "Could not verify the interrupted firewall update in a private network namespace.")) from error
+    return active == expected
+
+
 def apply(ssh, ports, install, *, containers=True):
     mode = policy_mode()
     if mode != "shared":
         ufw_settings()
-    contents = (nft_rules(ssh, ports, containers=containers) if mode == "legacy" else
-                scoped_rules(ssh, ports, panel=json.loads(PORTS.read_bytes()).get("panel")))
+    if mode == "legacy":
+        contents = nft_rules(ssh, ports, containers=containers)
+    else:
+        panel = json.loads(PORTS.read_bytes()).get("panel")
+        contents = scoped_rules(ssh, ports, panel=panel)
     installed = SNAPSHOT.exists()
     tracked = mode != "legacy" and installed
     pending = SNAPSHOT.with_suffix(".pending")
     if tracked:
         previous = SNAPSHOT.read_text()
         active = live_rules()
-        if active != previous and not (
-            pending.is_file() and json.loads(pending.read_bytes()) == [previous, active]
-        ):
+        if active != previous and not pending_matches(pending, previous, active, ssh, panel):
             raise RuntimeError(tr("Правила SetupVPS изменены. Проверьте таблицу inet setup_vps.",
                                   "SetupVPS rules changed. Check the inet setup_vps table."))
     if mode == "managed" and installed and not containers:
@@ -690,6 +720,9 @@ def apply(ssh, ports, install, *, containers=True):
     CONFIG.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.
+    if tracked:
+        # A retry can itself be interrupted before its kernel transaction.
+        replace(pending, json.dumps(dict(snapshot=previous, before=active, panel=panel, ports=sorted(ports))))
     run("nft", "-f", "-", data=contents)
     try:
         current = live_rules()

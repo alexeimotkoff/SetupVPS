@@ -18,11 +18,18 @@ class IngressTests(unittest.TestCase):
             roles.write_text('{"panel": 22002}')
             roles.with_name("ingress-mode").write_text("shared")
             active = ""
+            stop = None
 
             def run(*args, data=None):
                 nonlocal active
+                if args[0] == "unshare":
+                    return data.split("delete table inet setup_vps\n", 1)[1]
                 if args[:2] == ("nft", "-f"):
+                    if stop == "before":
+                        raise SystemExit
                     active = data.split("delete table inet setup_vps\n", 1)[1]
+                    if stop == "after":
+                        raise SystemExit
                 elif args[0] == "nft":
                     return active
 
@@ -36,6 +43,26 @@ class IngressTests(unittest.TestCase):
             with patch.multiple(ingress, CONFIG=config, SNAPSHOT=snapshot, PORTS=roles, run=run):
                 ingress.apply(22001, set(), False)
                 previous = active
+                # Die immediately after the kernel accepted the change, then again
+                # just before a retry can restore the original table.
+                stop = "after"
+                with self.assertRaises(SystemExit):
+                    ingress.apply(22001, {(443, "tcp")}, False)
+                attempted = active
+                self.assertNotEqual(attempted, previous)
+                self.assertEqual(snapshot.read_text(), previous)
+                active += "foreign"
+                stop = "before"
+                with self.assertRaises(RuntimeError):
+                    ingress.apply(22001, set(), False)
+                self.assertEqual(active, attempted + "foreign")
+                active = attempted
+                with self.assertRaises(SystemExit):
+                    ingress.apply(22001, set(), False)
+                stop = None
+                ingress.apply(22001, set(), False)
+                self.assertEqual(active, previous)
+                self.assertFalse(snapshot.with_suffix(".pending").exists())
                 with patch.object(ingress, "replace", side_effect=OSError), self.assertRaises(OSError):
                     ingress.apply(22001, {(443, "tcp")}, False)
                 self.assertEqual(active, previous)

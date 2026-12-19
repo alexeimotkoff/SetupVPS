@@ -2,6 +2,11 @@ name: SSH provisioning
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      server_recovery:
+        description: Run only the four server recovery scenarios
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,18 +22,24 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        guest: [debian, debian13, ubuntu]
-        scenario: [ssh, speedtest, retry, both, panel, server, wizard, maintenance, docker, preinstalled]
-        include:
-          - guest: debian
-            scenario: add-both
-          - guest: debian13
-            scenario: add-panel
-          - guest: debian13
-            scenario: docker-speedtest
-          - guest: ubuntu
-            scenario: all
+      # The smaller set is opt-in for manual runs only. PRs keep the full matrix.
+      matrix: >-
+        ${{ fromJSON(inputs.server_recovery &&
+          '{"include":[
+            {"guest":"debian","scenario":"docker"},
+            {"guest":"ubuntu","scenario":"preinstalled"},
+            {"guest":"debian13","scenario":"maintenance"},
+            {"guest":"ubuntu","scenario":"wizard"}
+          ]}' ||
+          '{"guest":["debian","debian13","ubuntu"],
+            "scenario":["ssh","speedtest","retry","both","panel","server","wizard","maintenance","docker","preinstalled"],
+            "include":[
+              {"guest":"debian","scenario":"add-both"},
+              {"guest":"debian13","scenario":"add-panel"},
+              {"guest":"debian13","scenario":"docker-speedtest"},
+              {"guest":"ubuntu","scenario":"all"}
+            ]}'
+        ) }}
     steps:
       - uses: actions/checkout@v4
         with:
