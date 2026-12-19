@@ -55,6 +55,15 @@ class Monitor:
         finally:
             client.close()
 
+    def source_denied(self):
+        client = http.client.HTTPConnection(self.host, 41005, timeout=0.65, source_address=("198.18.52.3", 0))
+        try:
+            client.request("GET", "/")
+            result = client.getresponse()
+            return result.status == 403 and result.read(256) == b"denied"
+        finally:
+            client.close()
+
     def http_status(self, port):
         client = http.client.HTTPConnection(self.host, port, timeout=1)
         try:
@@ -64,7 +73,7 @@ class Monitor:
             client.close()
 
     def blocked(self):
-        # QEMU can accept the TCP handshake locally before the guest rejects the SYN.
+        # Either an explicit rejection or a silent drop is an allowed private binding.
         try:
             with socket.create_connection((self.host, self.private), timeout=0.55) as client:
                 client.sendall(b"GET / HTTP/1.0\r\n\r\n")

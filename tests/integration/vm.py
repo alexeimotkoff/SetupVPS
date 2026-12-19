@@ -48,7 +48,20 @@ WantedBy=multi-user.target
 """
 
 
-def prepare(home, distro, panel):
+TEST_LINK = """set -eu
+for link in /sys/class/net/*; do
+    if grep -qx 52:54:00:52:00:02 "$link/address"; then
+        dev=$(basename "$link")
+        ip link set dev "$dev" up
+        ip address replace 198.18.52.2/29 dev "$dev"
+        exit 0
+    fi
+done
+exit 1
+"""
+
+
+def prepare(home, distro, panel, direct=False):
     url, digest = IMAGES[distro]
     disk = home / "disk"
     subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "2", "--max-time", "240",
@@ -64,6 +77,10 @@ def prepare(home, distro, panel):
         "write_files": [{"path": "/etc/systemd/system/recovery.service", "content": CONSOLE}],
         "runcmd": ["systemctl daemon-reload", "systemctl enable --now recovery.service"],
     }
+    if direct:
+        seed["write_files"].append({"path": "/root/test-link", "content": TEST_LINK})
+        seed["write_files"][0]["content"] = CONSOLE.replace(
+            "[Service]", "After=network.target\n[Service]\nExecStartPre=/bin/bash /root/test-link")
     source = home / "user-data"
     source.write_text("#cloud-config\n" + json.dumps(seed))
     subprocess.run(["cloud-localds", home / "seed", source], check=True)
@@ -108,7 +125,8 @@ def cancel(*_):
 def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchange=None, *, installed=False):
     panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target", "original", "fresh", "maintenance",
                          "docker", "preinstalled", "docker-speedtest", "all")
-    prepare(home, distro, panel)
+    direct = scenario in ("docker", "preinstalled")
+    prepare(home, distro, panel, direct)
     if (scenario in ("target", "fresh") and os.environ.get("GITHUB_ACTIONS") == "true"
             and not os.access("/dev/kvm", os.R_OK | os.W_OK)):
         # A runner can recreate the device after the first guest boots. Renew the
@@ -118,13 +136,20 @@ def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchan
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
+    network = "user,id=lan" if direct else f"user,id=lan,hostfwd=tcp:127.0.0.1:{port}-:22"
     command = [
         "qemu-system-x86_64", "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", "5120" if panel else "3072",
         "-display", "none", "-serial", "file:boot.log", "-serial", "unix:console,server=on,wait=off",
         "-monitor", "unix:monitor,server=on,wait=off",
         "-drive", "file=disk,format=qcow2,if=virtio", "-drive", "file=seed,format=raw,if=virtio,readonly=on",
-        "-netdev", f"user,id=lan,hostfwd=tcp:127.0.0.1:{port}-:22", "-device", "virtio-net-pci,netdev=lan",
+        "-netdev", network, "-device", "virtio-net-pci,netdev=lan",
     ]
+    if direct:
+        # Keep the outbound interface for packages. All inbound traffic, including
+        # SSH and the TCP checks, goes directly to the second guest NIC.
+        port = "22"
+        command += ["-netdev", "tap,id=checks,ifname=svps-test,script=no,downscript=no",
+                    "-device", "virtio-net-pci,netdev=checks,mac=52:54:00:52:00:02"]
     with process(command, cwd=home) as guest:
         deadline = time.monotonic() + 15
         while not (home / "console").is_socket():

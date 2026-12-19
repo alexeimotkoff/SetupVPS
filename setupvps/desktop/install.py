@@ -350,6 +350,8 @@ class DesktopAuth:
         if self.settings["remember"]:
             names.extend(["key_passphrase", self.provider_secret_name()])
         profile = {key: self.settings[key] for key in names if self.settings.get(key) is not None}
+        if state.get("port_changes") and "inbound" in state.get("ports", {}):
+            profile["vpn_port"] = state["ports"]["inbound"]
         if state.get("ssh_secured"):
             # The desktop hides the provider form once provisioning can only resume via the managed key.
             previous = state.get("desktop", {})

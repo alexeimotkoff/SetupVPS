@@ -73,6 +73,14 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/guests"
           # KVM may have recreated its device node since the cancellation test.
           sudo setfacl -m "u:$USER:rw" /dev/kvm
+          if [ "${{ matrix.scenario }}" = docker ] || [ "${{ matrix.scenario }}" = preinstalled ]; then
+            # A private, unrouted link. No host port proxy or public listener.
+            sudo ip tuntap add dev svps-test mode tap user "$USER"
+            trap 'sudo ip tuntap del dev svps-test mode tap' EXIT
+            sudo ip address add 198.18.52.1/29 dev svps-test
+            sudo ip address add 198.18.52.3/29 dev svps-test
+            sudo ip link set svps-test up
+          fi
           if [ -d pre-fix ]; then
             "$RUNNER_TEMP/desktop/bin/python" -B -m tests.integration.vm ${{ matrix.guest }} --scenario ${{ matrix.scenario }} --desktop-baseline pre-fix
           elif [ "${{ matrix.scenario }}" = maintenance ]; then

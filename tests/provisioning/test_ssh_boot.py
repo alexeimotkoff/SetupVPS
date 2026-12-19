@@ -439,7 +439,9 @@ class SshRebootTests(unittest.TestCase):
             self.session.stdin.write.assert_any_call(b"STATE SAVED\n")
             self.session.stdin.write.assert_called_with(b"DEFER\n")
         self.session.stdin.reset_mock()
-        self.configured_update([], 0, [(0, f"{INSTALLATION}\n{NEW_BOOT}\n" + marker)])
+        with patch.object(installer, "verify_configured_boot") as verify:
+            self.configured_update([], 0, [(0, f"{INSTALLATION}\n{NEW_BOOT}\n" + marker)])
+        verify.assert_called_once()
         self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
         self.assertNotIn("os_reboot_from", self.state)
         self.session.stdin.write.assert_not_called()

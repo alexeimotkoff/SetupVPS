@@ -3,8 +3,10 @@
 import base64
 import json
 import secrets
+import socket
 import time
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 from setupvps import installer, profiles
@@ -12,7 +14,7 @@ from setupvps.desktop.backend import DesktopBackend
 from setupvps.log import RunLog
 from setupvps.server.provision import binding_snapshot
 from . import server_drill
-from .availability import Monitor, PORTS, PUBLIC, containers
+from .availability import Monitor, PUBLIC, containers
 
 
 INSTALL = """set -eu
@@ -94,10 +96,38 @@ def prepare(vm, preinstalled):
     vm.sentinel = secrets.token_hex(20)
     fixture = Path(__file__).with_name("service_fixture.py").read_bytes()
     script(vm, "echo " + base64.b64encode(fixture).decode() + " | base64 -d >/fixture.py\n" + containers(vm.sentinel))
-    for port in PORTS:
-        vm.forward(port, "udp" if port == 41003 else "tcp")
     time.sleep(5)
-    return Monitor(vm.HOST, vm.sentinel, vm.report)
+    vm.require(vm.DIRECT, "private runner interface")
+    monitor = Monitor(vm.HOST, vm.sentinel, vm.report)
+    monitor.probes["restricted"] = monitor.source_denied
+    return monitor
+
+
+def lose_ssh(vm, attempt, original):
+    """Kill the real client after the checkpoint, before sending a choice."""
+    decide = installer.decide_reboot
+
+    def interrupt(process, host, state, path, boot, choice, log):
+        def disconnect(_):
+            vm.require(profiles.read_state(path)["os_reboot_from"] == boot == original, "saved before disconnect")
+            process.terminate()
+            process.wait(timeout=10)
+            raise ConnectionAbortedError("disconnected at consent")
+        return decide(process, host, state, path, boot, disconnect, log)
+
+    with patch.object(installer, "decide_reboot", interrupt):
+        try:
+            attempt()
+        except ConnectionAbortedError as error:
+            if str(error) != "disconnected at consent":
+                raise
+        else:
+            raise AssertionError("Expected SSH interruption")
+    vm.require(vm.console("flock -w 15 /var/lib/setup-vps/install.lock true && echo OK", timeout=20) == "OK",
+               "release after losing SSH")
+    vm.require(vm.console("test ! -e /run/systemd/shutdown/scheduled && cat " + vm.BOOT) == original,
+               "unchanged boot after lost connection")
+    vm.report("SSH disconnected after saved checkpoint. No reboot scheduled and lock released")
 
 
 def paused_update(vm, args, attempt, monitor, preinstalled):
@@ -120,6 +150,8 @@ def paused_update(vm, args, attempt, monitor, preinstalled):
         vm.require(vm.console("flock -n /var/lib/setup-vps/install.lock true && echo OK") == "OK", "released lock")
         vm.require(before == snapshot(vm), "no container restart on deferral")
     vm.report("Deferred twice. Same boot and unchanged services after reopening")
+    lose_ssh(vm, attempt, original)
+    vm.require(before == snapshot(vm), "uninterrupted after client disconnect")
     if preinstalled:
         monitor.stage = "reboot"
         vm.require(vm.console("systemctl reboot --no-block && echo OK") == "OK", "authorized external reboot")
@@ -169,7 +201,6 @@ def finish(vm, state, preinstalled, monitor):
     script(vm, "docker run -d --name test-later --restart unless-stopped --network test-net -p 41007:8000 "
                "python:3.12-alpine python -m http.server 8000\n"
                "python3 -IB /usr/local/libexec/setup-vps/ingress.py --sync")
-    vm.forward(41007)
     time.sleep(2)
     vm.require(monitor.http_status(41007), "new third-party publication after sync")
     script(vm, "python3 -IB - <<'PYCODE'\n" + ROLLBACK + "\nPYCODE")
@@ -180,7 +211,7 @@ def finish(vm, state, preinstalled, monitor):
         # Exercise the actual replacement with a test-only tunnel inbound and random payloads.
         server_drill.PORT = ports["inbound"]
         server_drill.seed(vm, state, backend)
-        endpoints = server_drill.forward_traffic(vm)
+        endpoints = [("tcp", socket.SOCK_STREAM, server_drill.PORT), ("udp", socket.SOCK_DGRAM, server_drill.PORT)]
         server_drill.traffic(vm, endpoints)
     finally:
         backend.close()

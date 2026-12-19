@@ -1,8 +1,13 @@
 """Non-destructive planning, availability and reboot protocol regressions."""
 import io
+import json
 import os
+import socket
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from setupvps import availability
 from setupvps.server import ingress, provision as server
@@ -79,3 +84,123 @@ class DockerTests(unittest.TestCase):
                      b"STATE SAVED\nOK\n", b"REBOOT NOW\n"):
             self.assertFalse(server.reboot_consent(io.BytesIO(data)))
         self.assertTrue(server.reboot_consent(io.BytesIO(b"STATE SAVED\nREBOOT NOW\n")))
+
+    def test_running_listener_loss_latches_until_setup_stops(self):
+        with socket.socket() as service:
+            service.bind(("127.0.0.1", 0))
+            service.listen(2)
+            port = service.getsockname()[1]
+            with self.assertRaisesRegex(ValueError, "became unreachable|Missing check"):
+                with availability.ServiceChecks("127.0.0.1", [port], Mock()) as checks:
+                    self.assertTrue(checks.baseline[port])
+                    service.close()
+                    checks.workers[0].join(4)
+                    self.assertFalse(checks.workers[0].is_alive())
+                    checks.check()
+        self.assertIsNone(availability.CURRENT.get())
+
+    def test_no_approval_no_network_and_stale_sample_stops_before_acknowledgement(self):
+        with patch.object(socket, "create_connection", side_effect=AssertionError):
+            with availability.ServiceChecks("192.0.2.1", [], Mock()) as checks:
+                checks.check()
+                self.assertIsNone(availability.CURRENT.get())
+        process = Mock()
+        with patch.object(availability.ServiceChecks, "probe", return_value=True):
+            with self.assertRaisesRegex(ValueError, "Missing check"):
+                with availability.ServiceChecks("192.0.2.1", [443], Mock()) as checks:
+                    checks.last[443] = -1
+                    availability.respond(process)
+        process.stdin.write.assert_not_called()
+
+    def test_reassignment_requires_a_pending_role_and_contiguous_history(self):
+        old = {"ssh": 22001, "panel": 22002, "inbound": 443}
+        state = {"ports": dict(old, local=22003), "app_status": {"3x-ui": "pending"}}
+        request = {"vpn_port": 443, "app_modules": {"3x-ui": "source"}}
+        new = dict(old, inbound=24001)
+        history = [["inbound", 443, 24001]]
+        for changes in (None, [["ssh", 22001, 24001]], [["inbound", 1443, 24001]], [["inbound", 443, 22003]]):
+            with self.assertRaises(ValueError):
+                availability.verify_port_changes(state, new, request, changes, Mock())
+        for unsafe in (dict(request, recovery={"version": "3.12.0"}), dict(request, app_modules={})):
+            with self.assertRaises(ValueError):
+                availability.verify_port_changes(state, new, unsafe, history, Mock())
+        with self.assertRaises(ValueError):
+            availability.verify_port_changes(dict(state, app_status={"3x-ui": "verified"}), new, request, history, Mock())
+        log = Mock()
+        availability.verify_port_changes(state, new, request, history, log)
+        state["ports"].update(new)
+        availability.verify_port_changes(state, new, request, history, log)
+        log.note.assert_called_once()
+        with self.assertRaises(ValueError):
+            availability.verify_port_changes(state, dict(new, ssh=24555), request, history, log)
+
+    def test_lost_port_acknowledgement_replays_same_choice_before_publishing(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(server, "DATA", Path(folder)), patch.object(server, "PROJECT", Path(folder) / "panel"), \
+                patch.object(server, "event"), patch.object(server, "probe_port"), \
+                patch.object(server, "docker_reserved_ports", return_value={443}), \
+                patch.object(server.secrets, "randbelow", side_effect=[1000, 1001, 1002]) as rng:
+            request = {"state": {"apps": ["3x-ui"]}, "vpn_port": 443}
+            record = {"apps": ["3x-ui"], "app_status": {"3x-ui": "pending"}}
+            roles = ["ssh", "panel", "inbound"]
+            with patch.object(server.sys, "stdin", SimpleNamespace(buffer=io.BytesIO())):
+                with self.assertRaisesRegex(RuntimeError, "confirm"):
+                    server.reserve_ports(request, record, roles, 22)
+            journal = server.DATA / "applications.json"
+            record = json.loads(journal.read_text())
+            self.assertEqual(record["port_update"]["new"]["inbound"], 11001)
+            with patch.object(server.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"PORTS OK\n"))):
+                result = server.reserve_ports(request, record, roles, 22)
+            self.assertEqual(rng.call_count, 3)
+            self.assertEqual(result, json.loads((server.DATA / "ports.json").read_text()))
+            self.assertNotIn("port_update", json.loads(journal.read_text()))
+
+    def test_late_docker_race_is_bounded_and_never_renumbers_a_started_panel(self):
+        from setupvps.server import provision_3xui
+        ports = {"ssh": 21111, "panel": 23333, "inbound": 24444}
+        host = server.ProvisionHost(provision_3xui)
+        with tempfile.TemporaryDirectory() as directory:
+            host.PROJECT = Path(directory)
+            host.command = Mock(side_effect=["other", '{"80/tcp":[{"HostPort":"24444"}]}'] * 4)
+            host.reassign = Mock()
+            with self.assertRaisesRegex(ValueError, "already publishes"):
+                host.check_stack_ports(ports)
+            self.assertEqual(host.reassign.call_count, 3)
+        handler = SimpleNamespace(request={}, configured=lambda: True)
+        with patch.object(server, "command", return_value=""), patch.object(server, "commit_ports") as save:
+            with self.assertRaisesRegex(ValueError, "saved port"):
+                server.repair_publication(handler, {}, ports, True, {24444})
+            save.assert_not_called()
+
+    def test_boot_allows_reordered_bindings_but_not_new_exposure(self):
+        loopback = {"HostIp": "127.0.0.1", "HostPort": "9000"}
+        ipv6 = {"HostIp": "::1", "HostPort": "9000"}
+        def bindings(*rows):
+            return server.binding_snapshot({"8000/tcp": list(rows)})
+        self.assertEqual(bindings(loopback, ipv6), bindings(ipv6, loopback))
+        self.assertNotEqual(bindings(loopback), bindings(dict(loopback, HostIp="0.0.0.0")))
+
+    def test_host_dnat_without_sockets_is_not_a_docker_reassignment(self):
+        rule = {"rule": {"expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                       "right": {"set": [443, 8443]}}}, {"dnat": {"addr": "192.0.2.2"}}]}}
+        ipv6 = "-A PREROUTING -p udp -m udp --dport 443 -j DNAT --to-destination [2001:db8::1]:443"
+        with patch.object(server.shutil, "which", return_value="tool"), \
+                patch.object(server, "command", side_effect=[json.dumps({"nftables": [rule]}), "", ipv6]):
+            self.assertEqual(server.firewall_state(), (True, {"tcp": {443, 8443}, "udp": {443}}))
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, "event"), \
+                patch.object(server, "docker_reserved_ports", return_value=set()), \
+                patch.object(server, "forwarded_ports", return_value={443}), patch.object(server, "probe_port"):
+            with self.assertRaisesRegex(ValueError, "reserve VPN port"):
+                server.assigned_ports(Path(folder) / "ports.json", 22, 443)
+
+    def test_foreign_compose_project_and_network_stop_before_mutation(self):
+        host = {"Name": "/3xui_app", "Config": {"Labels": {}}, "Id": "foreign"}
+        net = {"Name": "3x-ui_default", "Labels": {}, "Options": {}}
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "PROJECT", Path(directory)):
+            for replies, rows in ((["foreign"], [[host]]), (["", "network"], [[], [net]])):
+                with patch.object(server, "command", side_effect=replies) as run, \
+                        patch.object(server, "inspect_objects", side_effect=rows):
+                    with self.assertRaisesRegex(RuntimeError, "Unrelated 3x-ui"):
+                        server.workload_snapshot(True)
+                    self.assertTrue(all(call.args[1] in ("ps", "network") for call in run.call_args_list))

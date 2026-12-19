@@ -5,9 +5,46 @@ import threading
 import time
 from contextvars import ContextVar
 
+from .applications import PANEL_APP
 from .server.setup_i18n import tr
 
 CURRENT = ContextVar("service_checks", default=None)
+
+
+def port_notice(change):
+    role, old, new = change
+    return tr("Порт {} занят Docker. {} · {} → {}/tcp",
+              "Docker already publishes port {}. {} · {} → {}/tcp").format(
+                  old, "VPN" if role == "inbound" else "3x-ui", old, new)
+
+
+def verify_port_changes(state, ports, request, changes, log):
+    history = state.get("port_changes", [])
+    saved = state.get("ports", {})
+    expected = {key: value for key, value in saved.items() if key != "local"}
+    if request["vpn_port"] is not None:
+        expected.setdefault("inbound", request["vpn_port"])
+    if changes:
+        if (not isinstance(changes, list) or changes[:len(history)] != history or len(changes) > 16
+                or request.get("recovery") or PANEL_APP not in request["app_modules"]):
+            raise ValueError(tr("Неожиданная замена портов.", "Unexpected port reassignment."))
+        for change in changes[len(history):]:
+            if (not isinstance(change, list) or len(change) != 3 or change[0] not in ("inbound", "panel")
+                    or state.get("app_status", {}).get(PANEL_APP) != "pending"
+                    or type(change[1]) is not int or type(change[2]) is not int
+                    or not 1 <= change[1] <= 65535 or not 10001 <= change[2] <= 31999
+                    or expected.get(change[0]) != change[1] or change[2] in expected.values()
+                    or change[2] == saved.get("local")):
+                raise ValueError(tr("Не подтверждена причина замены порта Docker.",
+                                    "Could not verify the Docker port change."))
+            expected[change[0]] = change[2]
+    if any(ports.get(k) != v for k, v in expected.items()):
+        raise ValueError(tr("Порты сервера отличаются от сохранённых при установке",
+                            "Remote ports differ from the saved setup"))
+    if changes:
+        for change in changes[len(history):]:
+            log.note(port_notice(change))
+        state["port_changes"] = changes
 
 
 def endpoints(values):
@@ -96,6 +133,12 @@ class ServiceChecks:
         self.stop.set()
         for worker in self.workers:
             worker.join(timeout=2)
+        if self.ports and kind and not self.rebooting:
+            try:
+                self.check()
+                check_reachability(self.baseline, {p: self.probe(p) for p in self.ports})
+            except ValueError as exc:
+                self.log.note(str(exc))
         if self.ports and not kind:
             self.check()
             current = {p: self.probe(p) for p in self.ports}

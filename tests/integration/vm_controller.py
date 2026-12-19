@@ -24,7 +24,8 @@ HOME = Path.home()
 SSH = HOME / ".ssh"
 ALIAS = "vps-127-0-0-1" if sys.argv[-1:] == ["fresh"] else "guest"
 STATE = SSH / "vps-setup" / (ALIAS + ".state")
-HOST = "127.0.0.1"
+DIRECT = sys.argv[-1] in ("docker", "preinstalled")
+HOST = "198.18.52.2" if DIRECT else "127.0.0.1"
 PENDING = "/var/lib/setup-vps/access-rollback/pending.json"
 BOOT = "/proc/sys/kernel/random/boot_id"
 HOST_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
@@ -608,7 +609,8 @@ def smoke(distro, port, scenario):
         nonlocal original, proved
         state = options["state"]
         if original is None:
-            forward(selected)
+            if not DIRECT:
+                forward(selected)
             original = identity(profiles.read_state(STATE))
         if params:  # Existing-installation probes may legitimately fail after rollback.
             return check_key(host, selected, key, *params, **options)

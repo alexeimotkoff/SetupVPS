@@ -1002,7 +1002,8 @@ def workload_snapshot(panel):
                                  policy=row["HostConfig"]["RestartPolicy"]["Name"],
                                  ports=binding_snapshot(network.get("Ports")),
                                  configured=binding_snapshot(row["HostConfig"].get("PortBindings")),
-                                 networks=sorted(network.get("Networks") or {}))
+                                 networks={name: link.get("NetworkID") for name, link in
+                                           (network.get("Networks") or {}).items()})
     nets = command("docker", "network", "ls", "-q", "--no-trunc", capture=True, timeout=20).splitlines()
     bridge = False
     for network in inspect_objects("network", nets):
@@ -1038,20 +1039,37 @@ def compare_workloads(baseline, observed, *, rebooted=False):
                                       "Check the service before retrying.").format(identifier[:12], field))
 
 
-def existing_policy():
-    # Ignore empty tables/ACCEPT chains left behind by a stock cloud image.
+def firewall_state():
+    """Detect existing policy and explicit host DNAT rules even without a socket."""
+    active = False
+    forwarded = {"tcp": set(), "udp": set()}
     if shutil.which("nft"):
         raw = command("nft", "-j", "list", "ruleset", capture=True, timeout=15)
-        if raw:
-            for entry in json.loads(raw)["nftables"]:
-                if "rule" in entry or entry.get("chain", {}).get("policy") == "drop":
-                    return True
+        for entry in json.loads(raw)["nftables"] if raw else ():
+            active |= "rule" in entry or entry.get("chain", {}).get("policy") == "drop"
+            expressions = entry.get("rule", {}).get("expr", [])
+            if not any("dnat" in term or "redirect" in term for term in expressions):
+                continue
+            for term in expressions:
+                match = term.get("match", {})
+                left, right = match.get("left"), match.get("right")
+                payload = left.get("payload", {}) if isinstance(left, dict) else {}
+                proto = payload.get("protocol")
+                if proto in forwarded and payload.get("field") == "dport" and match.get("op") in ("==", "in"):
+                    values = right.get("set", []) if isinstance(right, dict) else [right]
+                    forwarded[proto].update(n for n in values if type(n) is int)
     for name in ("iptables-save", "ip6tables-save"):
-        if shutil.which(name):
-            rules = command(name, capture=True, timeout=15)
-            if rules and re.search(r"^(-A |:\S+ (DROP|REJECT))", rules, re.M):
-                return True
-    return False
+        if not shutil.which(name):
+            continue
+        rules = command(name, capture=True, timeout=15) or ""
+        active |= bool(re.search(r"^(-A |:\S+ (DROP|REJECT))", rules, re.M))
+        for proto, port in re.findall(r"^-A .* -p (tcp|udp) .*--dport (\d+) .*?-j (?:DNAT|REDIRECT)\b", rules, re.M):
+            forwarded[proto].add(int(port))
+    return active, forwarded
+
+
+def forwarded_ports(protocol):
+    return firewall_state()[1][protocol] if ACTIVE_GUARD.get() else set()
 
 
 class WorkloadGuard:
@@ -1072,7 +1090,7 @@ class WorkloadGuard:
                                   "Check the local Docker CLI and docker.service before continuing."))
         if running and Path("/var/run/docker.sock").exists():
             self.baseline = workload_snapshot(self.panel)
-        policy = existing_policy()
+        policy, _ = firewall_state()
         mode = DATA / "ingress-mode"
         if not mode.exists() and not self.request.get("configured"):
             known = Path("/etc/setup-vps/ingress.nft").is_file()
@@ -1094,8 +1112,8 @@ class WorkloadGuard:
         if not self.remote and self.baseline:
             event(info=tr("Разрешённые TCP-порты не указаны. Внешняя доступность не проверена.",
                           "No approved TCP endpoints. External reachability is unverified."))
-        self.check()
         self.verify_previous_boot()
+        self.check()
 
     def verify_previous_boot(self):
         snapshot = DATA / "workloads-before-reboot.json"
@@ -1127,7 +1145,9 @@ class WorkloadGuard:
             observed = workload_snapshot(self.panel)
             compare_workloads(self.baseline, observed)
             for identifier, row in observed.items():
-                self.baseline.setdefault(identifier, row)
+                previous = self.baseline.setdefault(identifier, row)
+                if row["health"] == "healthy":
+                    previous["health"] = "healthy"
         if self.remote and not local_only:
             event(check_services=True)
             if not select.select([sys.stdin.buffer], [], [], 30)[0] or sys.stdin.buffer.readline(64) != b"SERVICES OK\n":
@@ -1195,7 +1215,7 @@ def probe_port(port, kind):
 
 def check_recovery_ports(plan, initial):
     # Docker can own a port via NAT without a listening socket.
-    reserved = {proto: docker_reserved_ports(proto) for proto in ("tcp", "udp")}
+    reserved = {proto: docker_reserved_ports(proto) | forwarded_ports(proto) for proto in ("tcp", "udp")}
     for number, proto in plan["ports"]:
         if proto not in reserved or type(number) is not int or not 1 <= number <= 65535:
             raise ValueError(tr("Некорректная публикация VPN.", "Invalid VPN publication."))
@@ -1230,6 +1250,7 @@ def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=Fals
     reserved = docker_reserved_ports()
     if vpn_port in reserved and vpn_port != initial and vpn_port not in ports.values():
         vpn_port = None
+    reserved.update(forwarded_ports("tcp"))
     # Reserve explicit ports before allocating any random ones.
     allocation_order = sorted(roles, key=lambda role: role != "inbound")
     for role in allocation_order:
@@ -2765,7 +2786,8 @@ def reboot_system(before, confirm=True):
     command("systemctl", "--no-block", "reboot")
 
 
-def update_installed(installation, *, speedtest=True, apt_security_mirror=None, check_services=False):
+def update_installed(installation, *, speedtest=True, apt_security_mirror=None, check_services=False,
+                     verify_boot=None):
     """Run as root via su on a previously verified, key-only VPS."""
     import fcntl
 
@@ -2785,6 +2807,20 @@ def update_installed(installation, *, speedtest=True, apt_security_mirror=None, 
     )
     with (DATA / "install.lock").open("a") as handle, select_apt_mirror(apt_security_mirror):
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if verify_boot:
+            current = boot_id()
+            record = SYSTEM_UPDATE_RECORD.read_text().splitlines()
+            if (current != verify_boot or len(record) != 2 or record[0] != installation
+                    or str(uuid.UUID(record[1])) == current):
+                raise ValueError(tr("Не подтверждена новая загрузка.", "Could not verify the new boot."))
+            with protect_workloads({"state": {}, "configured": True}):
+                port = json.loads((DATA / "ports.json").read_bytes())["ssh"]
+                validate_ssh_boot(port)
+                if Path(INGRESS).is_file():
+                    command("/usr/bin/python3", "-IB", INGRESS, "--verify")
+                check_workloads()
+            event(checked_boot=current)
+            return
         arch = command("dpkg", "--print-architecture", capture=True)
         if arch not in ("amd64", "arm64"):
             raise RuntimeError(tr(
@@ -4108,7 +4144,7 @@ def repair_publication(handler, record, ports, adding, conflicts):
         raise ValueError(tr("Занят сохранённый порт. Проверьте конфигурацию Docker.",
                             "A saved port is in use. Check the existing Docker deployment."))
     previous = ports.copy()
-    reserved = docker_reserved_ports() | set(ports.values()) | {req.get("initial_port")}
+    reserved = docker_reserved_ports() | forwarded_ports("tcp") | set(ports.values()) | {req.get("initial_port")}
     reserved.add(req["state"].get("ports", {}).get("local"))
     for role in ("panel", "inbound"):
         if ports[role] not in conflicts:
@@ -4336,6 +4372,9 @@ def deploy(req):
             record, handlers, roles = application_plan(req, platform)
             avoid = set(recovery["avoid"]) if recovery else set()
             ports = reserve_ports(req, record, roles, initial, avoid=avoid)
+            if shared_policy():
+                event(info=tr("Сохраняю текущий firewall. Проверьте, что ваши правила разрешают SSH на порту {}.",
+                              "Keeping your firewall. Check that your rules allow SSH on port {}.").format(ports["ssh"]))
             if recovery and avoid.intersection((ports["ssh"], ports.get("panel"))):
                 raise ValueError(tr("Порт VPN занят службой VPS.", "A VPS service occupies a VPN port."))
             os.environ["DEBIAN_FRONTEND"] = "noninteractive"
@@ -4440,6 +4479,10 @@ if __name__ == "__main__":
             restore_ssh(DATA / "ssh-rollback", sys.argv[2])
         elif len(sys.argv) >= 3 and sys.argv[1] == "--update-installed":
             options = sys.argv[3:]
+            verify_boot = None
+            if len(options) == 2 and options[0] == "--verify-boot":
+                verify_boot = str(uuid.UUID(options[1]))
+                options = []
             mirror_flags = {"--apt-security-mirror", "--no-apt-security-mirror"}.intersection(options)
             if (len(set(options)) != len(options) or len(mirror_flags) > 1
                     or set(options) - {"--no-speedtest", "--check-services"} - mirror_flags):
@@ -4448,7 +4491,7 @@ if __name__ == "__main__":
                     "Unknown option for updating a configured VPS",
                 ))
             update_installed(sys.argv[2], speedtest="--no-speedtest" not in options,
-                             check_services="--check-services" in options,
+                             check_services="--check-services" in options, verify_boot=verify_boot,
                              apt_security_mirror=("--apt-security-mirror" in mirror_flags) if mirror_flags else None)
         else:
             deploy(json.loads(sys.stdin.buffer.readline()))

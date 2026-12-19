@@ -237,6 +237,11 @@ def container_versions(container):
     return panel, core[1]
 
 
+def docker_version():
+    version = ports.command(["docker", "version", "--format", "{{.Server.Version}}"])
+    return version if re.fullmatch(r"[a-zA-Z0-9.+~:_-]{1,80}", version) else "unknown"
+
+
 def components(request):
     check(not any((DATA / path).exists() for path in ("access-rollback/pending.json", "initial-publication",
               "trojan-routes-transaction.json", ports.JOURNAL, ACTIVE)) and
@@ -252,7 +257,7 @@ def components(request):
         versions["speedtest"] = ports.command(["dpkg-query", "-W", "-f=${Version}", "speedtest"])
     if PANEL not in apps:
         if "docker" in apps:
-            versions["docker"] = ports.command(["docker", "version", "--format", "{{.Server.Version}}"]) or "unknown"
+            versions["docker"] = docker_version()
         return None, versions
     check(ports.inspect_locked()["status"] == "clean", "pending")
     env = (PROJECT / ".env").read_text()
@@ -260,7 +265,7 @@ def components(request):
                                "XRAY_PORT=" + str(roles["inbound"])], "changed")
     stack = ports.Stack(PROJECT)
     versions[PANEL], versions["xray"] = container_versions(stack.inspect("3xui")["id"])
-    versions["docker"] = ports.command(["docker", "version", "--format", "{{.Server.Version}}"])
+    versions["docker"] = docker_version()
     identity = resources(stack)
     versions["postgres"] = records.sql(identity["container"], "xui", "SHOW server_version;", readonly=True).split()[0]
     check(versions[PANEL] in ("3.12.0", "3.11.0") and versions["postgres"].startswith("16."), "version")

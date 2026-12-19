@@ -28,7 +28,8 @@ from .forms import (
 from . import health
 from .widgets import IconButton, InstallProgress, ProfileBusyOverlay, profile_heading
 from ..server.setup_i18n import get_language, set_language, system_language, tr
-from ..installer import port_notice, speedtest_warning
+from ..availability import port_notice
+from ..installer import speedtest_warning
 from ..server.vps_delete import inbound_deletion_impact
 
 
@@ -1420,10 +1421,10 @@ class MainWindow(QMainWindow):
             if request.recovery:
                 message = tr("Данные восстановлены. SSH, панель и управление проверены. ",
                              "Data restored. SSH, panel and management verified. ") + endpoint_hint()
-            if result and result.get("port_changes"):
-                message += " " + " ".join(map(port_notice, result["port_changes"]))
             if warning:
                 message = message + " " + speedtest_warning() if request.recovery else speedtest_warning()
+            if result and result.get("port_changes"):
+                message += " " + " ".join(map(port_notice, result["port_changes"]))
             def show_result():
                 self.notice(message, bool(warning))
                 if request.recovery and isinstance(self.page, ProfilePage) and self.page.state == result:

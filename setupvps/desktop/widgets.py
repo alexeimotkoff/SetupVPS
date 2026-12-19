@@ -276,10 +276,10 @@ class InstallProgress(QWidget):
         if self.restoring:
             self.plan = label(summary(request.recovery.info) + "\n\n" + tr(
                 "Проверены ресурсы, порты и источники установки. Мастер изменит SSH-доступ и пароли, "
-                "перезагрузит VPS, установит приложения и заменит базу, файлы и порты VPN. "
+                "запросит разрешение на перезагрузку VPS, установит приложения и заменит базу, файлы и порты VPN. "
                 "Ожидается перерыв в работе VPN. ",
                 "Resources, ports and installation sources checked. Setup will change SSH access and passwords, "
-                "reboot, install applications and replace the database, files and VPN ports. Expect VPN downtime. ")
+                "ask before rebooting, install applications and replace the database, files and VPN ports. Expect VPN downtime. ")
                 + endpoint_hint(), "hint")
             layout.addWidget(self.plan)
             choices = QHBoxLayout()

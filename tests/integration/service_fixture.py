@@ -11,7 +11,7 @@ from pathlib import Path
 class HTTP(BaseHTTPRequestHandler):
     def do_GET(self):
         status, body = 200, sentinel.read_bytes()
-        if self.server.server_port == 41005 and self.client_address[0] == "172.29.52.3":
+        if self.server.server_port == 41005 and self.client_address[0] in ("172.29.52.3", "198.18.52.3"):
             status, body = 403, b"denied"
         if self.server.server_port == 41006:
             # A second network namespace makes a fresh, intentionally denied request.

@@ -610,7 +610,11 @@ class Stack:
                 return self.check_stack_ports(ports, attempts - 1)
             raise ValueError(self.tr("Порт {}/tcp уже опубликован Docker.",
                                      "Docker already publishes port {}/tcp.").format(min(conflicts)))
+        forwarded = self.forwarded_ports("tcp")
         for number in sorted(wanted - occupied):
+            if number in forwarded:
+                raise ValueError(self.tr("Порт {}/tcp занят правилом перенаправления.",
+                                         "A forwarding rule occupies port {}/tcp.").format(number))
             check_free(number, "tcp")
 
     def build_stack(self, compose_yaml, state, ports):
