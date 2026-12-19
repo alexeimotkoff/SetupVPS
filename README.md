@@ -15,7 +15,7 @@ If your provider filters incoming connections, allow the TCP port labelled `SSH`
 
 ### Quick start
 
-**On Debian 12/13 or Ubuntu 24.04 LTS (amd64)**, download the `setupvps-linux-amd64` artifact from a successful Desktop packages run and extract it. In the directory containing the `.deb`, run `sudo apt install ./setupvps_*_amd64.deb`. Start **SetupVPS** from the applications menu or run `setupvps` as your desktop user. The app uses your session keyring and uses `ssh-agent` for passphrase-protected keys. Continue at step 2. [Desktop packages](https://github.com/alexeimotkoff/SetupVPS/actions/workflows/desktop-build.yml)
+**On Debian 12/13 or Ubuntu 24.04 LTS (amd64)**, download [setupvps_amd64.deb](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/setupvps_amd64.deb) from the latest release. Open a terminal in the download folder and run `sudo apt install ./setupvps_amd64.deb`. Start **SetupVPS** from the applications menu or run `setupvps` as your desktop user. The app uses your session keyring and `ssh-agent` for passphrase-protected keys. Continue at step 2.
 
 1. **On Windows**, open the latest GitHub release. Under **Assets**, download **SetupVPS.exe** and double-click it. The executable includes Python, the interface and the installer. [Latest release](https://github.com/alexeimotkoff/SetupVPS/releases/latest) · [Download SetupVPS.exe](https://github.com/alexeimotkoff/SetupVPS/releases/latest/download/SetupVPS.exe)
 2. Click **Set up VPS → Install from scratch**. Enter the provider's IP, give the VPS an unused local name such as `my-vps`, and enter the provider's password or select its private key file. Keep `root` and port `22` if they match your provider's details. **Description** is an optional label of up to 20 characters.
