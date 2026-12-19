@@ -152,6 +152,18 @@ class HealthTests(unittest.TestCase):
             self.assertNotIn("speedtest", repr(self.calls))
             self.assertEqual(files(), before)
 
+    def test_completed_cli_can_verify_speedtest_outside_the_server_plan(self):
+        path = self.data / "applications.json"
+        for status in ({"speedtest": "failed"}, {}):
+            path.write_text(json.dumps(dict(base_verified=True, apps=list(status), app_status=status)))
+            before = path.read_bytes()
+            values = self.read("speedtest")
+            self.assertEqual(values["speedtest"], "installed")
+            self.assertEqual(values["applications"], "clear")
+            self.assertEqual(path.read_bytes(), before)
+        (self.root / "usr/bin/speedtest").unlink()
+        self.assertEqual(self.read("speedtest")["speedtest"], "missing")
+
     def test_stopped_docker_never_touches_its_activating_socket(self):
         self.engine = "inactive"
         result = self.read("3x-ui")

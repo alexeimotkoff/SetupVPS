@@ -671,7 +671,21 @@ def smoke(distro, port, scenario):
             from . import docker_drill
             preinstalled = scenario == "preinstalled"
             if not preinstalled:
+                # Exercise the transition from an existing SSH-only firewall on
+                # one image. The other guests still install Docker from scratch.
+                adding = distro == "debian"
+                if adding:
+                    args.apps = []
                 attempt()
+                if adding:
+                    verify(profiles.read_state(STATE), original, host_key, boot, [])
+                    require(console("test ! -e /var/lib/setup-vps/ingress-mode && ! command -v docker && echo OK")
+                            == "OK", "SSH-only installation with legacy firewall")
+                    with RunLog(HOME, ALIAS) as log:
+                        installer.add_applications(ALIAS, selected, log)
+                    args.apps = selected
+                    require(console("cat /var/lib/setup-vps/ingress-mode") == "managed", "managed ingress")
+                    report("Standalone Docker added to existing SSH-only installation")
                 verify(profiles.read_state(STATE), original, host_key, boot, selected)
                 verify_health(selected)
                 from .server_drill import metadata_only

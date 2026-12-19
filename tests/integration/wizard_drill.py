@@ -2,15 +2,92 @@
 
 import contextlib
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtWidgets import QApplication, QPushButton
 
+from setupvps.desktop import server_archive as archive
+from setupvps.desktop.backend import DesktopBackend
+from setupvps.desktop.install import InstallRequest
 from setupvps.desktop.ui import MainWindow, ProfilePage
+
+
+# Let the real server commit and release its installation lock, then drop the
+# reply before the workstation can acknowledge either operation.
+DROP_REPLY = """
+module = sys.modules['server_data']
+execute = module.execute
+def disconnect(request, raw):
+    result = execute(request, raw)
+    if request['action'] in ('apply', 'undo'):
+        os._exit(73)
+    return result
+module.execute = disconnect
+"""
+
+DATABASE = ("docker exec 3xui_postgres psql -XAtq -U xui -d postgres -c "
+            "\"SELECT system_identifier, oid FROM pg_control_system(), pg_database WHERE datname='xui'\"")
+
+
+def resume_undo():
+    """Run in a new process using only the workstation's persisted state."""
+    from . import vm_controller as vm
+
+    shared = Path(os.environ["SETUPVPS_DRILL"])
+    assert vm.HOME.name.startswith("setupvps-vm-") and (vm.HOME / "monitor").is_socket()
+    path, password = shared / "test.svbackup", (shared / "key").read_text()
+    with contextlib.closing(DesktopBackend()) as backend:
+        state = backend.profile(vm.ALIAS)
+        recovery = archive.Recovery(path, password, archive.read(path, password)[1])
+        request = InstallRequest(dict(alias=vm.ALIAS, username=state["username"], host=state["host"],
+                                      apps=state["apps"], initial_port=state.get("desktop", {}).get("initial_port", 22),
+                                      recovery=recovery, resume=True, expected_installation=state["installation"]))
+        with patch.object(archive, "exchange", wraps=archive.exchange) as calls:
+            request.run(backend, lambda _: None, lambda *_: False)
+            assert recovery.rolled_back and [call.args[2] for call in calls.call_args_list] == ["status"]
+        assert "server_recovery" not in backend.profile(vm.ALIAS)
+
+
+def lost_undo(vm, shared, loader):
+    path, password = shared / "test.svbackup", (shared / "key").read_text()
+    with contextlib.closing(DesktopBackend()) as backend:
+        state = backend.profile(vm.ALIAS)
+
+        def run(action, preview=None):
+            return archive.operate(backend, state, action, path, password, "", None, lambda _: None, preview)
+
+        observed = run("status")
+        vm.require(observed["phase"] == "verified" and observed["actions"] == ["undo"], "lost import reply")
+        replacement = vm.console(DATABASE)
+        vm.require(re.fullmatch(r"-?\d+\|\d+", replacement), "imported database")
+        with patch.object(archive, "server_script", loader):
+            try:
+                run("undo", observed)
+            except archive.BackupError as error:
+                vm.require(str(error) == str(archive.failure("transfer")), "lost undo acknowledgement")
+            else:
+                raise AssertionError("Unexpected undo reply")
+        restored = vm.console(DATABASE)
+        vm.require(restored != replacement and restored.split("|")[0] == replacement.split("|")[0] and
+                   backend.profile(vm.ALIAS) == state, "undo committed with workstation marker intact")
+        # A new client must recognize the matching receipt, without importing again.
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from tests.integration.wizard_drill import resume_undo; resume_undo()", "fresh"],
+                       check=True, timeout=180)
+        state = backend.profile(vm.ALIAS)
+        vm.require(not run("status") and vm.console(DATABASE) == restored, "idempotent status and original database")
+        vm.require(not backend.connect(vm.ALIAS, lambda _: None)["clients"], "original empty target")
+        backend.disconnect(vm.ALIAS)
+        vm.report("Lost apply and undo replies. Restarted client sent only status, verified original DB and cleared marker")
+        # A separate, explicit import continues the cross-guest verification.
+        run("apply", run("plan"))
+        vm.require(backend.verify_connection(state, None) == "panel", "fresh access after explicit re-import")
 
 
 @contextlib.contextmanager
@@ -74,11 +151,21 @@ def fresh(vm, distro, port, shared):
         vm.require(window.busy and vm.HOST in window.page.address.text() and "3x-ui" in window.page.plan.text(),
                    "target plan after preflight")
         vm.report("Clean OS, empty keyring and profile list. Starting recovery through the setup wizard")
-        result = click(window.page, "confirmRecovery")
-        vm.require(isinstance(window.page, ProfilePage) and result and result.observed and
-                   result.observed["actions"] == ["undo", "keep"], "wizard completion and decisions")
-        result.reject()
-        vm.report("Fresh wizard verified installation, import, SSH tunnel and management")
+        if distro != "ubuntu":
+            result = click(window.page, "confirmRecovery")
+            vm.require(isinstance(window.page, ProfilePage) and result and result.observed and
+                       result.observed["actions"] == ["undo", "keep"], "wizard completion and decisions")
+            result.reject()
+            vm.report("Fresh wizard verified installation, import, SSH tunnel and management")
+            return
+        server_script = archive.server_script
+
+        def loader(entry, names):
+            return server_script(DROP_REPLY + entry, names)
+
+        with patch.object(archive, "server_script", loader):
+            click(window.page, "confirmRecovery")
+    lost_undo(vm, shared, loader)
 
 
 def existing(vm, state, path, password, before):

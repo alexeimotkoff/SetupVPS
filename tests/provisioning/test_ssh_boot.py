@@ -184,6 +184,93 @@ class SshBootPolicyTests(unittest.TestCase):
         consent.assert_called_once()
         self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
 
+    def test_reboot_checks_new_containers_and_saves_the_last_observation(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        guard = provision.WorkloadGuard({"state": {"apps": []}})
+        token = provision.ACTIVE_GUARD.set(guard)
+        self.addCleanup(provision.ACTIVE_GUARD.reset, token)
+        snapshot = self.root / "workloads-before-reboot.json"
+        for health in ("unhealthy", "healthy"):
+            guard.baseline = {}
+            added = {"late": dict(status="running", health=health, policy="always")}
+            with self.subTest(health=health), patch.object(provision, "validate_ssh_boot"), \
+                    patch.object(provision, "boot_id", return_value="before"), \
+                    patch.object(provision, "reboot_consent", return_value=True), \
+                    patch.object(provision, "workload_snapshot", side_effect=[{}, added]):
+                if health == "unhealthy":
+                    with self.assertRaises(RuntimeError):
+                        provision.reboot_system("before")
+                    self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+                else:
+                    provision.reboot_system("before")
+                    self.assertEqual(json.loads(snapshot.read_bytes())["containers"], added)
+
+    def test_deferred_reboot_allows_a_new_session_after_operator_restart(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        guard = provision.WorkloadGuard({"state": {"apps": []}})
+        guard.baseline = {"service": dict(status="running", health="healthy", started="first")}
+        token = provision.ACTIVE_GUARD.set(guard)
+        self.addCleanup(provision.ACTIVE_GUARD.reset, token)
+        with patch.object(provision, "validate_ssh_boot"), patch.object(provision, "boot_id", return_value="same"), \
+                patch.object(provision, "workload_snapshot", return_value=guard.baseline):
+            provision.reboot_system("same", confirm=False)
+            self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+            resumed = provision.WorkloadGuard({"state": {"apps": []}})
+            resumed.baseline = {"service": dict(guard.baseline["service"], started="second")}
+            resumed.verify_previous_boot()
+            with self.assertRaisesRegex(RuntimeError, "started"):
+                resumed.check()
+
+    def test_lost_reboot_prompt_reply_is_not_an_explicit_deferral(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        guard = provision.WorkloadGuard({"state": {"apps": []}})
+        guard.baseline = {"service": dict(status="running", health="healthy")}
+        token = provision.ACTIVE_GUARD.set(guard)
+        self.addCleanup(provision.ACTIVE_GUARD.reset, token)
+        with patch.object(provision, "validate_ssh_boot"), patch.object(provision, "boot_id", return_value="same"), \
+                patch.object(provision.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"STATE SAVED\n"))), \
+                patch.object(provision, "workload_snapshot", return_value=guard.baseline):
+            provision.reboot_system("same")
+            self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+            resumed = provision.WorkloadGuard({"state": {"apps": []}})
+            resumed.baseline = {}
+            with self.assertRaisesRegex(RuntimeError, "service"):
+                resumed.verify_previous_boot()
+
+    def test_new_unhealthy_container_just_before_consent_blocks_reboot(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        guard = provision.WorkloadGuard({"state": {"apps": []}})
+        guard.baseline = {}
+        token = provision.ACTIVE_GUARD.set(guard)
+        self.addCleanup(provision.ACTIVE_GUARD.reset, token)
+        added = {"late": dict(status="running", health="unhealthy")}
+        with patch.object(provision, "validate_ssh_boot"), patch.object(provision, "boot_id", return_value="same"), \
+                patch.object(provision, "reboot_consent", return_value=True), \
+                patch.object(provision, "workload_snapshot", return_value=added), self.assertRaises(RuntimeError):
+            provision.reboot_system("same")
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+
+    def test_unconfirmed_boot_still_detects_a_lost_service(self):
+        snapshot = self.root / "workloads-before-reboot.json"
+        row = dict(status="running", health="healthy", policy="always")
+        guard = provision.WorkloadGuard({"state": {"apps": []}})
+        guard.baseline = {}
+        with patch.object(provision, "boot_id", return_value="same"):
+            for record in ({}, {"deferred": False}):
+                snapshot.write_text(json.dumps(dict(record, boot="same", containers={"service": row})))
+                with self.assertRaisesRegex(RuntimeError, "service"):
+                    guard.verify_previous_boot()
+                guard.baseline = {"service": row}
+                guard.verify_previous_boot()
+                self.assertTrue(snapshot.exists())
+                guard.baseline = {}
+            snapshot.write_text(json.dumps(dict(boot="before", deferred=True, containers={"service": row})))
+            with patch.object(provision.time, "monotonic", side_effect=[0, 121]), self.assertRaises(RuntimeError):
+                guard.verify_previous_boot()
+            guard.baseline = {"service": row}
+            guard.verify_previous_boot()
+            self.assertFalse(snapshot.exists())
+
     def test_reboot_keeps_a_service_only_installation_with_an_unused_vendor_socket(self):
         (self.root / "ports.json").write_text(json.dumps(self.ports))
         self.properties["ssh.service"]["UnitFileState"] = "enabled"

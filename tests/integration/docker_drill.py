@@ -52,6 +52,55 @@ with v.installation_lock(v.DATA):
 """
 
 
+CRASH = """import os, signal, sys
+sys.path.insert(0, '/usr/local/libexec/setup-vps')
+import ingress, vps_ports as v
+
+class Interrupted(v.Stack):
+    def ingress(self, action):
+        if action != '--sync':
+            return super().ingress(action)
+        run = ingress.run
+        def stop_after_commit(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if args == ('nft', '-f', '-'):
+                os.kill(os.getpid(), signal.SIGKILL)
+            return result
+        ingress.run = stop_after_commit
+        ingress.main(action)
+
+with v.installation_lock(v.DATA):
+    stack = v.Stack(v.PROJECT)
+    before = v.manage(v.PROJECT, v.DATA, stack, 'list')
+    rules = ingress.live_rules()
+    database = stack.database()['database']
+    item = (41998, 'tcp') if action == 'add' else (v.port_roles(v.DATA)['inbound'], 'udp')
+    assert (item in before) == (action == 'remove')
+    pid = os.fork()
+    if not pid:
+        v.manage(v.PROJECT, v.DATA, Interrupted(v.PROJECT), action, item)
+        os._exit(1)
+    assert os.waitpid(pid, 0)[1] == signal.SIGKILL
+    journal = v.DATA / v.JOURNAL
+    assert journal.is_file() and ingress.SNAPSHOT.read_text() == rules != ingress.live_rules()
+    # An unrelated operator change must survive even with an interrupted transaction.
+    ingress.run('nft', 'add', 'chain', 'inet', 'setup_vps', 'operator_guard')
+    changed = ingress.live_rules()
+    try:
+        v.manage(v.PROJECT, v.DATA, stack, 'list')
+    except RuntimeError as error:
+        assert 'firewall --sync' in str(error)
+    else:
+        raise AssertionError
+    assert journal.is_file() and ingress.live_rules() == changed
+    ingress.run('nft', 'delete', 'chain', 'inet', 'setup_vps', 'operator_guard')
+    for _ in range(2):
+        assert v.manage(v.PROJECT, v.DATA, stack, 'list') == before
+    assert ingress.live_rules() == rules and stack.database()['database'] == database
+    assert not journal.exists() and not ingress.SNAPSHOT.with_suffix('.pending').exists()
+"""
+
+
 def script(vm, source, timeout=300):
     # The serial terminal may repeat a command on read timeout. Start one unit only.
     path = "/run/drill-" + secrets.token_hex(5)
@@ -66,7 +115,11 @@ def script(vm, source, timeout=300):
         status = vm.console(f"if test -f {path}.ok; then echo OK; else systemctl is-active {Path(path).name}; fi")
         if status == "OK":
             return
-        vm.require(status != "failed", "guest fixture command")
+        if status == "failed":
+            # Only show the test line, never guest commands, data or credentials.
+            line = vm.console(f"journalctl -u {Path(path).name} -o cat | "
+                              """sed -n 's/.*File "<stdin>", line \\([0-9]*\\).*/\\1/p' | tail -1""")
+            vm.require(False, "guest fixture command" + (" line " + line if line.isdigit() else ""))
         time.sleep(1)
     raise TimeoutError("Guest fixture deadline")
 
@@ -136,6 +189,40 @@ def lose_ssh(vm, attempt, original):
     vm.report("SSH disconnected after saved checkpoint. No reboot scheduled and lock released")
 
 
+def unhealthy_at_consent(vm, args, attempt, original):
+    def approve(_):
+        script(vm, """docker run -d --name test-unhealthy --health-cmd 'exit 1' --health-interval=1s \
+          --health-retries=1 python:3.12-alpine sleep 600
+          for i in $(seq 1 20); do
+            test "$(docker inspect -f '{{.State.Health.Status}}' test-unhealthy)" = unhealthy && break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' test-unhealthy)" = unhealthy""")
+        return True
+
+    args.reboot = approve
+    try:
+        attempt()
+    except ValueError as error:
+        identifier = vm.console("docker inspect -f '{{.Id}}' test-unhealthy")[:12]
+        vm.require(bool(identifier) and identifier in str(error) and
+                   ("health check" in str(error) or "проверку здоровья" in str(error)), "specific health refusal")
+    else:
+        raise AssertionError("Reboot approved despite newly unhealthy workload")
+    vm.require(vm.console("test ! -e /run/systemd/shutdown/scheduled && cat " + vm.BOOT) == original,
+               "no reboot with an unhealthy service")
+    script(vm, "docker rm -f test-unhealthy")
+    vm.report("New unhealthy container during consent blocked the reboot. Boot ID unchanged")
+
+
+def worker_network(vm):
+    observed = vm.console("docker inspect -f '{{.Id}} {{.State.Running}} {{.NetworkSettings.Networks.bridge.NetworkID}}' "
+                          "test-worker && docker network inspect -f '{{.Id}}' bridge").split()
+    vm.require(len(observed) == 4 and observed[1] == "true" and len(observed[2]) == 64
+               and observed[2] == observed[3], "worker attached to the current default bridge")
+    return observed[0], observed[2]
+
+
 def paused_update(vm, args, attempt, monitor, preinstalled, before):
     # Include the interrupted SSH handoff and rollback in the comparison.
     vm.require(snapshot(vm) == before, "unchanged workloads before update")
@@ -149,16 +236,22 @@ def paused_update(vm, args, attempt, monitor, preinstalled, before):
         state = profiles.read_state(vm.STATE)
         state.pop("os_update_boot")
         profiles.save_state(vm.STATE, state)
-        script(vm, "mv /etc/setup-vps-os-update-v1 /root/previous-update")
+        script(vm, "mv /etc/setup-vps-os-update-v1 /root/previous-update\n"
+                   "docker run -d --name test-worker --restart always python:3.12-alpine sleep 7200")
     args.check_tcp = [PUBLIC, 41002]
     args.reboot = "defer"
-    for _ in range(2):
+    for index in range(2):
         attempt()
         saved = profiles.read_state(vm.STATE)
         vm.require(saved["os_reboot_from"] == original == vm.console("cat " + vm.BOOT)
                    and bool(saved.get("verified")) != preinstalled, "deferred without boot or completion")
         vm.require(vm.console("flock -n /var/lib/setup-vps/install.lock true && echo OK") == "OK", "released lock")
         vm.require(before == snapshot(vm), "no container restart on deferral")
+        if not preinstalled and not index:
+            query = "docker inspect -f '{{.State.StartedAt}}' test-worker"
+            started = vm.console(query)
+            script(vm, "docker restart -t 1 test-worker")
+            vm.require(started and vm.console(query) != started, "operator restarted the separate worker")
     vm.report("Deferred twice. Same boot and unchanged services after reopening")
     lose_ssh(vm, attempt, original)
     vm.require(before == snapshot(vm), "uninterrupted after client disconnect")
@@ -181,12 +274,19 @@ def paused_update(vm, args, attempt, monitor, preinstalled, before):
         monitor.end_reboot()
         attempt()
     else:
+        unhealthy_at_consent(vm, args, attempt, original)
+        vm.require(before == snapshot(vm), "uninterrupted after health refusal")
+
         def reboot(_):
             monitor.stage = "reboot"
             return True
         args.reboot = reboot
+        worker, network = worker_network(vm)
         attempt()
         monitor.end_reboot()
+        resumed, current = worker_network(vm)
+        vm.require(worker == resumed, "same worker after authorized reboot")
+        vm.report("Worker running on verified default bridge. Bridge ID changed: " + str(network != current))
     after = snapshot(vm)
     vm.require([row[:-1] for row in before] == [row[:-1] for row in after], "same data, identities and policies")
     state = profiles.read_state(vm.STATE)
@@ -229,6 +329,12 @@ def finish(vm, state, monitor):
         server_drill.seed(vm, state, backend)
         endpoints = [("tcp", socket.SOCK_STREAM, server_drill.PORT), ("udp", socket.SOCK_DGRAM, server_drill.PORT)]
         server_drill.traffic(vm, endpoints)
+        for action in ("add", "remove"):
+            script(vm, f"python3 -IB - <<'PYCODE'\naction = '{action}'\n" + CRASH + "\nPYCODE")
+            vm.require(extended == snapshot(vm, later=True) and monitor.http_status(41007),
+                       "other services after interrupted " + action)
+            server_drill.traffic(vm, endpoints)
+            vm.report("SIGKILL after nft " + action + ". Foreign rule preserved, two listings and traffic verified")
     finally:
         backend.close()
     vm.verify_health(state["apps"])

@@ -151,6 +151,19 @@ class ServerArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 gen.components(request)
 
+    def test_failed_speedtest_rechecked_after_successful_cli_retry(self):
+        root = self.path.parent
+        request = dict(installation=ID, username="operator", roles={"ssh": 22001}, apps={"speedtest": "verified"})
+        for key in ("installation", "username"):
+            (root / key).write_text(request[key])
+        (root / "ports.json").write_bytes(records.encode(request["roles"]))
+        (root / "applications.json").write_text('{"apps":["speedtest"],"app_status":{"speedtest":"failed"}}')
+        with patch.object(gen, "DATA", root), patch.object(ports, "command", return_value="installed 1.2.0.84-1"):
+            self.assertEqual(gen.unpack(gen.export(request))[0]["versions"]["speedtest"], "1.2.0.84-1")
+            with patch.object(gen, "speedtest_version", side_effect=ValueError("version")), \
+                    self.assertRaisesRegex(ValueError, "version"):
+                gen.export(request)
+
     def test_ssh_and_speedtest_metadata_only(self):
         for apps, versions in (({}, {}), ({"speedtest": "verified"}, {"speedtest": "1.2.0"}),
                                ({"speedtest": "failed"}, {})):
@@ -648,6 +661,20 @@ class RecoveryFailures(unittest.TestCase):
         write.assert_not_called()
         self.call("undo")
         write.assert_called_once()
+        self.unchanged()
+
+    def test_fresh_status_and_undo_require_the_original_plan_even_for_the_same_archive(self):
+        plan = self.call("plan").decode()
+        self.call("apply", plan)
+        token = records.decode(self.call("status"))["token"]
+        self.request.update(fresh=gen.digest(self.raw), plan="0" * 64)
+        for action in ("status", "undo"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.call(action, token)
+        self.assertTrue(self.started and self.previous.is_file())
+        self.assertEqual(self.catalog["xui"], "2")
+        self.request["plan"] = plan
+        self.call("undo", token)
         self.unchanged()
 
     def test_lost_undo_reply_requires_matching_archive_plan_and_original_database(self):

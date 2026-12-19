@@ -274,8 +274,13 @@ def components(request):
     requested = request["apps"].get("speedtest")
     if "speedtest" not in apps and requested in ("verified", "failed"):
         apps["speedtest"] = requested
-    elif apps.get("speedtest") == "failed" and requested is None:
-        del apps["speedtest"]
+    elif apps.get("speedtest") == "failed":
+        if requested is None:
+            del apps["speedtest"]
+        elif requested == "verified":
+            # A CLI retry can verify the binary outside the original app plan.
+            # Require the independent version check below before exporting it.
+            apps["speedtest"] = requested
     check(apps == request["apps"], "changed")
     versions = {}
     if apps.get("speedtest") == "verified":

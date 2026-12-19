@@ -212,6 +212,20 @@ class DesktopUiCase(unittest.TestCase):
 
 
 class DesktopUiTests(DesktopUiCase):
+    def test_self_test_uses_disposable_settings(self):
+        from setupvps import desktop
+
+        def start(backend, *, settings=None):
+            self.assertIsNotNone(settings)
+            self.assertEqual(settings.format(), QSettings.Format.IniFormat)
+            self.assertEqual(Path(settings.fileName()).parent, backend.sshdir.parent)
+            raise StopIteration
+
+        with patch.object(sys, "argv", ["setup_desktop.py", "--self-test"]), \
+                patch("PySide6.QtWidgets.QApplication"), \
+                patch("setupvps.desktop.ui.MainWindow", start), self.assertRaises(StopIteration):
+            desktop.main()
+
     @unittest.skipUnless(sys.platform == "linux", "Linux Secret Service profiles")
     def test_slow_keyring_keeps_startup_and_refresh_responsive_and_selection_offline(self):
         from setupvps import profiles

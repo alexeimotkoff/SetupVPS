@@ -135,6 +135,20 @@ class PanelAccessTests(DesktopBackendFixture, unittest.TestCase):
         self.verify("private-pass")
         self.assertEqual(profiles.read_state(self.file)["panel_password"], "private-pass")
 
+    def test_interrupted_database_switch_blocks_panel_changes_before_login(self):
+        from types import SimpleNamespace
+
+        (self.store / "install.lock").touch()
+        (self.store / "ports.json").write_text('{"panel":2053}')
+        (self.store / "server-restore.json").write_text('{"phase":"verify"}')
+        lock = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda *_: None)
+        with patch.dict(sys.modules, fcntl=lock), patch.object(subprocess, "check_output", return_value=b"{}") as run:
+            for rotate in (False, True):
+                stream = io.BytesIO(b'[2053,"/desk/","old","new"]\n')
+                self.assertEqual(panel_api.recover_access(self.store, "operator", stream, self.fail,
+                                                          rotate=rotate), "pending")
+            run.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "linux", "The server uses flock")
     def test_remote_digest_changes_only_after_login_and_commit_and_accepts_replay(self):
         (self.store / "install.lock").touch()

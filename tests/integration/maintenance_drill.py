@@ -2,14 +2,16 @@
 
 import contextlib
 import re
+import secrets
 import shutil
+import time
 from unittest.mock import patch
 
 from setupvps import profiles, server
 from setupvps.desktop import archive
 from setupvps.desktop.maintenance import upgrade
 from setupvps.server import provision, provision_3xui, vps_client
-from setupvps.server.panel_api import check_panel_token
+from setupvps.server.panel_api import PanelRejected, change_admin_password, check_panel_token, verify_login
 from .recovery import fresh_workstation, wait_for_tunnel
 from .server_drill import forward_traffic, reboot, traffic, tunnel
 
@@ -52,6 +54,34 @@ def trace(*args):
         raise
 module.execute = trace
 """
+
+
+def change_access(vm, backend, state):
+    """Make and verify both operator changes before simulating a panel outage."""
+    port, path = state["ports"]["local"], state["panel_path"]
+    username, old = state["username"], state["panel_password"]
+    password, changed = secrets.token_hex(24), "/changed-" + secrets.token_hex(6) + "/"
+    with tunnel(vm, state):
+        change_admin_password(verify_login(port, path, username, old), username, old, password)
+        panel, route = verify_login(port, path, username, password)
+        settings = panel.request(route + "all", {})
+        settings["webBasePath"] = changed
+        panel.request(route + "update", settings)
+    vm.require(vm.console("docker restart -t 10 3xui_app", timeout=45) == "3xui_app", "apply changed path")
+    candidate = dict(state, panel_path=changed, panel_password=password)
+    for _ in range(45):
+        try:
+            with tunnel(vm, candidate):
+                verify_login(port, changed, username, password)
+            break
+        except (OSError, ValueError):
+            time.sleep(1)
+    else:
+        raise AssertionError("Changed panel access unavailable")
+    backend.update_panel_access(state, password, changed)
+    state.update(backend.profile(vm.ALIAS))
+    vm.require(state["panel_path"] == changed and state["panel_password"] == password, "saved verified access")
+    return old
 
 
 def maintain(vm, backend, state, before, run, shared):
@@ -161,6 +191,24 @@ def maintain(vm, backend, state, before, run, shared):
     vm.require(initial == vm.console(database), "original database after manual rollback")
     backend.disconnect(vm.ALIAS)
     vm.require(operate("apply", operate("check"))["phase"] == "upgraded", "offline upgrade")
+    old_password = change_access(vm, backend, state)
+    vm.require(operate("check")["phase"] == "retained", "rollback available before outage")
+    vm.require(vm.console("docker stop -t 10 3xui_app", timeout=45) == "3xui_app", "stop upgraded panel")
+    pending = operate("check")
+    vm.require(pending["phase"] == "interrupted" and pending["step"] == "unavailable",
+               "only rollback offered while unavailable")
+    vm.require(operate("undo", pending)["phase"] == "restored", "rollback with stopped panel")
+    with tunnel(vm, state):
+        login = state["ports"]["local"], state["panel_path"], state["username"]
+        verify_login(*login, state["panel_password"])
+        try:
+            verify_login(*login, old_password)
+        except PanelRejected:
+            vm.report("Stopped upgraded panel rolled back. New path and password verified, old password rejected")
+        else:
+            raise AssertionError("Rollback restored an obsolete password")
+    verify("offline-rollback", True)
+    vm.require(operate("apply", operate("check"))["phase"] == "upgraded", "upgrade after offline rollback")
     reboot(vm, state)
     verify("upgrade", False)
     connect()

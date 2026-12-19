@@ -924,6 +924,11 @@ def install(args, log, *, guard=None):
             pinfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             for path in (identity, Path(str(identity) + ".pub"), pinfile):
                 profiles.plain_path(path)
+            # An unsuccessful CLI retry must not relabel an existing provider pin.
+            if (desktop is None and not state.get("cutover") and not state.get("verified")
+                    and (args.initial_port != 22 or "initial_port" in state.get("desktop", {}))
+                    and (not pinfile.exists() or not pinfile.stat().st_size)):
+                state.setdefault("desktop", {})["initial_port"] = args.initial_port
         if (recovering_path or state.get("key")) and not identity.is_file():
             raise ValueError(tr(
                 "Восстановите исходный SSH-ключ {}",
@@ -1894,6 +1899,11 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         settings = application_settings(requested, app_settings, initial_port=state["ports"]["ssh"])
         saved = planned_apps(state)
         present = installed_apps(state)
+        recovery = state.get("server_recovery")
+        if recovery and (not set(requested) <= set(saved)
+                         or SPEEDTEST_APP in requested and recovery.get("speedtest") == "failed"):
+            raise ValueError(tr("Сначала завершите восстановление данных сервера.",
+                                "Complete server data recovery first."))
         for app_id in requested:
             if app_id in saved:
                 check_saved_app_settings(state, app_id, settings.get(app_id, {}))

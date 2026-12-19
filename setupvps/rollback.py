@@ -1,9 +1,19 @@
 """Archive an installation's workstation profile and managed SSH files."""
 
+import os
+import re
 from pathlib import Path
 
 from . import openssh, profiles
 from .server.setup_i18n import tr
+
+
+def _references(name, path):
+    # OpenSSH expands e.g. %r for the other host. Keep a possible match without
+    # treating every token in an unrelated directory as a shared identity.
+    candidate = os.path.normcase(profiles.ssh_path(name).resolve())
+    pattern = r"[^/\\]*".join(re.escape(part) for part in re.split(r"%[a-zA-Z%]", candidate))
+    return re.fullmatch(pattern, os.path.normcase(path.resolve())) is not None
 
 
 def _verify_legacy_key(key, archived, state, log):
@@ -113,13 +123,12 @@ def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, e
                         "A user-defined section for {} exists in {}. Rename the section and run the rollback again.",
                     ).format(alias, config)
                 )
-            if archive_legacy_key and not managed:
+            shared_hosts = False
+            if managed or archive_legacy_key:
                 for kind, names in profiles.ssh_directives(config, rest.decode("utf8")):
-                    if (
-                        kind == "identityfile"
-                        and names
-                        and profiles.ssh_path(names[0]).resolve() == key.resolve()
-                    ):
+                    if kind == "userknownhostsfile" and managed and any(_references(n, known_hosts) for n in names):
+                        shared_hosts = True
+                    if kind == "identityfile" and names and not shared and _references(names[0], key):
                         log.note(
                             tr(
                                 "Общий ключ {} используется другими настройками SSH и остаётся на месте.",
@@ -127,8 +136,8 @@ def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, e
                             ).format(key)
                         )
                         archive_legacy_key = False
-                        break
-                if archive_legacy_key:
+                        shared = True
+                if archive_legacy_key and not managed:
                     _verify_legacy_key(key, archive / "ssh", state, log)
             archive.mkdir(mode=0o700, parents=True, exist_ok=True)
             if archive_legacy_key and not managed and not include_legacy.exists():
@@ -156,7 +165,7 @@ def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, e
             saved_keys = archive / "ssh"
             saved_keys.mkdir(mode=0o700, exist_ok=True)
             items = [] if shared else [key, pub]
-            if managed:
+            if managed and not shared_hosts:
                 items.append(known_hosts)
             for item in items:
                 dest = saved_keys / item.name
@@ -184,7 +193,7 @@ def rollback_local(alias, host, log, archive_legacy_key=False, *, sshdir=None, e
                 "Архив состояния уже занят: {}",
                 "The state archive already exists: {}",
             ).format(dest))
-        if state.get("layout") == 4 and state.get("key"):
+        if not shared and state.get("layout") == 4 and state.get("key"):
             openssh.forget_agent_key(state["key"], log)
         active.rename(dest)
         log.note(tr(

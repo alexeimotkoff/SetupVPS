@@ -150,6 +150,28 @@ class ApplicationsTests(unittest.TestCase):
         self.assertNotIn("vpn_port", state)
         self.assertNotIn("panel_password", state)
 
+    def test_cli_interrupted_on_nonstandard_provider_port_keeps_backup_pin(self):
+        private = Path.home() / ".ssh/vps-setup"
+        args = SimpleNamespace(host="203.0.113.10", alias="demo", username="operator",
+                               bootstrap_user="root", initial_port=2222, apps=[])
+        with RunLog(private, "demo", lambda _: None) as log, \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(installer, "provision", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            installer.install(args, log)
+        state = profiles.read_state(private / "demo.state")
+        self.assertEqual(state.get("desktop", {}).get("initial_port", 22), 2222)
+        key = private.parent / profiles.identity_relative("demo", state)
+        key.write_bytes(b"fixture")
+        key.with_name("known_hosts").write_text("[203.0.113.10]:2222 ssh-ed25519 AAAA\n")
+        args.initial_port = 2223
+        with RunLog(private, "demo", lambda _: None) as log, \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", return_value=state["key"]), \
+                patch.object(installer, "provision", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            installer.install(args, log)
+        self.assertEqual(profiles.read_state(private / "demo.state")["desktop"]["initial_port"], 2222)
+
     def test_only_new_panel_plans_get_separate_credentials_before_ssh(self):
         private = Path.home() / ".ssh/vps-setup"
         for index, apps in enumerate((["speedtest"], ["3x-ui"], ["3x-ui", "speedtest"])):
@@ -200,6 +222,42 @@ class ApplicationsTests(unittest.TestCase):
         original = original.replace("Host *\n", "    LocalForward 31700 127.0.0.1:8000\nHost *\n")
         config.write_text(original + "Host other\n    HostName example.com\n", encoding="utf8")
         return profile, config, identity, pin
+
+    def test_server_recovery_cannot_expand_the_saved_plan_before_import(self):
+        profile, config, _, _ = self.base_profile()
+        state = profiles.read_state(profile)
+        state["server_recovery"] = {"phase": "setup", "archive": "a" * 64, "digest": "b" * 64}
+        profiles.save_state(profile, state)
+        before = profile.read_bytes(), config.read_bytes()
+        with RunLog(profile.parent, "demo", lambda _: None) as log, \
+                patch.object(openssh, "usable_public_key", return_value=state["key"].encode()), \
+                patch.object(installer, "verify_alias_config"), patch.object(installer, "verify_alias_login"), \
+                patch.object(installer, "provision", side_effect=ConnectionError) as deploy, \
+                self.assertRaises(ValueError):
+            installer.add_applications("demo", ["docker"], log)
+        deploy.assert_not_called()
+        self.assertEqual((profile.read_bytes(), config.read_bytes()), before)
+
+    def test_server_recovery_preserves_a_failed_optional_app_until_import(self):
+        profile, _, _, _ = self.base_profile()
+        state = profiles.read_state(profile)
+        state.update(apps=["speedtest"], speedtest=True, app_status={"speedtest": "failed"},
+                     speedtest_status="failed", server_recovery={"phase": "setup", "speedtest": "failed"})
+        with RunLog(profile.parent, "demo", lambda _: None) as log, \
+                patch.object(openssh, "usable_public_key", return_value=state["key"].encode()), \
+                patch.object(installer, "verify_alias_config"), patch.object(installer, "verify_alias_login"), \
+                patch.object(installer, "provision", side_effect=ConnectionError) as deploy:
+            profiles.save_state(profile, state)
+            before = profile.read_bytes()
+            with self.assertRaises(ValueError):
+                installer.add_applications("demo", ["speedtest"], log)
+            deploy.assert_not_called()
+            self.assertEqual(profile.read_bytes(), before)
+            state["server_recovery"]["speedtest"] = "verified"
+            profiles.save_state(profile, state)
+            with self.assertRaises(ConnectionError):
+                installer.add_applications("demo", ["speedtest"], log)
+            deploy.assert_called_once()
 
     def test_resume_distinguishes_legacy_empty_and_unverified_plans(self):
         for state, planned, installed in (

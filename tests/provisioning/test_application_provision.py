@@ -40,6 +40,26 @@ class ApplicationProvisionTests(unittest.TestCase):
     def p(self, target, name, **kwargs):
         return self.stack.enter_context(patch.object(target, name, **kwargs))
 
+    def test_configured_cli_retry_reconciles_verified_speedtest_with_health(self):
+        from setupvps.server.standalone import health
+
+        self.data.mkdir(parents=True)
+        path = self.data / "applications.json"
+        plan = {"apps": ["speedtest"], "app_status": {"speedtest": "failed"}, "base_verified": True}
+        path.write_text(json.dumps(plan))
+        record = self.data / "update"
+        record.write_text("fixture\n00000000-0000-0000-0000-000000000001\n")
+        self.p(provision, "SYSTEM_UPDATE_RECORD", new=record)
+        self.p(provision, "boot_id", return_value="new")
+        self.p(provision, "event")
+        self.p(provision.Speedtest, "install", side_effect=["failed", "verified"])
+        provision.prepare_system("fixture", "amd64")
+        self.assertEqual(json.loads(path.read_bytes()), plan)
+        provision.prepare_system("fixture", "amd64")
+        plan["app_status"]["speedtest"] = "verified"
+        self.assertEqual(health.plan(self.data, plan["app_status"]), plan["app_status"])
+        self.assertEqual(json.loads(path.read_bytes()), plan)
+
     def test_base_stages_only_host_assets_without_creating_panel_project(self):
         source = Path(provision.__file__).parent
         assets = {name: (source / name).read_text(encoding="utf8") for name in provision.SERVER_ASSETS}
@@ -520,6 +540,22 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertFalse(json.loads((self.data / "applications.json").read_text()).get("base_verified"))
         self.assertFalse((self.root / "etc/setup-vps-install-id").exists())
         self.assertNotIn({"applied": True}, self.events)
+
+    def test_add_docker_after_disabling_failed_speedtest(self):
+        self.data.mkdir(parents=True)
+        req = {"state": {"apps": ["docker"]}, "app_ids": ["docker"]}
+        platform = ("debian", "bookworm", "amd64")
+        for status in ("verified", "pending", "failed"):
+            (self.data / "applications.json").write_text(json.dumps({
+                "apps": ["speedtest"], "app_status": {"speedtest": status}}))
+            if status != "failed":
+                with self.assertRaisesRegex(ValueError, "plan"):
+                    provision.application_plan(req, platform, adding=True)
+                continue
+            record, handlers, roles = provision.application_plan(req, platform, adding=True)
+            self.assertEqual(record["apps"], ["docker"])
+            self.assertEqual(record["app_status"], {"docker": "pending"})
+            self.assertEqual(list(handlers), ["docker"])
 
     def test_addition_requires_both_completed_installation_and_saved_username(self):
         req = self.fixture_host()

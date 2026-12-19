@@ -225,6 +225,16 @@ class Checkpoints(unittest.TestCase):
         write.assert_called_once()
         self.original()
 
+    def test_unreadable_new_version_still_offers_a_validated_rollback(self):
+        self.run_step("apply", self.run_step())
+        with patch.object(upgrade, "live_versions", side_effect=ValueError("version")):
+            report = self.run_step()
+            self.assertEqual(report["phase"], "interrupted")
+            with self.assertRaisesRegex(ValueError, "version"):
+                self.run_step("keep", report)
+        self.assertEqual(self.run_step("undo", report)["phase"], "restored")
+        self.original()
+
     def test_stopped_new_panel_offers_only_a_validated_rollback(self):
         self.run_step("apply", self.run_step())
         f = self.f
