@@ -10,6 +10,54 @@ from setupvps.server import ingress
 
 
 class IngressTests(unittest.TestCase):
+    def test_interrupted_shared_update_can_roll_back_only_its_own_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "ingress.nft"
+            snapshot = config.with_suffix(".active")
+            roles = Path(directory) / "ports.json"
+            roles.write_text('{"panel": 22002}')
+            roles.with_name("ingress-mode").write_text("shared")
+            active = ""
+
+            def run(*args, data=None):
+                nonlocal active
+                if args[:2] == ("nft", "-f"):
+                    active = data.split("delete table inet setup_vps\n", 1)[1]
+                elif args[0] == "nft":
+                    return active
+
+            replace = ingress.replace
+
+            def interrupted(path, content):
+                if path == snapshot:
+                    raise OSError("snapshot unavailable")
+                return replace(path, content)
+
+            with patch.multiple(ingress, CONFIG=config, SNAPSHOT=snapshot, PORTS=roles, run=run):
+                ingress.apply(22001, set(), False)
+                previous = active
+                with patch.object(ingress, "replace", side_effect=OSError), self.assertRaises(OSError):
+                    ingress.apply(22001, {(443, "tcp")}, False)
+                self.assertEqual(active, previous)
+                for error in (subprocess.CalledProcessError(1, "nft"), KeyboardInterrupt()):
+                    with patch.object(ingress, "live_rules", side_effect=[previous, error]), \
+                            self.assertRaises(type(error)):
+                        ingress.apply(22001, {(443, "tcp")}, False)
+                    self.assertEqual(active, previous)
+                with patch.object(ingress, "replace", interrupted), self.assertRaises(OSError):
+                    ingress.apply(22001, {(443, "tcp")}, False)
+                current = active
+                self.assertNotEqual(previous, current)
+                active += "foreign change"
+                with self.assertRaises(RuntimeError):
+                    ingress.apply(22001, set(), False)
+                self.assertEqual(active, current + "foreign change")
+                active = current
+                ingress.apply(22001, set(), False)
+                self.assertEqual(active, previous)
+                self.assertEqual(snapshot.read_text(), previous)
+                self.assertFalse(snapshot.with_suffix(".pending").exists())
+
     def test_install_enables_ufw_on_an_image_with_a_masked_unit(self):
         masked = {"ufw.service"}
         active = set()

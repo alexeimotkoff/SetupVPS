@@ -35,7 +35,7 @@ NFT_BOOT_ORDER = "etc/systemd/system/nftables.service.d/90-setup-vps-order.conf"
 RECOVERY_FILES = (
     "etc/default/ufw", "etc/ufw/ufw.conf", "etc/ufw/user.rules", "etc/ufw/user6.rules",
     "etc/ufw/after.rules", "etc/ufw/after6.rules",
-    "etc/setup-vps/ingress.nft", "etc/setup-vps/ingress.active",
+    "etc/setup-vps/ingress.nft", "etc/setup-vps/ingress.active", "etc/setup-vps/ingress.pending",
     "etc/systemd/system/setup-vps-ingress.service",
     "run/systemd/system/setup-vps-ingress.service",
     "etc/systemd/system/ufw.service", "run/systemd/system/ufw.service",
@@ -674,9 +674,16 @@ def apply(ssh, ports, install, *, containers=True):
     contents = (nft_rules(ssh, ports, containers=containers) if mode == "legacy" else
                 scoped_rules(ssh, ports, panel=json.loads(PORTS.read_bytes()).get("panel")))
     installed = SNAPSHOT.exists()
-    if mode != "legacy" and installed and live_rules() != SNAPSHOT.read_text():
-        raise RuntimeError(tr("Правила SetupVPS изменены. Проверьте таблицу inet setup_vps.",
-                              "SetupVPS rules changed. Check the inet setup_vps table."))
+    tracked = mode != "legacy" and installed
+    pending = SNAPSHOT.with_suffix(".pending")
+    if tracked:
+        previous = SNAPSHOT.read_text()
+        active = live_rules()
+        if active != previous and not (
+            pending.is_file() and json.loads(pending.read_bytes()) == [previous, active]
+        ):
+            raise RuntimeError(tr("Правила SetupVPS изменены. Проверьте таблицу inet setup_vps.",
+                                  "SetupVPS rules changed. Check the inet setup_vps table."))
     if mode == "managed" and installed and not containers:
         # Check host protection before replacing the old SSH-only default-drop rules.
         verify_ufw_policy(ssh, set(), containers=False)
@@ -684,8 +691,20 @@ def apply(ssh, ports, install, *, containers=True):
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.
     run("nft", "-f", "-", data=contents)
+    try:
+        current = live_rules()
+        if tracked:
+            # A retry (including rollback) may see these rules with the old snapshot.
+            replace(pending, json.dumps([previous, current]))
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        if tracked:
+            # The new table was accepted but no recovery record could be saved.
+            run("nft", "-f", "-", data="add table inet setup_vps\ndelete table inet setup_vps\n" + active)
+        raise
     replace(CONFIG, contents)
-    replace(SNAPSHOT, live_rules())
+    replace(SNAPSHOT, current)
+    if tracked:
+        put_record(pending, None)
     if mode == "shared" or (mode == "managed" and (installed or not install)):
         if install:
             run("systemctl", "enable", "--now", "setup-vps-ingress.service")
