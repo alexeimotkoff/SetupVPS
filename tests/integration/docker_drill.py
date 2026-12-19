@@ -81,9 +81,12 @@ def snapshot(vm, *, later=False):
     vm.require(len(result) == len(names), "independent services")
     # Container endpoint IDs may change at reboot. Network identity and bindings may not.
     data = []
-    for line in result:
+    for name, line in zip(names, result):
         cid, started, count, status, policy, ports, networks = line.split(" ", 6)
-        vm.require(status == "running" and policy in ("always", "unless-stopped") and count == "0", "restart policy")
+        expected = "always" if name == "test-denied" else "unless-stopped"
+        vm.require(status == "running", name + " is not running")
+        vm.require(policy == expected, name + " restart policy changed")
+        vm.require(count == "0", name + " unexpected restart")
         data.append((cid, count, policy, binding_snapshot(json.loads(ports)),
                      json.loads(networks)["test-net"]["NetworkID"], started))
     vm.require(vm.console("curl -fsS http://127.0.0.1:41004/") == vm.sentinel, "private local service and data")
@@ -133,10 +136,12 @@ def lose_ssh(vm, attempt, original):
     vm.report("SSH disconnected after saved checkpoint. No reboot scheduled and lock released")
 
 
-def paused_update(vm, args, attempt, monitor, preinstalled):
+def paused_update(vm, args, attempt, monitor, preinstalled, before):
+    # Include the interrupted SSH handoff and rollback in the comparison.
+    vm.require(snapshot(vm) == before, "unchanged workloads before update")
+    vm.report("Pre-install container identities, start times, restart counts, policies and bindings preserved")
     # Reopen the encrypted state on every call. Exercise the configured updater by
     # simulating an older verified base with no OS update record on the guest.
-    before = snapshot(vm)
     original = vm.console("cat " + vm.BOOT)
     boots = vm.console("cat /root/test-boots").splitlines()
     vm.require(boots[-1] == original and len(boots) == (1 if preinstalled else 2), "initial boot count")

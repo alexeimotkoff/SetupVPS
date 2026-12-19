@@ -680,7 +680,10 @@ def smoke(distro, port, scenario):
                 args.vpn_port = docker_drill.PUBLIC
                 args.check_tcp = [docker_drill.PUBLIC, 41002]
             monitor = cleanup.enter_context(docker_drill.prepare(vm, preinstalled))
+            services = docker_drill.snapshot(vm)
             monitor.observe("before", 30)
+            require(docker_drill.snapshot(vm) == services, "stable containers throughout baseline")
+            report("Baseline verified before SSH and package changes")
             monitor.stage = "during"
         if interrupt:
             try:
@@ -704,7 +707,7 @@ def smoke(distro, port, scenario):
             report("Rollback and fresh provider login passed, resuming the saved profile")
             interrupt = False
         if scenario in ("preinstalled", "docker"):
-            state = docker_drill.paused_update(vm, args, attempt, monitor, preinstalled)
+            state = docker_drill.paused_update(vm, args, attempt, monitor, preinstalled, services)
             verify(state, original, host_key, boot, selected)
             return docker_drill.finish(vm, state, monitor)
         if scenario == "maintenance":
