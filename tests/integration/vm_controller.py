@@ -28,7 +28,8 @@ HOST = "127.0.0.1"
 PENDING = "/var/lib/setup-vps/access-rollback/pending.json"
 BOOT = "/proc/sys/kernel/random/boot_id"
 HOST_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
-FIREWALL = "ufw status | grep -qx 'Status: active' && nft list table inet setup_vps >/dev/null"
+FIREWALL = ("{ grep -qx shared /var/lib/setup-vps/ingress-mode || ufw status | grep -qx 'Status: active'; } "
+            "&& nft list table inet setup_vps >/dev/null")
 
 
 class InterruptedHandoff(Exception):
@@ -158,7 +159,7 @@ def verify_health(selected):
             require(complete and data["ssh"] == data["firewall"] == "running"
                     and isinstance(data["cpu"], (int, float)) and isinstance(data["ram"], list)
                     and isinstance(data["disk"], list), "health over pinned SSH")
-            require(("docker" in data) == panel and ("speedtest" in data) == ("speedtest" in selected),
+            require(("docker" in data) == (panel or "docker" in selected) and ("speedtest" in data) == ("speedtest" in selected),
                     "health uses only the verified plan")
             if panel:
                 require(data["docker"] == data["postgres"] == data["panel"] == "running"
@@ -567,9 +568,10 @@ def smoke(distro, port, scenario):
         "ssh": "none", "speedtest": "speedtest", "retry": "none", "both": "speedtest,3x-ui",
         "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest", "source": "3x-ui", "target": "3x-ui",
         "original": "3x-ui", "fresh": "3x-ui", "maintenance": "3x-ui",
+        "docker": "docker", "preinstalled": "3x-ui,docker",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
-                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
+                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected, reboot="now")
     if scenario == "fresh" and os.environ.get("SETUPVPS_TEST_INSTALLED") == "1":
         from . import installed_wizard, server_drill
 
@@ -582,8 +584,8 @@ def smoke(distro, port, scenario):
 
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
-    interrupt = scenario == "ssh"
-    desktop = interrupt and distro != "debian"
+    interrupt = scenario in ("ssh", "preinstalled")
+    desktop = scenario == "ssh" and distro != "debian"
     if desktop:
         from setupvps.desktop.backend import DesktopBackend
         from setupvps.desktop.install import InstallRequest
@@ -625,6 +627,8 @@ def smoke(distro, port, scenario):
 
     def phase(name, checkpoint):
         nonlocal active_phase
+        if name == "ask_reboot":
+            return True  # Explicit authorization for this disposable guest only.
         active_phase = name
         if name in {"profile", "preflight", "ssh", "firewall", "packages", "reboot", "alias", "speedtest",
                     "build", "database", "panel", "tunnel"}:
@@ -649,7 +653,24 @@ def smoke(distro, port, scenario):
 
     # A new desktop must create its own key and record the provider pin.
     generate = public_key if scenario == "fresh" else prepare_key
-    with patch.object(openssh, "public_key", generate), patch.object(openssh, "check_key", check):
+    with patch.object(openssh, "public_key", generate), patch.object(openssh, "check_key", check), \
+            contextlib.ExitStack() as cleanup:
+        vm = sys.modules[__name__]
+        if scenario in ("preinstalled", "docker"):
+            from . import docker_drill
+            preinstalled = scenario == "preinstalled"
+            if not preinstalled:
+                attempt()
+                verify(profiles.read_state(STATE), original, host_key, boot, selected)
+                verify_health(selected)
+                from .server_drill import metadata_only
+                metadata_only(vm)
+            else:
+                args.vpn_port = docker_drill.PUBLIC
+                args.check_tcp = [docker_drill.PUBLIC, 41002]
+            monitor = cleanup.enter_context(docker_drill.prepare(vm, preinstalled))
+            monitor.observe("before", 30)
+            monitor.stage = "during"
         if interrupt:
             try:
                 attempt()
@@ -671,6 +692,10 @@ def smoke(distro, port, scenario):
                 report("Retrying the original desktop request")
             report("Rollback and fresh provider login passed, resuming the saved profile")
             interrupt = False
+        if scenario in ("preinstalled", "docker"):
+            state = docker_drill.paused_update(vm, args, attempt, monitor, preinstalled)
+            verify(state, original, host_key, boot, selected)
+            return docker_drill.finish(vm, state, preinstalled, monitor)
         if scenario == "maintenance":
             from .maintenance_drill import previous_release
             with previous_release(HOME):

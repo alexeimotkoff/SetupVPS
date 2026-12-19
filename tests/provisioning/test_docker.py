@@ -1,11 +1,10 @@
 """Non-destructive planning, availability and reboot protocol regressions."""
 import io
-import json
 import os
 import unittest
 from unittest.mock import patch
 
-from setupvps import installer
+from setupvps import availability
 from setupvps.server import ingress, provision as server
 
 
@@ -61,11 +60,11 @@ class DockerTests(unittest.TestCase):
         server.compare_workloads(base, base)
 
     def test_baseline_failed_unverified_and_service_loss_are_distinct(self):
-        self.assertIsNone(installer.check_reachability({}, {}))
-        self.assertIsNone(installer.check_reachability({80: False}, {80: False}))
+        self.assertIsNone(availability.check_reachability({}, {}))
+        self.assertIsNone(availability.check_reachability({80: False}, {80: False}))
         for result in ({80: False}, {80: None}, {}):
             with self.assertRaises(ValueError):
-                installer.check_reachability({80: True}, result)
+                availability.check_reachability({80: True}, result)
 
     def test_shared_ingress_restricts_only_managed_bridge(self):
         rules = ingress.scoped_rules(22222, {(443, "tcp"), (123, "udp")}, panel=27890)

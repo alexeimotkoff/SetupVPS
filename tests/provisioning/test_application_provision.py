@@ -401,7 +401,9 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertEqual(len(self.versions), 2)
         self.assertEqual(self.download.call_count, 2)
         self.assertEqual(json.loads((self.data / "ports.json").read_text()), req["state"]["ports"])
-        self.assertFalse(any(c[0] in ("docker", "ufw", "nft", "systemctl") for c in self.commands))
+        self.assertFalse(any(c[0] in ("docker", "ufw", "nft", "systemctl") and c not in (
+            ("nft", "-j", "list", "ruleset"), ("nft", "list", "tables"))
+                             for c in self.commands))
 
     def test_joint_request_installs_once_and_rejects_corrupted_cache(self):
         req = self.speedtest_host(panel=True)

@@ -944,6 +944,191 @@ def local_docker():
     os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
 
 
+ACTIVE_GUARD = ContextVar("workload_guard", default=None)
+
+
+def shared_policy():
+    mode = DATA / "ingress-mode"
+    return mode.exists() and mode.read_text().strip() == "shared"
+
+
+def inspect_objects(kind, ids):
+    objects = []
+    for pos in range(0, len(ids), 50):
+        batch = ids[pos:pos + 50]
+        raw = command("docker", "inspect", "--type", kind, *batch, capture=True, timeout=20)
+        rows = json.loads(raw)
+        if len(rows) != len(batch) or {row["Id"] for row in rows} != set(batch):
+            raise RuntimeError(tr("Неполный ответ Docker.", "Incomplete Docker inspection."))
+        objects.extend(rows)
+    return objects
+
+
+def workload_snapshot(panel):
+    """Keep only operational metadata. Never log inspect output or container environments."""
+    ids = command("docker", "ps", "-aq", "--no-trunc", capture=True, timeout=20).splitlines()
+    result = {}
+    owned = set()
+    project = (PROJECT / "compose.yaml").is_file() and (PROJECT / ".env").is_file()
+    conflict = tr("Чужой ресурс 3x-ui. Проверьте проект, контейнеры и мост svps3xui0.",
+                  "Unrelated 3x-ui resource. Check the project, container names and svps3xui0 bridge.")
+    for row in inspect_objects("container", ids):
+        labels = row["Config"].get("Labels") or {}
+        name = row["Name"].lstrip("/")
+        service = {"3xui_app": "3xui", "3xui_postgres": "postgres"}.get(name)
+        ours = labels.get("com.docker.compose.project") == "3x-ui"
+        if panel and (service or ours):
+            if not (project and ours and service and labels.get("com.docker.compose.service") == service
+                    and labels.get("com.docker.compose.project.working_dir") == str(PROJECT)
+                    and any(m["Source"] == str(PROJECT / ("pgdata" if service == "postgres" else "db"))
+                            for m in row["Mounts"])):
+                raise RuntimeError(conflict)
+            owned.add(row["Id"])
+            continue
+        state = row["State"]
+        network = row["NetworkSettings"]
+        result[row["Id"]] = dict(status=state["Status"], health=(state.get("Health") or {}).get("Status"),
+                                 restarts=row["RestartCount"], started=state["StartedAt"],
+                                 policy=row["HostConfig"]["RestartPolicy"]["Name"],
+                                 ports=network.get("Ports"), configured=row["HostConfig"].get("PortBindings"),
+                                 networks=sorted(network.get("Networks") or {}))
+    nets = command("docker", "network", "ls", "-q", "--no-trunc", capture=True, timeout=20).splitlines()
+    bridge = False
+    for network in inspect_objects("network", nets):
+        options, labels = network.get("Options") or {}, network.get("Labels") or {}
+        bound = options.get(BRIDGE_OPTION) == INGRESS_BRIDGE
+        if panel and (bound or network["Name"] in ("3x-ui_default", MIGRATED_NETWORK)):
+            if not (project and labels.get("com.docker.compose.project") == "3x-ui"
+                    and labels.get("com.docker.compose.network") == "default"
+                    and network["Name"] in ("3x-ui_default", MIGRATED_NETWORK)
+                    and set(network.get("Containers") or {}) <= owned):
+                raise RuntimeError(conflict)
+            bridge |= bound
+    if panel and not bridge and Path("/sys/class/net/svps3xui0").exists():
+        raise RuntimeError(conflict)
+    return result
+
+
+def compare_workloads(baseline, observed, *, rebooted=False):
+    for identifier, original in baseline.items():
+        current = observed.get(identifier)
+        fields = ["status", "restarts", "started", "ports", "configured", "networks", "policy"]
+        if rebooted:
+            fields = ["configured", "networks", "policy"]
+            if original["status"] == "running" and original["policy"] in ("always", "unless-stopped"):
+                fields.extend(["status", "ports"])
+        if original["health"] == "healthy" and (not rebooted or "status" in fields):
+            fields.append("health")
+        for field in fields:
+            if current is None or original.get(field) != current.get(field):
+                raise RuntimeError(tr("Установка остановлена. Изменился сторонний контейнер {} ({}). "
+                                      "Проверьте сервис перед повтором.",
+                                      "Setup paused. Unrelated container {} changed ({}). "
+                                      "Check the service before retrying.").format(identifier[:12], field))
+
+
+def existing_policy():
+    # Ignore empty tables/ACCEPT chains left behind by a stock cloud image.
+    if shutil.which("nft"):
+        raw = command("nft", "-j", "list", "ruleset", capture=True, timeout=15)
+        if raw:
+            for entry in json.loads(raw)["nftables"]:
+                if "rule" in entry or entry.get("chain", {}).get("policy") == "drop":
+                    return True
+    for name in ("iptables-save", "ip6tables-save"):
+        if shutil.which(name):
+            rules = command(name, capture=True, timeout=15)
+            if rules and re.search(r"^(-A |:\S+ (DROP|REJECT))", rules, re.M):
+                return True
+    return False
+
+
+class WorkloadGuard:
+    def __init__(self, request):
+        self.panel = "3x-ui" in request["state"].get("apps", ["3x-ui"])
+        self.remote = request.get("check_services", False)
+        self.baseline = None
+        self.request = request
+
+    def begin(self):
+        local_docker()
+        binary = shutil.which("docker")
+        running = binary and not command("systemctl", "is-active", "--quiet", "docker.service",
+                                         check=False, quiet=True)
+        if not running and Path("/var/run/docker.sock").exists() and not (
+                binary and command("systemctl", "cat", "docker.service", check=False, quiet=True) == 0):
+            raise RuntimeError(tr("Сначала проверьте локальный Docker и docker.service.",
+                                  "Check the local Docker CLI and docker.service before continuing."))
+        if running and Path("/var/run/docker.sock").exists():
+            self.baseline = workload_snapshot(self.panel)
+        policy = existing_policy()
+        mode = DATA / "ingress-mode"
+        if not mode.exists() and not self.request.get("configured"):
+            known = Path("/etc/setup-vps/ingress.nft").is_file()
+            if not known and shutil.which("nft") and "table inet setup_vps" in (
+                    command("nft", "list", "tables", capture=True) or "").splitlines():
+                raise RuntimeError(tr("Таблица inet setup_vps уже занята.", "The inet setup_vps table already exists."))
+            if not known and (policy or running or Path("/var/lib/docker").exists()):
+                atomic(mode, "shared")
+            elif self.panel or "docker" in self.request["state"].get("apps", []):
+                atomic(mode, "managed")
+        if self.baseline is not None:
+            bad = sum(row["health"] == "unhealthy" or row["status"] != "running"
+                      for row in self.baseline.values())
+            event(info=tr("Docker работает. Сторонних контейнеров — {}, исходно остановлены или нездоровы — {}. "
+                          "Перезагрузка прервёт работу сервисов.",
+                          "Docker is running. Unrelated containers: {}, initially stopped or unhealthy: {}. "
+                          "Rebooting will interrupt services.").format(len(self.baseline), bad))
+        if not self.remote and self.baseline:
+            event(info=tr("Разрешённые TCP-порты не указаны. Внешняя доступность не проверена.",
+                          "No approved TCP endpoints. External reachability is unverified."))
+        self.check()
+        self.verify_previous_boot()
+
+    def verify_previous_boot(self):
+        snapshot = DATA / "workloads-before-reboot.json"
+        if not snapshot.exists():
+            return
+        saved = json.loads(snapshot.read_bytes())
+        changed = saved["boot"] != boot_id()
+        compare_workloads(saved["containers"], self.baseline or {}, rebooted=changed)
+        if changed:
+            snapshot.unlink()
+
+    def check(self):
+        if self.baseline is None and Path("/var/run/docker.sock").exists() and shutil.which("docker"):
+            if command("systemctl", "is-active", "--quiet", "docker.service", check=False, quiet=True) == 0:
+                self.baseline = {}
+        if self.baseline is not None:
+            observed = workload_snapshot(self.panel)
+            compare_workloads(self.baseline, observed)
+            for identifier, row in observed.items():
+                self.baseline.setdefault(identifier, row)
+        if self.remote:
+            event(check_services=True)
+            if sys.stdin.buffer.readline(64) != b"SERVICES OK\n":
+                raise RuntimeError(tr("ПК не подтвердил доступность сервисов.",
+                                      "The workstation did not confirm service reachability."))
+
+
+def check_workloads():
+    guard = ACTIVE_GUARD.get()
+    if guard:
+        guard.check()
+
+
+@contextlib.contextmanager
+def protect_workloads(request):
+    guard = WorkloadGuard(request)
+    os.environ["NEEDRESTART_SUSPEND"] = "1"
+    guard.begin()
+    token = ACTIVE_GUARD.set(guard)
+    try:
+        yield
+    finally:
+        ACTIVE_GUARD.reset(token)
+
+
 def docker_reserved_ports(protocol="tcp"):
     local_docker()
     if not shutil.which("docker") or command("systemctl", "is-active", "--quiet", "docker.service",
@@ -1012,7 +1197,9 @@ def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=Fals
             return ports
     if vpn_port is not None and ("inbound" not in roles or type(vpn_port) is not int or vpn_port == SUBSCRIPTION_PORT):
         raise ValueError(tr("Недопустимый порт VPN.", "Invalid VPN port."))
-    reserved = docker_reserved_ports() if len(roles) > 1 else set()
+    reserved = docker_reserved_ports()
+    if vpn_port in reserved and vpn_port != initial and vpn_port not in ports.values():
+        vpn_port = None
     # Reserve explicit ports before allocating any random ones.
     allocation_order = sorted(roles, key=lambda role: role != "inbound")
     for role in allocation_order:
@@ -1691,9 +1878,51 @@ def download_apt_packages(*args):
                    refresh_indexes=True)
 
 
+@contextlib.contextmanager
+def safe_package_plan(args):
+    """Exclude installed runtimes and firewall services for this transaction only."""
+    guard = ACTIVE_GUARD.get()
+    if not guard or (guard.baseline is None and not shared_policy()):
+        yield args
+        return
+    protected = ENGINE_PACKAGES | {"iptables", "nftables", "ufw", "fail2ban", "netplan.io",
+                                    "network-manager", "ifupdown", "firewalld", "netfilter-persistent"}
+    names = sorted(name for name in protected if installed(name))
+    if not names:
+        yield args
+        return
+    # Keep local preferences. A private pin avoids a host-wide apt-mark hold.
+    with tempfile.TemporaryDirectory(prefix="setup-vps-policy-") as directory:
+        original = Path("/etc/apt/preferences")
+        prefs = Path(directory) / "preferences"
+        atomic(prefs, "Package: " + " ".join(names) + "\nPin: version *\nPin-Priority: -1\n\n"
+               + (original.read_text() if original.is_file() else ""))
+        options = ("-o", "Dir::Etc::preferences=" + str(prefs))
+        simulation = command("apt-get", "-s", *options, *args, capture=True)
+        changed = set(re.findall(r"^(?:Inst|Remv) ([^:\s]+)", simulation, re.M))
+        blocked = changed.intersection(names)
+        if blocked:
+            raise RuntimeError(tr("Операция потребует перезапуска служб. Обновите вручную и повторите: ",
+                                  "This operation would restart services. Update manually and retry: ")
+                               + ", ".join(sorted(blocked)))
+        # Check the real archives under the APT frontend lock as well as the simulation.
+        hook = ('while IFS= read -r deb; do name=$(dpkg-deb -f "$deb" Package) || exit 1; '
+                'case "$name" in ' + "|".join(names) + ') echo "Protected service: $name" >&2; exit 1;; esac; done')
+        event(info=tr("APT оставит текущие версии пакетов: ", "APT will keep installed versions of: ")
+              + ", ".join(names))
+        yield (*options, "-o", "DPkg::Pre-Install-Pkgs::=" + hook, *args)
+
+
 def change_packages(*args, before_ssh=False, local_deb=None):
     if local_deb is not None:
         args += (str(local_deb),)
+    check_workloads()
+    with safe_package_plan(args) as plan:
+        apply_packages(*plan, before_ssh=before_ssh, local_deb=local_deb)
+    check_workloads()
+
+
+def apply_packages(*args, before_ssh, local_deb):
     # Other package managers may also use dpkg independently of the daily service.
     download_apt_packages(*args)
     # Recheck under APT's frontend lock, before preconfiguration, in case a new owner appeared.
@@ -1701,6 +1930,7 @@ def change_packages(*args, before_ssh=False, local_deb=None):
     if local_deb is None:
         # APT also needs its acquire step to hand a local .deb to dpkg.
         apt += ("--no-download",)
+    check_workloads()
     if before_ssh:
         command("env", "NEEDRESTART_SUSPEND=1", *apt, *args, label=tr(
             "Установка пакетов до сохранения SSH",
@@ -2361,6 +2591,8 @@ def write_firewall_dropin(path, content):
 
 
 def order_firewall_boot():
+    if shared_policy():
+        return
     # Stock nftables may flush all tables on start. UFW and our policy must load afterwards.
     write_firewall_dropin(NFT_BOOT_ORDER, "[Unit]\nBefore=ufw.service setup-vps-ingress.service\n")
 
@@ -2424,6 +2656,8 @@ def prepare_system(installation, arch, *, speedtest=True):
         order_firewall_boot()
         return current
     with protect_package_firewall(), apt_daily_session():
+        if ACTIVE_GUARD.get():
+            atomic(DATA / "pending-os-update", installation + "\n" + current + "\n")
         event(phase="update", progress=tr("Обновление индексов APT", "Updating APT package indexes"))
         update_apt_indexes()
         check_boot_space()
@@ -2440,10 +2674,18 @@ def prepare_system(installation, arch, *, speedtest=True):
         if speedtest:
             Speedtest(arch).install(locked=True)
     atomic(SYSTEM_UPDATE_RECORD, f"{installation}\n{current}\n", 0o644)
+    if ACTIVE_GUARD.get():
+        (DATA / "pending-os-update").unlink(missing_ok=True)
     return current
 
 
-def reboot_system(before, confirm):
+def reboot_consent(stream):
+    # A saved checkpoint alone never grants permission. EOF, old clients and
+    # ambiguous responses are safe even after SSH has cut over.
+    return stream.readline(64) == b"STATE SAVED\n" and stream.readline(64) == b"REBOOT NOW\n"
+
+
+def reboot_system(before, confirm=True):
     event(progress=tr("Проверка SSH перед перезагрузкой VPS", "Checking SSH before rebooting the VPS"))
     port = json.loads((DATA / "ports.json").read_bytes())["ssh"]
     # After an OpenSSH upgrade ssh.socket can be listening before ssh.service creates its runtime directory.
@@ -2460,17 +2702,22 @@ def reboot_system(before, confirm):
         ).format(port=port))
     command("systemctl", "daemon-reload")
     validate_ssh_boot(port)
-    event(phase="reboot", progress=tr("Перезагрузка VPS после обновления ОС", "Rebooting the VPS after the OS update"))
+    event(phase="reboot", progress=tr("Ожидает перезагрузки после обновления ОС",
+                                      "Reboot pending after the OS update"))
+    check_workloads()
+    guard = ACTIVE_GUARD.get()
+    if guard and guard.baseline:
+        atomic(DATA / "workloads-before-reboot.json", json.dumps({"boot": before, "containers": guard.baseline}))
     event(reboot=before)
-    if confirm and sys.stdin.buffer.readline().strip() != b"REBOOT OK":
-        raise RuntimeError(tr(
-            "ПК не подтвердил сохранение состояния перед перезагрузкой",
-            "The workstation did not confirm that it saved the state before reboot",
-        ))
+    if not confirm or not reboot_consent(sys.stdin.buffer):
+        event(deferred=True)
+        return
+    if boot_id() != before:
+        raise RuntimeError(tr("Загрузка уже изменилась.", "The boot ID has already changed."))
     command("systemctl", "--no-block", "reboot")
 
 
-def update_installed(installation, *, speedtest=True, apt_security_mirror=None):
+def update_installed(installation, *, speedtest=True, apt_security_mirror=None, check_services=False):
     """Run as root via su on a previously verified, key-only VPS."""
     import fcntl
 
@@ -2496,10 +2743,12 @@ def update_installed(installation, *, speedtest=True, apt_security_mirror=None):
                 "Архитектура {arch} не поддерживается",
                 "Unsupported architecture: {arch}",
             ).format(arch=arch))
-        ensure_resolved()
-        before = prepare_system(installation, arch, speedtest=speedtest)
-        if before:
-            reboot_system(before, confirm=False)
+        with protect_workloads({"state": {}, "configured": True, "check_services": check_services}):
+            ensure_resolved()
+            before = prepare_system(installation, arch, speedtest=speedtest)
+            check_workloads()
+            if before:
+                reboot_system(before)
 
 
 def add_docker_repository(distro, suite, arch):
@@ -2561,91 +2810,72 @@ def add_docker_repository(distro, suite, arch):
         raise
 
 
+ENGINE_PACKAGES = {"docker.io", "docker-ce", "docker-ce-cli", "docker-cli", "containerd", "containerd.io", "runc"}
+
+
 def check_docker_replacements(plan, selected=(), engine=""):
-    removed = set(re.findall(r"^Remv (\S+)", plan, re.MULTILINE))
-    expected = {
-        "docker.io",
-        "docker-cli",
-        "containerd",
-        "runc",
-        "docker-compose",
-        "docker-compose-v2",
-        "docker-buildx",
-    }
-    extra = removed - expected
-    if extra:
+    removed = set(re.findall(r"^Remv ([^:\s]+)", plan, re.MULTILINE))
+    changes = set(re.findall(r"^Inst ([^:\s]+)", plan, re.MULTILINE))
+    unsafe = removed | (ENGINE_PACKAGES & (changes | set(selected)) if engine else set())
+    if unsafe:
         raise RuntimeError(tr(
-            "APT предлагает удалить сторонние пакеты: ",
-            "APT proposes removing third-party packages: ",
-        ) + ", ".join(sorted(extra)))
-    if engine and (removed or "docker.io" in selected or "docker-ce" in selected):
-        if command("docker", "ps", "-aq", capture=True):
-            raise RuntimeError(
-                tr(
-                    "На VPS с Docker {engine} есть контейнеры. Для замены движка требуется чистый VPS.",
-                    "This VPS with Docker {engine} has existing containers. Replacing the engine requires "
-                    "a fresh VPS.",
-                ).format(engine=engine)
-            )
-    return removed
+            "APT предлагает удалить пакеты или заменить работающий Docker. Сначала проверьте план APT: ",
+            "APT would remove packages or replace the running Docker installation. Review the APT plan first: ",
+        ) + ", ".join(sorted(unsafe)))
 
 
 def engine_version():
     return command("docker", "version", "--format", "{{.Server.Version}}", capture=True, quiet=True)
 
 
-def select_docker_packages(distro, suite, arch, template, *, start_service):
+def select_docker_packages(distro, suite, arch, template, *, start_service, standalone=False):
     local_docker()
     host = os.environ["DOCKER_HOST"]
     binary = shutil.which("docker")
     engine = ""
     running = False
     if command("systemctl", "cat", "docker.service", quiet=True, check=False) == 0:
-        if start_service:
-            command("systemctl", "start", "docker")
-        if binary:
-            running = start_service or command(
-                "systemctl", "is-active", "--quiet", "docker.service", quiet=True, check=False
-            ) == 0
+        running = command("systemctl", "is-active", "--quiet", "docker.service", quiet=True, check=False) == 0
+        if running or shutil.which("dockerd"):
+            if not binary:
+                raise RuntimeError(tr("Установите CLI для существующего Docker и повторите.",
+                                      "Install the matching CLI for the existing Docker engine and retry."))
+            if start_service and not running:
+                command("systemctl", "start", "docker.service")
+                running = True
             if running:
-                engine = engine_version()
-            elif shutil.which("dockerd"):
+                # A failed daemon call propagates. Missing version metadata is not a failed probe.
+                engine = engine_version() or "unknown"
+            else:
                 version = command("dockerd", "--version", capture=True, quiet=True, check=False)
                 match = re.match(r"Docker version ([^,\s]+)", version)
-                if match:
-                    engine = match[1]
-    elif binary and Path("/var/run/docker.sock").exists():
-        raise RuntimeError(tr(
-            "Docker управляется вне docker.service. Требуется системный Docker на новом VPS.",
-            "Docker is managed outside docker.service. This installation requires system Docker on a fresh "
-            "VPS.",
-        ))
+                engine = match[1] if match else "unknown"
+    elif Path("/var/run/docker.sock").exists() or shutil.which("dockerd"):
+        raise RuntimeError(tr("Проверьте локальный Docker. Управление через docker.service недоступно.",
+                              "Check local Docker. It is not managed by docker.service."))
     if engine:
-        event(info=tr(
-            "Уже установлен Docker Engine {engine}",
-            "Docker Engine {engine} is already installed",
-        ).format(engine=engine))
-    # Even a client-side plugin probe must not activate an idle docker.socket.
+        event(info=tr("Уже установлен Docker Engine {}", "Found Docker Engine {}").format(engine))
+    if standalone:
+        return docker_packages(distro, suite, arch, engine, True, True), engine, None
     if not running:
         os.environ["DOCKER_HOST"] = "unix:///dev/null"
     try:
-        cli = find_compose(template, check_engine=running and major_version(engine) >= 28)
+        cli = find_compose(template, check_engine=running)
         buildx = bool(binary) and command("docker", "buildx", "version", quiet=True, check=False) == 0
     finally:
         os.environ["DOCKER_HOST"] = host
-    selected = docker_packages(distro, suite, arch, engine, cli, buildx)
-    return selected, engine if running else "", cli
+    return docker_packages(distro, suite, arch, engine, cli, buildx), engine, cli
 
 
 def docker_packages(distro, suite, arch, engine, cli, buildx):
-    has_engine = major_version(engine) >= 28
-    if has_engine and cli and buildx:
+    if engine and cli and buildx:
         return []
-    if not installed("docker-ce"):
+    official = installed("docker-ce") or installed("docker-ce-cli")
+    if not official:
         native = []
-        if not has_engine:
+        if not engine:
             native.append(pick_package(("docker.io",), 28))
-            if apt_candidate("docker-cli"):
+            if apt_candidate("docker-cli") and not installed("docker-cli"):
                 native.append("docker-cli")
         if not cli:
             native.append(pick_package(("docker-compose-v2", "docker-compose"), 2))
@@ -2653,44 +2883,39 @@ def docker_packages(distro, suite, arch, engine, cli, buildx):
             native.append("docker-buildx" if apt_candidate("docker-buildx") else None)
         if all(native):
             return native
+        if engine or installed("docker.io") or installed("docker-cli"):
+            raise RuntimeError(tr("Установите совместимые Compose v2 и Buildx без замены Docker.",
+                                  "Install matching Compose v2 and Buildx plugins without replacing Docker."))
+    required = [] if engine else ["docker-ce", "containerd.io"]
+    if not engine and not installed("docker-ce-cli"):
+        required.append("docker-ce-cli")
+    if not cli:
+        required.append("docker-compose-plugin")
+    if not buildx:
+        required.append("docker-buildx-plugin")
 
-    required = (
-        "docker-ce",
-        "docker-ce-cli",
-        "containerd.io",
-        "docker-compose-plugin",
-        "docker-buildx-plugin",
-    )
+    def available():
+        return all(apt_candidate(name) for name in required) and (
+            engine or major_version(apt_candidate("docker-ce")) >= 28)
 
-    def have_official():
-        return major_version(apt_candidate("docker-ce")) >= 28 and all(
-            apt_candidate(name) for name in required[1:]
-        )
-
-    if not have_official():
-        event(progress=tr(
-            "Подключение официального репозитория Docker для {distro}/{suite} ({arch})",
-            "Configuring the official Docker repository for {distro}/{suite} ({arch})",
-        ).format(distro=distro, suite=suite, arch=arch))
+    if not available():
         add_docker_repository(distro, suite, arch)
-        if not have_official():
-            raise RuntimeError(
-                tr(
-                    "Для {distro}/{suite} ({arch}) нет полного набора Docker Engine 28+, Compose и Buildx",
-                    "Docker Engine 28+, Compose and Buildx are not all available for {distro}/{suite} "
-                    "({arch})",
-                ).format(distro=distro, suite=suite, arch=arch)
-            )
-    if has_engine and installed("docker-ce"):
-        return [
-            name
-            for name, needed in (
-                ("docker-compose-plugin", not cli),
-                ("docker-buildx-plugin", not buildx),
-            )
-            if needed
-        ]
-    return list(required)
+        if not available():
+            raise RuntimeError(tr("Недоступны пакеты Docker: ", "Docker packages unavailable: ") + ", ".join(required))
+    return required
+
+
+def verify_engine():
+    local_docker()
+    command("systemctl", "is-active", "--quiet", "docker.service")
+    command("docker", "info", "--format", "{{.ID}}", quiet=True, timeout=20)
+    version = engine_version() or "unknown"
+    enabled = ("systemctl", "is-enabled", "docker.service")
+    if command(*enabled, capture=True, quiet=True, check=False) != "enabled":
+        command("systemctl", "enable", "docker.service", quiet=True)
+        if command(*enabled, capture=True) != "enabled":
+            raise RuntimeError(tr("Не удалось включить автозапуск Docker.", "Could not enable Docker at boot."))
+    return version
 
 
 def install_docker_packages(selected, engine):
@@ -2698,8 +2923,8 @@ def install_docker_packages(selected, engine):
         return
     event(progress=tr("Установка пакетов Docker: ", "Installing Docker packages: ") + ", ".join(selected))
     plan = command("apt-get", "-s", "install", *selected, capture=True)
-    removed = check_docker_replacements(plan, selected, engine)
-    change_packages("-yq", *([] if removed else ["--no-remove"]), "install", *selected)
+    check_docker_replacements(plan, selected, engine)
+    change_packages("-yq", "--no-remove", "--no-install-recommends", "install", *selected)
 
 
 HOST_PACKAGES = (
@@ -2714,11 +2939,11 @@ BASE_PACKAGES = ("ca-certificates", "openssh-server", "iproute2", "iptables", "u
 APP_PACKAGES = tuple(p for p in HOST_PACKAGES if p not in BASE_PACKAGES)
 
 
-def preflight_os_packages(distro, suite, arch=None, template=None, *, base_only=False, app_only=False):
+def preflight_os_packages(distro, suite, arch=None, template=None, *, base_only=False, app_only=False, standalone=False):
     """Download the OS upgrade and install plan while the provider's SSH login still works."""
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     preflight_apt(distro, suite)
-    universe = ("fail2ban",) if base_only else ("fail2ban", "qrencode")
+    universe = ("fail2ban",) if base_only or standalone else ("fail2ban", "qrencode")
     if distro == "ubuntu" and not all(apt_candidate(p) for p in universe):
         event(progress=tr(
             "Подключение компонента universe в настроенных источниках Ubuntu",
@@ -2742,15 +2967,19 @@ def preflight_os_packages(distro, suite, arch=None, template=None, *, base_only=
 
     if arch is None:
         arch = command("dpkg", "--print-architecture", capture=True)
-    selected, engine, _ = select_docker_packages(distro, suite, arch, template, start_service=False)
+    selected, engine, _ = select_docker_packages(distro, suite, arch, template, start_service=False, standalone=standalone)
     if distro == "ubuntu" and suite == "focal" and "docker-ce" in selected:
         event(info=tr(
             "Ubuntu 20.04 использует архивный Docker CE {version} для focal.",
             "Ubuntu 20.04 uses the archived Docker CE {version} for focal.",
         ).format(version=apt_candidate('docker-ce')))
     host_packages = APP_PACKAGES if app_only else HOST_PACKAGES
+    if standalone:
+        host_packages = () if app_only else BASE_PACKAGES
+        if not host_packages and not selected:
+            return
     plan = command("apt-get", "-s", "install", *host_packages, *selected, capture=True)
-    removed = check_docker_replacements(plan, selected, engine)
+    check_docker_replacements(plan, selected, engine)
     if not app_only:
         event(progress=tr(
             "Загрузка пакетов для обновления ОС до изменения SSH",
@@ -2761,36 +2990,33 @@ def preflight_os_packages(distro, suite, arch=None, template=None, *, base_only=
         "Загрузка пакетов для установки Docker и служб VPS",
         "Downloading packages for Docker and VPS services",
     ))
-    preflight_apt(distro, suite, *([] if removed else ["--no-remove"]), "install", *host_packages, *selected)
+    preflight_apt(distro, suite, "--no-remove", "install", *host_packages, *selected)
     for package in selected:
         if package in ("docker-ce", "docker.io"):
             return major_version(apt_candidate(package)) >= 29
 
 
-def packages(distro, suite, arch, template, *, base_only=False, app_only=False):
+def packages(distro, suite, arch, template, *, base_only=False, app_only=False, standalone=False):
     global COMPOSE_CLI
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     update_apt_indexes("-q")
     host_packages = BASE_PACKAGES if base_only else HOST_PACKAGES
     if app_only:
-        host_packages = tuple(name for name in APP_PACKAGES if not installed(name))
+        host_packages = () if standalone else tuple(name for name in APP_PACKAGES if not installed(name))
+    if shared_policy():
+        host_packages = tuple(name for name in host_packages if not installed(name))
     if host_packages:
         change_packages("-yq", "--no-remove", "-o", "Dpkg::Options::=--force-confold",
                         "install", *host_packages)
     if base_only:
         return
-    selected, engine, cli = select_docker_packages(distro, suite, arch, template, start_service=True)
+    selected, engine, cli = select_docker_packages(distro, suite, arch, template, start_service=True, standalone=standalone)
     install_docker_packages(selected, engine)
-    command("systemctl", "enable", "--now", "docker")
-    engine = engine_version()
-    if major_version(engine) < 28:
-        raise RuntimeError(
-            tr(
-                "Docker Engine {engine}: для публикации панели только на loopback требуется 28.0.0+",
-                "Docker Engine {engine}: version 28.0.0 or later is required to publish the panel on "
-                "loopback only",
-            ).format(engine=engine)
-        )
+    if not engine and command("systemctl", "is-active", "--quiet", "docker.service", quiet=True, check=False):
+        command("systemctl", "start", "docker.service")
+    if standalone:
+        return
+    engine = verify_engine()
     verified = find_compose(template)
     if not verified and cli and selected:
         replacements = docker_packages(distro, suite, arch, engine, None, True)
@@ -2905,7 +3131,7 @@ def report_ingress(ports, *, containers=True):
         "Разрешён входящий SSH: ", "Allowed incoming SSH: ")
     event(info=label + ", ".join(sorted(allowed)))
     blocked = sorted(observed - allowed - {"68/udp", "546/udp"})
-    if blocked:
+    if blocked and not (DATA / "ingress-mode").exists():
         event(
             info=tr(
                 "Дополнительные слушающие или опубликованные порты, закрытые firewall извне: ",
@@ -2939,7 +3165,10 @@ def configure_fail2ban(ports):
     atomic(Path("/etc/fail2ban/jail.d/setup-vps.local"), body, 0o644)
     command("fail2ban-client", "-t", quiet=True)
     command("systemctl", "enable", "--now", "fail2ban")
-    command("systemctl", "restart", "fail2ban")
+    if shared_policy():
+        command("fail2ban-client", "reload", "sshd")
+    else:
+        command("systemctl", "restart", "fail2ban")
     # The Type=simple service becomes active before its socket and sshd jail are ready.
     deadline = time.monotonic() + 30
     while True:
@@ -3300,7 +3529,9 @@ def finish_access_journal(journal, *, timeout=None):
 
 
 def stop_access_jobs(folder, socket_active):
-    units = {"ufw.service", "setup-vps-ingress.service"}
+    units = {"setup-vps-ingress.service"}
+    if not shared_policy():
+        units.add("ufw.service")
     if socket_active is not None:
         units.update(("ssh.service", "ssh.socket"))
 
@@ -3438,10 +3669,11 @@ def apply_ssh_policy(journal, record, port, username, *, resume):
 
 def change_access(token, action, options):
     with access_step(token) as (journal, record):
-        if action in ("allow-ssh", "firewall"):
+        if action in ("allow-ssh", "firewall") and not shared_policy():
             command("/usr/bin/python3", "-IB", journal.with_name("ingress.py"), "--check-ufw")
         if action == "allow-ssh":
-            command("ufw", "prepend", "allow", f"{options['port']}/tcp")
+            if not shared_policy():
+                command("ufw", "prepend", "allow", f"{options['port']}/tcp")
         elif action in ("switch-ssh", "resume-ssh"):
             apply_ssh_policy(journal, record, options["port"], options["username"], resume=action == "resume-ssh")
         elif action == "handoff":
@@ -3462,7 +3694,8 @@ def change_access(token, action, options):
                 install_server_assets(options["assets"], ports, defer_publication=True)
             order_firewall_boot()
             command("systemctl", "daemon-reload")
-            command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
+            if not shared_policy():
+                command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
             command("/usr/bin/python3", "-IB", INGRESS, "--install")
         else:
             raise ValueError(tr("Неизвестный этап переключения доступа", "Unknown access configuration step"))
@@ -3498,7 +3731,9 @@ def secure_ingress(request, ports, hostkey, *, install_assets):
         assets = request["server_assets"] if install_assets else None
         if install_assets:
             run_access_change(token, "resume-ssh", port=ports["ssh"], username=request["state"]["username"])
+        check_workloads()
         run_access_change(token, "firewall", ports=ports, assets=assets)
+        check_workloads()
         event(progress=tr(
             "Проверка нового входа по SSH с включённым firewall",
             "Testing a new SSH login with the firewall enabled",
@@ -3546,6 +3781,7 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
             "across reboots.",
         ))
         # A disabled UFW can already have user rules denying the new SSH port.
+        check_workloads()
         run_access_change(token, "allow-ssh", port=ssh_port)
         probe_new_ssh(ports, hostkey, username)
         event(progress=tr(
@@ -3553,6 +3789,7 @@ def ssh_switch(request, ports, hostkey, provider_accounts):
             "Applying and checking the new sshd_config",
         ))
         command("systemctl", "restart", timer)
+        check_workloads()
         run_access_change(token, "switch-ssh", port=ssh_port, username=username)
         wait_key(ssh_port, hostkey, final=True)
         run_access_change(token, "handoff", root=request["state"]["root"])
@@ -3635,6 +3872,31 @@ def payload_module(name, source):
     return module
 
 
+class Docker:
+    dependencies = ("docker",)
+
+    def __init__(self, platform):
+        self.platform = platform
+
+    def preflight_dependency(self, dependency, *, adding):
+        preflight_os_packages(*self.platform, app_only=adding, standalone=True)
+        return not adding
+
+    def preflight_sources(self):
+        pass
+
+    def install(self, prepared):
+        if not prepared and (not shutil.which("docker") or
+                             command("systemctl", "is-active", "--quiet", "docker.service", quiet=True, check=False)):
+            event(phase="packages", progress=tr("Установка Docker Engine и CLI", "Installing Docker Engine and CLI"))
+            with protect_package_firewall(), apt_daily_session():
+                self.preflight_dependency("docker", adding=True)
+                packages(*self.platform, None, app_only=True, standalone=True)
+        version = verify_engine()
+        event(info=tr("Проверены Docker Engine {}, CLI и автозапуск.",
+                      "Verified Docker Engine {}, CLI and startup at boot.").format(version))
+
+
 def application_plan(req, platform, *, adding=False):
     registry = payload_module("applications", req.get("application_source"))
     state = req["state"]
@@ -3682,6 +3944,9 @@ def application_plan(req, platform, *, adding=False):
             else:  # Preflight already reported a failure in this run.
                 record["app_status"][app_id] = "failed"
             continue
+        if app_id == "docker":
+            handlers[app_id] = Docker(platform)
+            continue
         name = registry.APPLICATIONS[app_id].server_module
         source = req.get("app_modules", {}).get(app_id)
         module = payload_module(name, source)
@@ -3702,18 +3967,120 @@ def application_plan(req, platform, *, adding=False):
     return record, handlers, port_roles(record["apps"], registry)
 
 
-def confirm_ports(ports, *, apps=None):
-    if apps is None:
-        event(ports=ports)
-    else:
-        event(ports=ports, apps=apps)
+def confirm_ports(ports, *, apps=None, changes=()):
+    fields = {"ports": ports}
+    if apps is not None:
+        fields["apps"] = apps
+    if changes:
+        fields["port_changes"] = changes
+    event(**fields)
     if sys.stdin.buffer.readline().strip() != b"PORTS OK":
         raise RuntimeError(tr("ПК не подтвердил сохранение портов", "The workstation did not save and confirm the ports"))
+
+
+def commit_ports(record, ports, *, adding, previous=None):
+    # Journal first. A lost PORTS OK must replay the same assignment, even if
+    # the conflicting container has since gone away.
+    journal = DATA / "applications.json"
+    if previous is not None:
+        record["port_update"] = {"old": previous, "new": ports}
+    atomic(journal, json.dumps(record))
+    atomic(DATA / "ports.json", json.dumps(ports))
+    confirm_ports(ports, apps=record["apps"] if adding else None, changes=record.get("port_changes", []) if record["app_status"].get("3x-ui") == "pending" else ())
+
+
+def finish_port_update(record, state):
+    update = record.get("port_update")
+    if not update:
+        return
+    old, new = update["old"], update["new"]
+    if "inbound" in old and (PROJECT / ".env").exists():
+        path = PROJECT / ".env"
+        def contents(ports):
+            return f"POSTGRES_PASSWORD={state['db']}\nPANEL_PORT={ports['panel']}\nXRAY_PORT={ports['inbound']}\n"
+        if path.read_text() == contents(old):
+            atomic(path, contents(new))
+        elif path.read_text() != contents(new):
+            raise ValueError(tr("Настройки .env изменены.", "The deployment .env was changed."))
+    pending = DATA / "initial-publication"
+    if "inbound" in old and pending.exists():
+        before, after = (f"{ports['inbound']}/tcp\n" for ports in (old, new))
+        if pending.read_text() not in (before, after):
+            raise ValueError(tr("Изменён порт VPN.", "The pending VPN port changed."))
+        atomic(pending, after)
+    record.pop("port_update")
+    atomic(DATA / "applications.json", json.dumps(record))
+
+
+def reserve_ports(req, record, roles, initial, *, adding=False, avoid=()):
+    path = DATA / "ports.json"
+    saved = json.loads(path.read_bytes()) if path.exists() else {}
+    state = req["state"]
+    known = state.get("ports", {})
+    requested = req.get("vpn_port")
+    update = record.get("port_update")
+    if update:
+        ports = update["new"]
+        if (saved not in (ports, update["old"]) or not valid_server_ports(ports, initial, roles=roles)
+                or req.get("recovery") or record["app_status"].get("3x-ui") != "pending"):
+            raise ValueError(tr("Не подтверждена замена портов.", "Cannot verify the pending port change."))
+        commit_ports(record, ports, adding=adding)
+        finish_port_update(record, state)
+        return ports
+    if any(role in known and known[role] != value for role, value in saved.items()):
+        raise ValueError(tr("Порты отличаются от сохранённых на VPS.", "Ports differ from those saved on the VPS."))
+    ports = assigned_ports(path, initial, requested, extend=adding, roles=roles, save=False, avoid=avoid)
+    if requested is not None and requested != ports.get("inbound"):
+        if req.get("recovery") or record["app_status"].get("3x-ui") != "pending":
+            raise ValueError(tr("Нельзя менять порт восстановления.", "Cannot change the restore port."))
+        record["port_changes"] = [["inbound", requested, ports["inbound"]]]
+        # An extension starts with just the SSH role.
+        commit_ports(record, ports, adding=adding, previous=saved)
+        finish_port_update(record, state)
+    else:
+        commit_ports(record, ports, adding=adding)
+    return ports
+
+
+def repair_publication(handler, record, ports, adding, conflicts):
+    req = handler.request
+    if (req.get("recovery") or handler.configured() or record["app_status"]["3x-ui"] != "pending"
+            or command("docker", "ps", "-aq", "--filter", "name=^/3xui_app$", capture=True)):
+        raise ValueError(tr("Занят сохранённый порт. Проверьте конфигурацию Docker.",
+                            "A saved port is in use. Check the existing Docker deployment."))
+    previous = ports.copy()
+    reserved = docker_reserved_ports() | set(ports.values()) | {req.get("initial_port")}
+    reserved.add(req["state"].get("ports", {}).get("local"))
+    for role in ("panel", "inbound"):
+        if ports[role] not in conflicts:
+            continue
+        for _ in range(256):
+            port = 10001 + secrets.randbelow(21999)
+            if port in reserved:
+                continue
+            try:
+                probe_port(port, socket.SOCK_STREAM)
+            except OSError:
+                continue
+            record.setdefault("port_changes", []).append([role, ports[role], port])
+            ports[role] = port
+            reserved.add(port)
+            break
+        else:
+            raise RuntimeError(tr("Не найден свободный порт.", "No free replacement port was found."))
+    commit_ports(record, ports, adding=adding, previous=previous)
+    finish_port_update(record, handler.state)
 
 
 def apply_applications(handlers, record, ports, *, adding):
     prepared = set()
     for app_id, handler in handlers.items():
+        check_workloads()
+        if isinstance(handler, Docker):
+            handler.install("docker" in prepared)
+            record["app_status"][app_id] = "verified"
+            atomic(DATA / "applications.json", json.dumps(record))
+            continue
         if isinstance(handler, Speedtest):
             record["app_status"][app_id] = handler.install()
             atomic(DATA / "applications.json", json.dumps(record))
@@ -3734,10 +4101,14 @@ def apply_applications(handlers, record, ports, *, adding):
                 prepared.add(dependency)
             if adding:
                 handler.preflight_sources()
+            if app_id == "3x-ui":
+                handler.host.reassign = partial(repair_publication, handler, record, ports, adding)
+            check_workloads()
             handler.install(ports, adding=adding)
         if state != "verified":
             record["app_status"][app_id] = "installed"
             atomic(DATA / "applications.json", json.dumps(record))
+        check_workloads()
         handler.verify(ports)
         if state != "verified":
             handler.enable_management()
@@ -3756,21 +4127,14 @@ def add_apps(req, platform):
                 (DATA / "username").read_text().strip() != state["username"]):
             raise ValueError(tr("Не подтверждены завершённая установка и её пользователь.",
                                 "Could not verify the completed installation and its user."))
-        path = DATA / "ports.json"
-        saved = json.loads(path.read_bytes())
-        known = state.get("ports", {})
-        if any(role in known and known[role] != value for role, value in saved.items()):
-            raise ValueError(tr("Порты отличаются от сохранённых на VPS.", "Ports differ from those saved on the VPS."))
-        record, handlers, roles = application_plan(req, platform, adding=True)
-        ports = assigned_ports(path, None, req.get("vpn_port"), extend=True, roles=roles, save=False)
-        # Commit the plan only after conflict checks, but before any new ports reach the client.
-        atomic(DATA / "applications.json", json.dumps(record))
-        atomic(path, json.dumps(ports))
-        confirm_ports(ports, apps=record["apps"])
-        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-        sys.path.insert(0, TOOL_DIRECTORY)
-        apply_applications(handlers, record, ports, adding=True)
-        event(applied=True)
+        with protect_workloads(req):
+            record, handlers, roles = application_plan(req, platform, adding=True)
+            ports = reserve_ports(req, record, roles, None, adding=True)
+            os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+            sys.path.insert(0, TOOL_DIRECTORY)
+            apply_applications(handlers, record, ports, adding=True)
+            check_workloads()
+            event(applied=True)
 
 
 def system_release():
@@ -3909,97 +4273,99 @@ def deploy(req):
         if not login_file.exists():
             atomic(login_file, username)
         initial = req["initial_port"]
-        record, handlers, roles = application_plan(req, platform)
-        avoid = set(recovery["avoid"]) if recovery else set()
-        ports = assigned_ports(DATA / "ports.json", initial, req.get("vpn_port"), roles=roles, save=False, avoid=avoid)
-        if recovery and avoid.intersection((ports["ssh"], ports.get("panel"))):
-            raise ValueError(tr("Порт VPN занят службой VPS.", "A VPS service occupies a VPN port."))
-        atomic(DATA / "applications.json", json.dumps(record))
-        atomic(DATA / "ports.json", json.dumps(ports))
-        confirm_ports(ports)
-        os.environ["DEBIAN_FRONTEND"] = "noninteractive"
-        ensure_resolved()
-        missing_firewall = {
-            tool: package for tool, package in (("ufw", "ufw"), ("nft", "nftables")) if not shutil.which(tool)
-        }
-        if not req.get("resume") or missing_firewall:
-            with apt_daily_session():
-                if not req.get("resume"):
-                    event(progress=tr(
-                        "Проверка доступности пакетов ОС до изменения SSH",
-                        "Checking OS package availability before changing SSH",
-                    ))
-                    preflighted = set()
-                    base_checked = False
-                    for handler in handlers.values():
-                        for dependency in handler.dependencies:
-                            if dependency not in preflighted:
-                                includes_base = handler.preflight_dependency(dependency, adding=False)
-                                base_checked = base_checked or includes_base
-                                preflighted.add(dependency)
-                    if not base_checked:
-                        preflight_os_packages(distro, suite, arch, base_only=True)
-                    check_boot_space()
-                else:
-                    update_apt_indexes()
-                if missing_firewall:
-                    install_before_ssh(*missing_firewall.values())
-                    missing = [tool for tool in missing_firewall if not shutil.which(tool)]
-                    if missing:
-                        raise RuntimeError(tr(
-                            "После установки APT отсутствуют команды firewall: ",
-                            "Firewall commands missing after APT installation: ",
-                        ) + ", ".join(missing))
-        if not req.get("resume"):
-            for handler in handlers.values():
-                if recovery and isinstance(handler, Speedtest):
-                    if not speedtest_binary():
-                        speedtest_package(arch)
-                else:
-                    handler.preflight_sources()
-            if recovery:
-                check_recovery_ports(recovery, initial)
-                event(recovery_ready=True)
-                if sys.stdin.buffer.readline().strip() != b"RECOVERY OK":
-                    raise RuntimeError(tr("Восстановление не подтверждено.", "Recovery was not confirmed."))
-                check_recovery_ports(recovery, initial)
-        if not prepare_ssh(req, ports, provider_accounts):
-            return
-        event(phase="firewall", progress=tr(
-            "Включение UFW и фильтра входящих соединений IPv4/IPv6",
-            "Enabling UFW and IPv4/IPv6 ingress filtering",
-        ))
-        hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
-        secure_ingress(req, ports, hostkey, install_assets=True)
-        sys.path.insert(0, TOOL_DIRECTORY)
-        atomic(DATA / "public-ip", str(ipaddress.ip_address(req["public_ip"])) + "\n")
-        before = prepare_system(st["installation"], arch, speedtest=False)
-        if before:
-            if req.get("expect_new_boot") == before:
-                raise RuntimeError(
-                    tr(
-                        "Ядро VPS всё ещё в прежней загрузке. После перезагрузки повторите запуск мастера.",
-                        "The VPS is still running the previous boot. Run the installer again after the "
-                        "reboot.",
+        with protect_workloads(req):
+            record, handlers, roles = application_plan(req, platform)
+            avoid = set(recovery["avoid"]) if recovery else set()
+            ports = reserve_ports(req, record, roles, initial, avoid=avoid)
+            if recovery and avoid.intersection((ports["ssh"], ports.get("panel"))):
+                raise ValueError(tr("Порт VPN занят службой VPS.", "A VPS service occupies a VPN port."))
+            os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+            ensure_resolved()
+            missing_firewall = {
+                tool: package for tool, package in (("ufw", "ufw"), ("nft", "nftables")) if not shutil.which(tool)
+            }
+            if not req.get("resume") or missing_firewall:
+                with apt_daily_session():
+                    if not req.get("resume"):
+                        event(progress=tr(
+                            "Проверка доступности пакетов ОС до изменения SSH",
+                            "Checking OS package availability before changing SSH",
+                        ))
+                        preflighted = set()
+                        base_checked = False
+                        for handler in handlers.values():
+                            for dependency in handler.dependencies:
+                                if dependency not in preflighted:
+                                    includes_base = handler.preflight_dependency(dependency, adding=False)
+                                    base_checked = base_checked or includes_base
+                                    preflighted.add(dependency)
+                        if not base_checked:
+                            preflight_os_packages(distro, suite, arch, base_only=True)
+                        check_boot_space()
+                    else:
+                        update_apt_indexes()
+                    if missing_firewall:
+                        install_before_ssh(*missing_firewall.values())
+                        missing = [tool for tool in missing_firewall if not shutil.which(tool)]
+                        if missing:
+                            raise RuntimeError(tr(
+                                "После установки APT отсутствуют команды firewall: ",
+                                "Firewall commands missing after APT installation: ",
+                            ) + ", ".join(missing))
+            if not req.get("resume"):
+                for handler in handlers.values():
+                    if recovery and isinstance(handler, Speedtest):
+                        if not speedtest_binary():
+                            speedtest_package(arch)
+                    else:
+                        handler.preflight_sources()
+                if recovery:
+                    check_recovery_ports(recovery, initial)
+                    event(recovery_ready=True)
+                    if sys.stdin.buffer.readline().strip() != b"RECOVERY OK":
+                        raise RuntimeError(tr("Восстановление не подтверждено.", "Recovery was not confirmed."))
+                    check_recovery_ports(recovery, initial)
+            if not prepare_ssh(req, ports, provider_accounts):
+                return
+            event(phase="firewall", progress=tr(
+                "Включение UFW и фильтра входящих соединений IPv4/IPv6",
+                "Enabling UFW and IPv4/IPv6 ingress filtering",
+            ))
+            hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
+            secure_ingress(req, ports, hostkey, install_assets=True)
+            sys.path.insert(0, TOOL_DIRECTORY)
+            atomic(DATA / "public-ip", str(ipaddress.ip_address(req["public_ip"])) + "\n")
+            before = prepare_system(st["installation"], arch, speedtest=False)
+            if before:
+                if req.get("expect_new_boot") == before:
+                    raise RuntimeError(
+                        tr(
+                            "Ядро VPS всё ещё в прежней загрузке. После перезагрузки повторите запуск мастера.",
+                            "The VPS is still running the previous boot. Run the installer again after the "
+                            "reboot.",
+                        )
                     )
-                )
-            reboot_system(before, confirm=True)
-            return
-        event(phase="packages", progress=tr("Установка базовых служб VPS", "Installing base VPS services"))
-        with protect_package_firewall(), apt_daily_session():
-            packages(distro, suite, arch, None, base_only=True)
-        event(progress=tr("Проверка защиты SSH с Fail2ban", "Checking SSH protection with Fail2ban"))
-        configure_fail2ban(ports)
-        if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
-            secure_ingress(req, ports, hostkey, install_assets=False)
-        validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
-        record["base_verified"] = True
-        atomic(DATA / "applications.json", json.dumps(record))
-        apply_applications(handlers, record, ports, adding=False)
-        if "panel" not in ports:
-            report_ingress(ports, containers=False)
-        atomic(Path("/etc/setup-vps-install-id"), st["installation"] + "\n", 0o644)
-        event(applied=True)
+                # Package scripts can change sshd. Prove a new login after they finish.
+                event(phase="reboot", progress=tr("Проверка SSH после обновления", "Checking SSH after the update"))
+                wait_key(ports["ssh"], hostkey, final=True)
+                reboot_system(before)
+                return
+            event(phase="packages", progress=tr("Установка базовых служб VPS", "Installing base VPS services"))
+            with protect_package_firewall(), apt_daily_session():
+                packages(distro, suite, arch, None, base_only=True)
+            event(progress=tr("Проверка защиты SSH с Fail2ban", "Checking SSH protection with Fail2ban"))
+            configure_fail2ban(ports)
+            if command("/usr/bin/python3", "-IB", INGRESS, "--verify", quiet=True, check=False):
+                secure_ingress(req, ports, hostkey, install_assets=False)
+            validate_sshd(Path("/etc/ssh/sshd_config"), ports["ssh"], username)
+            record["base_verified"] = True
+            atomic(DATA / "applications.json", json.dumps(record))
+            apply_applications(handlers, record, ports, adding=False)
+            if "panel" not in ports:
+                report_ingress(ports, containers=False)
+            check_workloads()
+            atomic(Path("/etc/setup-vps-install-id"), st["installation"] + "\n", 0o644)
+            event(applied=True)
 
 
 if __name__ == "__main__":
@@ -4017,12 +4383,13 @@ if __name__ == "__main__":
             options = sys.argv[3:]
             mirror_flags = {"--apt-security-mirror", "--no-apt-security-mirror"}.intersection(options)
             if (len(set(options)) != len(options) or len(mirror_flags) > 1
-                    or set(options) - {"--no-speedtest"} - mirror_flags):
+                    or set(options) - {"--no-speedtest", "--check-services"} - mirror_flags):
                 raise ValueError(tr(
                     "Неизвестный параметр обновления настроенного VPS",
                     "Unknown option for updating a configured VPS",
                 ))
             update_installed(sys.argv[2], speedtest="--no-speedtest" not in options,
+                             check_services="--check-services" in options,
                              apt_security_mirror=("--apt-security-mirror" in mirror_flags) if mirror_flags else None)
         else:
             deploy(json.loads(sys.stdin.buffer.readline()))

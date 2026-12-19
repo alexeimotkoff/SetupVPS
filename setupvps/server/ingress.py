@@ -299,6 +299,16 @@ def restore_ufw_filter(tool, saved):
         run(tool + "-restore", "-w", "--noflush", data="\n".join(["*filter", *remove, "COMMIT", ""]))
 
 
+def policy_mode():
+    path = PORTS.with_name("ingress-mode")
+    if not path.exists():
+        return "legacy"
+    mode = path.read_text().strip()
+    if mode not in ("managed", "shared"):
+        raise ValueError(tr("Неизвестный режим firewall.", "Unknown firewall mode."))
+    return mode
+
+
 def save_firewall(folder):
     manifest = folder / "firewall.json"
     if manifest.exists():
@@ -308,6 +318,14 @@ def save_firewall(folder):
             # An older installer never changed this drop-in. Capture it before resuming.
             saved["files"][str(order)] = file_record(order)
             replace(manifest, json.dumps(saved))
+        return
+    if policy_mode() == "shared":
+        # No UFW hooks, provider chains or sysctls will be changed on this host.
+        paths = {RECOVERY_ROOT / name for name in RECOVERY_FILES if "setup-vps" in name}
+        paths.update(path for path in unit_links() if path.name == "setup-vps-ingress.service")
+        table = live_rules() if "table inet setup_vps" in run("nft", "list", "tables").splitlines() else ""
+        replace(manifest, json.dumps({"shared": True, "table": table,
+                                      "files": {str(path): file_record(path) for path in paths}}))
         return
     sysctl_file = ufw_settings()
     paths = {RECOVERY_ROOT / name for name in RECOVERY_FILES}
@@ -429,6 +447,15 @@ def restore_ufw(saved, files, boot):
 def restore_firewall(folder, boot):
     saved = json.loads((folder / "firewall.json").read_bytes())
     files = {Path(name): record for name, record in saved["files"].items()}
+    if saved.get("shared"):
+        run("nft", "-f", "-", data="add table inet setup_vps\ndelete table inet setup_vps\n" + saved["table"])
+        for path in unit_links() - files.keys():
+            if path.name == "setup-vps-ingress.service":
+                put_record(path, None)
+        for path, record in files.items():
+            put_record(path, record)
+        run("systemctl", "daemon-reload")
+        return
     # UFW can change kernel settings even on failure. Attempt every independent
     # restore, including our SSH filter, and propagate errors so systemd retries.
     with ExitStack() as cleanup:
@@ -511,6 +538,32 @@ def nft_rules(ssh, ports, *, containers=True):
     return "\n".join([*rules, "  }", "}", ""])
 
 
+def scoped_rules(ssh, ports, *, panel=None):
+    """Leave host policy and other bridges to their owners. Filter after DNAT."""
+    rules = [
+        "add table inet setup_vps", "delete table inet setup_vps", "table inet setup_vps {",
+        f"  # SSH {ssh}/tcp",
+        "  chain ingress {",
+        "    type filter hook prerouting priority -150; policy accept;",
+    ]
+    if panel is not None:
+        # Even with an older daemon, a same-L2 peer must not reach a localhost publication.
+        rules.append(f'    iifname != "lo" ip daddr 127.0.0.1 tcp dport {panel} drop')
+    rules.append("  }")
+    if panel is not None:
+        rules.extend([
+            "  chain forward {",
+            "    type filter hook forward priority -10; policy accept;",
+            f'    iifname "{BRIDGE}" return',
+            f'    oifname "{BRIDGE}" ct direction reply ct state {{ established, related }} return',
+        ])
+        for number, proto in sorted(ports):
+            rules.append(f'    oifname "{BRIDGE}" ct status dnat {proto} dport {number} '
+                         f'ct original proto-dst {number} return')
+        rules.extend([f'    oifname "{BRIDGE}" drop', "  }"])
+    return "\n".join([*rules, "}", ""])
+
+
 def ufw_rules(original, prefix, ssh, ports, *, containers=True):
     if START in original or END in original:
         if original.count(START) != 1 or original.count(END) != 1:
@@ -553,14 +606,22 @@ def live_rules():
 
 
 def verify(ssh, ports, *, containers=True):
-    for service in ("ufw.service", "setup-vps-ingress.service"):
+    mode = policy_mode()
+    services = FIREWALL_UNITS if mode != "shared" else ("setup-vps-ingress.service",)
+    for service in services:
         run("systemctl", "is-enabled", "--quiet", service)
         run("systemctl", "is-active", "--quiet", service)
-    if CONFIG.read_text() != nft_rules(ssh, ports, containers=containers) or live_rules() != SNAPSHOT.read_text():
+    expected = (nft_rules(ssh, ports, containers=containers) if mode == "legacy" else
+                scoped_rules(ssh, ports, panel=json.loads(PORTS.read_bytes()).get("panel")))
+    if CONFIG.read_text() != expected or live_rules() != SNAPSHOT.read_text():
         raise RuntimeError(tr(
             "Активные правила nftables отличаются от сохранённого списка портов",
             "The active nftables rules differ from the saved port list",
         ))
+    if mode == "shared":
+        return
+    if mode == "managed":
+        ports, containers = set(), False
     status = run("ufw", "status", "verbose")
     if (
         "Status: active" not in status
@@ -602,14 +663,27 @@ def verify(ssh, ports, *, containers=True):
 
 
 def apply(ssh, ports, install, *, containers=True):
-    ufw_settings()
-    contents = nft_rules(ssh, ports, containers=containers)
+    mode = policy_mode()
+    if mode != "shared":
+        ufw_settings()
+    contents = (nft_rules(ssh, ports, containers=containers) if mode == "legacy" else
+                scoped_rules(ssh, ports, panel=json.loads(PORTS.read_bytes()).get("panel")))
+    if mode != "legacy" and SNAPSHOT.exists() and live_rules() != SNAPSHOT.read_text():
+        raise RuntimeError(tr("Правила SetupVPS изменены. Проверьте таблицу inet setup_vps.",
+                              "SetupVPS rules changed. Check the inet setup_vps table."))
     CONFIG.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.
     run("nft", "-f", "-", data=contents)
     replace(CONFIG, contents)
     replace(SNAPSHOT, live_rules())
+    if mode == "shared" or (mode == "managed" and not install):
+        if install:
+            run("systemctl", "enable", "--now", "setup-vps-ingress.service")
+        return verify(ssh, ports, containers=containers)
+    managed = ports, containers
+    if mode == "managed":
+        ports, containers = set(), False
     for path, prefix in ufw_files():
         replace(path, ufw_rules(path.read_text(), prefix, ssh, ports, containers=containers), path.stat().st_mode & 0o777)
     if install:
@@ -632,7 +706,7 @@ def apply(ssh, ports, install, *, containers=True):
         run("ufw", "--force", "enable")
         run("systemctl", "enable", "--now", "setup-vps-ingress.service", "ufw.service")
     run("ufw", "reload")
-    verify(ssh, ports, containers=containers)
+    verify(ssh, managed[0], containers=managed[1])
 
 
 def main(action, folder=None):

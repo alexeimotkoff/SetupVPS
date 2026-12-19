@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         guest: [debian, debian13, ubuntu]
-        scenario: [ssh, speedtest, retry, both, panel, server, wizard, maintenance]
+        scenario: [ssh, speedtest, retry, both, panel, server, wizard, maintenance, docker, preinstalled]
         include:
           - guest: debian
             scenario: add-both

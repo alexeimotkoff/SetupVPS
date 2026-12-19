@@ -106,7 +106,7 @@ def cancel(*_):
 
 
 def exercise(home, distro, cancellation, scenario, desktop_baseline=None, exchange=None, *, installed=False):
-    panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target", "original", "fresh", "maintenance")
+    panel = scenario in ("panel", "both", "add-both", "add-panel", "source", "target", "original", "fresh", "maintenance", "docker", "preinstalled")
     prepare(home, distro, panel)
     if (scenario in ("target", "fresh") and os.environ.get("GITHUB_ACTIONS") == "true"
             and not os.access("/dev/kvm", os.R_OK | os.W_OK)):
@@ -174,7 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", choices=IMAGES)
     parser.add_argument("--scenario", default="ssh",
-                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel", "server", "wizard", "maintenance", "packaged"))
+                        choices=("ssh", "speedtest", "retry", "both", "panel", "add-both", "add-panel", "server", "wizard", "maintenance", "packaged", "docker", "preinstalled"))
     parser.add_argument("--cancel", action="store_true", help="Exercise SIGTERM cleanup with a live VM")
     parser.add_argument("--desktop-baseline", type=Path, help="Pre-fix source tree for the SSH and panel Qt drills")
     args = parser.parse_args()

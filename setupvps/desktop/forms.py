@@ -93,6 +93,8 @@ class ApplicationChoices(QFrame):
                 name = tr("{} · установлено", "{} · installed").format(name)
             check = QCheckBox(name)
             check.setObjectName("choose-" + app_id)
+            if app_id == applications.DOCKER_APP:
+                check.setText(name + tr(" (уже входит в 3x-ui)", " (included with 3x-ui)"))
             if app_id == applications.SPEEDTEST_APP:
                 check.setToolTip(tr(
                     "Команда speedtest на VPS. Мастер проверит версию без измерения скорости. "
@@ -120,6 +122,12 @@ class ApplicationChoices(QFrame):
                 if app_id not in self.installed:
                     check.toggled.connect(group.setVisible)
             check.toggled.connect(self.changed)
+        layout.addWidget(label(tr(
+            "Разрешить проверки TCP с этого ПК (порты через запятую, необязательно)",
+            "Allow TCP checks from this PC (optional comma-separated ports)")))
+        self.endpoints = line("", "443, 8443")
+        self.endpoints.setObjectName("approvedTcpPorts")
+        layout.addWidget(self.endpoints)
         layout.addStretch()
 
     def selected(self):
@@ -186,6 +194,9 @@ def summary(info):
     else:
         text += "\n" + tr("Только сведения об установке. Данных панели нет.",
                           "Installation metadata only. No panel data.")
+    if "docker" in info["apps"]:
+        text += "\n" + tr("Контейнеры и тома пользователя не копируются.",
+                          "User containers and volumes are excluded.")
     return text
 
 
@@ -401,6 +412,7 @@ class InstallForm(QWidget):
         form.auth.setCurrentIndex(self.auth.currentIndex())
         form.initial_port.setValue(self.initial_port.value())
         if not self.recovery:
+            form.applications.endpoints.setText(self.applications.endpoints.text())
             form.remember.setChecked(self.remember.isChecked())
         step = self.steps.currentIndex()
         form.set_step(step)
@@ -540,7 +552,12 @@ class InstallForm(QWidget):
         provider_key = auth == "key"
         remember = not self.recovery and self.remember.isChecked()
         include_secret = not self.secured or remember
+        try:
+            checks = () if self.recovery else installer.availability.endpoints(self.applications.endpoints.text())
+        except ValueError as error:
+            return self.invalid(self.applications.endpoints, str(error))
         self.submitted.emit({
+            **({"check_tcp": checks} if checks else {}),
             "host": self.host.text().strip(), "alias": self.alias.text().strip(),
             "description": self.description.text(), "username": username,
             "initial_port": self.initial_port.value(), "bootstrap_user": self.bootstrap_user.text().strip(), "auth": auth,
@@ -783,6 +800,7 @@ class AddApplicationsDialog(FormDialog):
     def validate(self):
         self.requested = self.applications.selected()
         try:
+            self.check_tcp = installer.availability.endpoints(self.applications.endpoints.text())
             self.options = installer.application_settings(self.requested, self.applications.values(self.requested),
                                                           initial_port=self.ssh_port)
         except ValueError as error:

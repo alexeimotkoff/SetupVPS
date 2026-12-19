@@ -97,7 +97,7 @@ class InstallRequest:
 
     def __init__(self, profile, added_apps=None, options=None):
         self.profile = (dict(profile) if added_apps is None else
-                        {k: profile[k] for k in ("alias", "host", "installation", "description") if k in profile})
+                        {k: profile[k] for k in ("alias", "host", "installation", "description", "check_tcp") if k in profile})
         self.recovery = self.profile.pop("recovery", None)
         self.added_apps = added_apps
         self.options = options
@@ -445,6 +445,8 @@ def run_install(settings, progress, *, on_phase=None, guard=None):
                                                           "app_settings")},
                                expected_installation=settings.get("expected_installation"), desktop=desktop,
                                server_recovery=settings.get("server_recovery"), recovery_plan=settings.get("recovery_plan"),
+                               check_tcp=settings.get("check_tcp"),
+                               reboot=lambda notice: on_phase and on_phase("ask_reboot", notice),
                                confirm_recovery=lambda: on_phase("confirm", "preflight"))
         try:
             return installer.install(args, log, guard=guard)

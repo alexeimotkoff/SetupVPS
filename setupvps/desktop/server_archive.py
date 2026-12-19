@@ -326,6 +326,8 @@ class Recovery:
         if not state or not state.get("verified"):
             settings = dict(profile, server_recovery=marker, recovery_plan=plan)
             installed = backend.install(settings, progress, on_phase=phase_changed, guard=request.guard)
+            if installed.get("os_reboot_from"):
+                return installed
             profile.update(resume=True, expected_installation=installed["installation"])
             profile.pop("bootstrap_password", None)
             profile.pop("bootstrap_key_passphrase", None)

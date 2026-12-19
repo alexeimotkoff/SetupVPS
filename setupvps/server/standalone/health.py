@@ -206,7 +206,12 @@ def collect(local, root=Path("/")):
     yield "disk", probe(disk, root)
     yield "cpu", probe(cpu, root)
     yield "ssh", "running"  # This very channel authenticated as the expected user.
-    yield "firewall", probe(firewall)
+    mode = data / "ingress-mode"
+    if mode.exists() and mode.read_text().strip() == "shared":
+        yield "firewall", probe(lambda: "running" if command("systemctl", "is-active",
+                                                             "setup-vps-ingress.service") == "active" else "stopped")
+    else:
+        yield "firewall", probe(firewall)
     yield "fail2ban", probe(service, "fail2ban.service")
     yield "reboot", probe(reboot, root)
     yield "access", probe(lambda: "pending" if (data / "access-rollback/pending.json").exists() else "clear")
@@ -224,6 +229,11 @@ def collect(local, root=Path("/")):
         status = apps[name] if isinstance(apps, dict) else apps
         if status != "verified":
             yield "panel" if name == "3x-ui" else name, "pending" if status in ("installed", "pending") else status
+        elif name == "docker" and local.get("3x-ui") != "verified":
+            engine = probe(service, "docker.service")
+            yield "docker", engine
+            if engine == "running":
+                yield "docker_version", probe(docker, "version", "--format", "{{.Server.Version}}")
         elif name == "speedtest":
             state = probe(speedtest, root)
             yield "speedtest", state

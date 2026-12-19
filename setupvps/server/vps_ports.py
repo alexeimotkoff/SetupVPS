@@ -865,19 +865,29 @@ ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError
 def firewall(roles):
     # Avoid ufw status / iptables -C (xtables.lock). Check the saved UFW blocks,
     # active services and the exact, stateless nft rendering saved at apply time.
+    mode = ingress.policy_mode()
     for unit in ingress.FIREWALL_UNITS:
-        command(["systemctl", "is-active", "--quiet", unit])
+        if unit != "ufw.service" or mode != "shared":
+            command(["systemctl", "is-active", "--quiet", unit])
     rules = ingress.CONFIG.read_text()
     allowed = set()
     for proto, numbers in re.findall(r"^    (tcp|udp) dport \{ ([0-9, ]+) \} accept$", rules, re.M):
         allowed.update((int(value), proto) for value in numbers.split(","))
     allowed.discard((roles["ssh"], "tcp"))
-    if (rules != ingress.nft_rules(roles["ssh"], allowed)
+    if mode != "legacy":
+        allowed = {(int(n), proto) for proto, n in re.findall(r"ct status dnat (tcp|udp) dport (\d+) ", rules)}
+        expected = ingress.scoped_rules(roles["ssh"], allowed, panel=roles["panel"])
+    else:
+        expected = ingress.nft_rules(roles["ssh"], allowed)
+    if (rules != expected
             or ingress.live_rules() != ingress.SNAPSHOT.read_text()):
         raise ValueError
+    if mode == "shared":
+        return allowed
     for path, prefix in ingress.ufw_files():
         original = path.read_text()
-        if original != ingress.ufw_rules(original, prefix, roles["ssh"], allowed):
+        ufw_ports = allowed if mode == "legacy" else set()
+        if original != ingress.ufw_rules(original, prefix, roles["ssh"], ufw_ports, containers=mode == "legacy"):
             raise ValueError
     return allowed
 

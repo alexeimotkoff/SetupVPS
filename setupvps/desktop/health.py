@@ -124,6 +124,8 @@ def results(state, data, narrow, fields):
                          ("tunnel", tr("Туннель панели", "Panel tunnel"))])
         else:
             apps.append(("panel", "3x-ui"))
+    if applications.DOCKER_APP in plan and not any(key == "docker" for key, _ in apps):
+        apps.append(("docker", "Docker"))
     if applications.SPEEDTEST_APP in plan:
         apps.append(("speedtest", "Speedtest CLI"))
     if apps:

@@ -137,9 +137,11 @@ def unpack(raw):
     check(type(meta["created"]) is int and 0 < meta["created"] <= 253402300799 and
           re.fullmatch("[a-z_][a-z0-9_-]{0,31}", meta["username"]))
     roles, versions, apps = meta["roles"], meta["versions"], meta["apps"]
-    check(apps.keys() <= {PANEL, "speedtest"} and all(v == "verified" or (k == "speedtest" and v == "failed")
+    check(apps.keys() <= {PANEL, "speedtest", "docker"} and all(v == "verified" or (k == "speedtest" and v == "failed")
                                                     for k, v in apps.items()))
     expected = {"speedtest"} if apps.get("speedtest") == "verified" else set()
+    if "docker" in apps:
+        expected.add("docker")
     panel = PANEL in apps
     if panel:
         expected.update(("postgres", "docker", "xray", PANEL))
@@ -160,7 +162,8 @@ def unpack(raw):
     managed = set(ports.Block(files["compose.yaml"], roles["inbound"]).ports)
     check(not any(p in ports.reserved(roles) for p, _ in managed))
     check(files[PUBLICATIONS] == ports.port_text(managed).encode())
-    check(files["ingress.nft"] == ingress.nft_rules(roles["ssh"], managed).encode())
+    check(files["ingress.nft"] in (ingress.nft_rules(roles["ssh"], managed).encode(),
+                                   ingress.scoped_rules(roles["ssh"], managed, panel=roles["panel"]).encode()))
     db = records.decode(files.pop("postgres.json"))
     records.validate(db)
     check_certificates(db["rows"], files)
@@ -248,6 +251,8 @@ def components(request):
     if apps.get("speedtest") == "verified":
         versions["speedtest"] = ports.command(["dpkg-query", "-W", "-f=${Version}", "speedtest"])
     if PANEL not in apps:
+        if "docker" in apps:
+            versions["docker"] = ports.command(["docker", "version", "--format", "{{.Server.Version}}"]) or "unknown"
         return None, versions
     check(ports.inspect_locked()["status"] == "clean", "pending")
     env = (PROJECT / ".env").read_text()

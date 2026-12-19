@@ -28,7 +28,7 @@ from .forms import (
 from . import health
 from .widgets import IconButton, InstallProgress, ProfileBusyOverlay, profile_heading
 from ..server.setup_i18n import get_language, set_language, system_language, tr
-from ..installer import speedtest_warning
+from ..installer import port_notice, speedtest_warning
 from ..server.vps_delete import inbound_deletion_impact
 
 
@@ -399,7 +399,9 @@ class ProfilePage(QWidget):
             recovery = QWidget()
             block = QVBoxLayout(recovery)
             block.setSpacing(14)
-            block.addWidget(label(tr("Установка прервана", "Installation interrupted"), "section"))
+            status = (tr("Ожидает перезагрузки", "Reboot pending") if state.get("os_reboot_from")
+                      else tr("Установка прервана", "Installation interrupted"))
+            block.addWidget(label(status, "section"))
             if state.get("ssh_secured"):
                 text = tr(
                     "Вход по новому SSH-ключу подтверждён. Установку можно продолжить с этого ПК.",
@@ -438,7 +440,12 @@ class ProfilePage(QWidget):
             self.header_buttons.append(add)
             add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             actions.addRow(log, add)
-            if self.has_panel and not state.get("panel_path"):
+            if state.get("os_reboot_from"):
+                resume = button(tr("Ожидает перезагрузки · Продолжить", "Reboot pending · Resume"),
+                                "resumeInstall", lambda: owner.wizard(state))
+                self.header_buttons.append(resume)
+                layout.addWidget(resume, 0, Qt.AlignmentFlag.AlignLeft)
+            elif self.has_panel and not state.get("panel_path"):
                 restore = button(tr(
                     "Восстановить путь панели",
                     "Recover panel path"
@@ -1024,6 +1031,10 @@ class MainWindow(QMainWindow):
                      else tr("Установка приложений прервана", "Application installation interrupted"))
             text = tr("Сервер {name}. Подробности в журнале установки.",
                       "Server {name}. See the installation log for details.").format(name=name)
+        elif result and result.get("os_reboot_from"):
+            title = tr("Ожидает перезагрузки", "Reboot pending")
+            text = tr("{} · Продолжите установку после перезагрузки VPS.",
+                      "{} · Resume setup after rebooting the VPS.").format(name)
         elif result and result.get("speedtest_status") == "failed" and (
                 added_apps is None or applications.SPEEDTEST_APP in added_apps):
             title = tr("Установка завершена с предупреждением", "Installation finished with a warning")
@@ -1359,7 +1370,8 @@ class MainWindow(QMainWindow):
 
     def choose_applications(self, state):
         dialog = AddApplicationsDialog(self, state, installed=self.backend.connected_apps(state))
-        self.dialog(dialog, lambda: self.add_applications(state, dialog.requested, dialog.options))
+        self.dialog(dialog, lambda: self.add_applications(
+            dict(state, check_tcp=dialog.check_tcp), dialog.requested, dialog.options))
 
     def add_applications(self, state, requested, options):
         if self.busy or self.closing_after_job:
@@ -1393,6 +1405,11 @@ class MainWindow(QMainWindow):
             self.sidebar_profiles(alias, rows=rows, installing=alias)
 
         def completed(result):
+            if result and result.get("os_reboot_from"):
+                self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
+                    "Ожидает перезагрузки. Перезагрузите VPS и продолжите установку из профиля.",
+                    "Reboot pending. Reboot the VPS and resume setup from this profile.")))
+                return
             page.complete()
             warning = result and result.get("speedtest_status") == "failed" and (
                 not adding or applications.SPEEDTEST_APP in requested)
@@ -1403,6 +1420,8 @@ class MainWindow(QMainWindow):
             if request.recovery:
                 message = tr("Данные восстановлены. SSH, панель и управление проверены. ",
                              "Data restored. SSH, panel and management verified. ") + endpoint_hint()
+            if result and result.get("port_changes"):
+                message += " " + " ".join(map(port_notice, result["port_changes"]))
             if warning:
                 message = message + " " + speedtest_warning() if request.recovery else speedtest_warning()
             def show_result():

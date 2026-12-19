@@ -314,8 +314,8 @@ class SshRebootTests(unittest.TestCase):
             self.args.reboot = choice
             self.session.stdin.reset_mock()
             self.assertIsNone(self.provision([{"reboot": OLD_BOOT}, {"deferred": True}], 0))
-            self.session.stdin.write.assert_any_call(b"STATE SAVED\\n")
-            self.session.stdin.write.assert_any_call(b"DEFER\\n")
+            self.session.stdin.write.assert_any_call(b"STATE SAVED\n")
+            self.session.stdin.write.assert_any_call(b"DEFER\n")
             self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
             self.assertNotIn("os_update_boot", self.state)
 
@@ -386,6 +386,7 @@ class SshRebootTests(unittest.TestCase):
                 self.provision(events, code)
 
     def test_optional_failure_survives_reboot_without_downloading_again(self):
+        self.args.reboot = "now"
         self.state["speedtest"] = True
         self.provision([{"speedtest": {"error": "read timed out"}}, {"reboot": OLD_BOOT}], 255)
         self.assertEqual(self.state.get("speedtest_status"), "failed")
@@ -406,12 +407,14 @@ class SshRebootTests(unittest.TestCase):
         self.log.note.assert_any_call("Speedtest by Ookla 1.2")
 
     def configured_update(self, events, code, probes):
-        self.session.stdout = server_output("SETUPVPS-ROOT-READY", events)
+        self.session.stdout = server_output("SETUPVPS-SU " + INSTALLATION + "\nSETUPVPS-ROOT-READY", events)
+        if any("reboot" in event for event in events):
+            probes.insert(1, (0, f"{INSTALLATION}\n{OLD_BOOT}\n{INSTALLATION}\n{OLD_BOOT}\n"))
         self.session.wait.return_value = code
         replies = [subprocess.CompletedProcess("ssh", rc, out.encode()) for rc, out in probes]
         with patch.object(installer, "staged_system_update", return_value=contextlib.nullcontext("update")), \
                 patch.object(subprocess, "run", side_effect=replies), patch.object(installer.time, "sleep"):
-            installer.update_configured_system("192.0.2.1", "identity", None, self.state, Path("state"), self.log)
+            installer.update_configured_system("192.0.2.1", "identity", None, self.state, Path("state"), self.log, reboot="now")
 
     def test_configured_update_retries_disconnected_probes_and_waits_for_a_new_boot(self):
         initial = f"{INSTALLATION}\n{OLD_BOOT}\n"

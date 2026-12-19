@@ -66,6 +66,7 @@ class OsCompatibilityTests(unittest.TestCase):
                 patch.object(provision, "apt_candidate", side_effect=lambda p: version if p == "docker-ce" else "1"), \
                 patch.object(provision, "installed", return_value=True), \
                 patch.object(provision.shutil, "which", return_value=None), \
+                patch.object(provision.Path, "exists", return_value=False), \
                 patch.object(provision, "docker_packages", return_value=["docker-ce"]) as choose, \
                 patch.object(provision, "command", side_effect=lambda *a, **k: (
                     "arm64" if a[0] == "dpkg" else ""
