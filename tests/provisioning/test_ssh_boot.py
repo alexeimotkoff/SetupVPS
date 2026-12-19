@@ -152,7 +152,7 @@ class SshBootPolicyTests(unittest.TestCase):
         provision.reboot_system("before", confirm=False)
 
         self.assertIn(("/usr/sbin/sshd", "-T"), self.commands)
-        self.assertIn(("systemctl", "--no-block", "reboot"), self.commands)
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
         for cmd in self.commands:
             self.assertFalse(cmd[0] == "systemctl" and {"start", "stop", "restart"}.intersection(cmd), cmd)
 
@@ -162,7 +162,7 @@ class SshBootPolicyTests(unittest.TestCase):
         self.properties["ssh.socket"]["UnitFileState"] = "disabled"
         self.boot = {"ssh.service"}
         provision.reboot_system("before", confirm=False)
-        self.assertIn(("systemctl", "--no-block", "reboot"), self.commands)
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
 
     def test_resumed_old_journal_snapshots_policy_files_before_repair_and_restores_on_lost_ack(self):
         before_main, before_binds = self.main.read_bytes(), self.binds.read_bytes()
@@ -309,12 +309,23 @@ class SshRebootTests(unittest.TestCase):
             Path("config"), "key", None, self.log, None, expect_new_boot=expect_new_boot, resume=True,
         )
 
+    def test_no_consent_or_dismissed_prompt_always_defers(self):
+        for choice in (None, "defer", lambda _: None):
+            self.args.reboot = choice
+            self.session.stdin.reset_mock()
+            self.assertIsNone(self.provision([{"reboot": OLD_BOOT}, {"deferred": True}], 0))
+            self.session.stdin.write.assert_any_call(b"STATE SAVED\\n")
+            self.session.stdin.write.assert_any_call(b"DEFER\\n")
+            self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
+            self.assertNotIn("os_update_boot", self.state)
+
     def test_announced_reboot_is_pending_until_a_different_boot_is_confirmed(self):
+        self.args.reboot = "now"
         for code in (0, 255, 4294967295):
             with self.subTest(code=code):
                 self.session.stdin.reset_mock()
                 self.assertEqual(self.provision([{"reboot": OLD_BOOT}], code), OLD_BOOT)
-                self.session.stdin.write.assert_any_call(b"REBOOT OK\n")
+                self.session.stdin.write.assert_any_call(b"REBOOT NOW\n")
                 self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
                 self.assertNotIn("os_update_boot", self.state)
 
@@ -347,7 +358,7 @@ class SshRebootTests(unittest.TestCase):
             profiles.save_state.side_effect = lambda path, state: saved.append(json.loads(json.dumps(state)))
 
             def lose_ack(data):
-                if data == b"REBOOT OK\n":
+                if data == b"STATE SAVED\n":
                     self.assertEqual(saved[-1]["os_reboot_from"], OLD_BOOT)
                     raise BrokenPipeError
 
