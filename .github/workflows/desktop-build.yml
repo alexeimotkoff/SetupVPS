@@ -127,6 +127,9 @@ jobs:
         run: |
           $result = Start-Process -Wait -PassThru -FilePath 'dist\SetupVPS.exe' -ArgumentList '--self-test'
           exit $result.ExitCode
+      - name: Check packaged Windows controls with UI Automation
+        shell: powershell
+        run: .\tests\integration\windows_desktop.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: SetupVPS-Windows-x64

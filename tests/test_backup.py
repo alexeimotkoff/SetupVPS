@@ -22,6 +22,40 @@ if AVAILABLE:
     from setupvps.desktop import archive as backup
 
 
+class AtomicWriteTests(unittest.TestCase):
+    def test_denied_creation_fails_once_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profile.setupvps"
+            path.write_bytes(b"previous")
+            # Keep this test bounded even with the old Windows mkstemp retry loop.
+            with patch.object(tempfile, "TMP_MAX", 3), patch(
+                "os.open", side_effect=PermissionError(errno.EACCES, "denied")
+            ) as create:
+                with self.assertRaises(PermissionError):
+                    profiles.atomic(path, b"replacement")
+                create.assert_called_once()
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual(path.read_bytes(), b"previous")
+            profiles.atomic(path, b"replacement")
+            self.assertEqual(path.read_bytes(), b"replacement")
+
+    def test_staging_collision_keeps_the_other_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ключ"
+            other = path.with_name(".ключ-occupied")
+            other.write_bytes(b"other")
+            with patch("secrets.token_urlsafe", return_value="occupied"):
+                with self.assertRaises(FileExistsError):
+                    profiles.atomic(path, b"blocked")
+            self.assertFalse(path.exists())
+            with patch("secrets.token_urlsafe", side_effect=["occupied", "available"]) as suffix:
+                profiles.atomic(path, b"new\r\n\x1a\x00")
+            self.assertEqual(suffix.call_count, 2)
+            self.assertEqual(other.read_bytes(), b"other")
+            self.assertEqual(path.read_bytes(), b"new\r\n\x1a\x00")
+            self.assertEqual(set(path.parent.iterdir()), {path, other})
+
+
 class ProfileCase(unittest.TestCase):
     def setUp(self, *, system_store=False):
         if not system_store:

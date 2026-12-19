@@ -58,9 +58,7 @@ def live_versions(stack, version, expected):
     container = stack.inspect("3xui")["id"]
     check(ports.command(["docker", "inspect", "-f", "{{.Image}}", container]) == expected
           and image_id(spec.IMAGE) == expected, "image")
-    check(stack.panel_version() == version and stack.compose(
-        "exec", "-T", "3xui", "sh", "-ec", "/app/bin/xray-linux-* version").split()[1] == spec.XRAY_VERSION,
-        "version")
+    check(gen.container_versions(container) == (version, spec.XRAY_VERSION), "version")
 
 
 def stage_release(folder):

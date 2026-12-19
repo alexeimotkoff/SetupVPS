@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -28,6 +27,15 @@ MTG = {
                "9a296cb8785f7a36d18b2537e7133757f09422dc033a5c42ea35d1b6b37e05af"),
     "3.12.0": ("1.17.0", "583eeb93790e60c6b8472aabce7256a2f24d944e7a774bb023eab123bb4b8c1d",
                "1f5d62e78a421dd38339e985667500144b056dd938c3101409d05db5ab4f42e3"),
+}
+
+# The latest tag can be published before either routing file is available.
+# Pin both files to the same complete release for new builds and recovery.
+RULES_PROJECT = "runetfreedom/russia-v2ray-rules-dat/releases"
+RULES_RELEASE = RULES_PROJECT + "/download/202612180054"
+RULES_SHA256 = {
+    "geoip": "3684766ecd83b36feec0ec31726c96fa9187ed7170e94c5859d561b35b485487",
+    "geosite": "70d6f8a30b8f73307b799c0380c46c6faa077bd9d7260d3986239b352f845b5b",
 }
 
 
@@ -114,6 +122,10 @@ class Application:
     def preflight_sources(self):
         self.host.preflight_build_resources(self.snapshotter)
         self.host.preflight_external_sources(self.arch)
+        for name in RULES_SHA256:
+            url = f"https://github.com/{RULES_RELEASE}/{name}.dat"
+            self.host.fetch_bytes(Request(url, headers={"Range": "bytes=0-0"}), 1, 30,
+                                  self.host.tr(f"Проверка загрузки {name}_RU.dat", f"Checking {name}_RU.dat availability"))
         if self.request.get("recovery"):
             release = MTG[self.host.VERSION][0]
             url = (f"https://github.com/mhsanaei/mtg-multi/releases/download/v{release}/"
@@ -389,14 +401,32 @@ class Stack:
         pinned = (
             f'RUN case "$TARGETARCH" in amd64) MTG_SHA={amd} ;; arm64) MTG_SHA={arm} ;; *) exit 1 ;; esac && '
             f"export MTG_SHA && sed -i -e 's/^MTG_MULTI_VER=.*/MTG_MULTI_VER=v{release}/' "
+            # Silent curl hides transient errors from the single BuildKit retry.
+            "-e 's/^curl -s/curl -sS/' "
+            f"-e 's|{RULES_PROJECT}/latest/download/|{RULES_RELEASE}/|g' "
             """-e 's/^tar -xzf /echo "$MTG_SHA  $MTG_PKG.tar.gz" | sha256sum -c -; tar -xzf /' DockerInit.sh && """
         ).encode()
-        upstream = upstream.replace(init, pinned + init[4:])
+        checks = "".join(f" && echo '{digest}  build/bin/{name}_RU.dat' | sha256sum -c -"
+                         for name, digest in RULES_SHA256.items())
+        upstream = upstream.replace(init, pinned + init[4:] + checks.encode())
         # BuildKit owns the retry budget for all stages; reuse npm's verified cache on its second build.
         install = b"\nRUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline --fetch-retries=0\n"
         return upstream.replace(npm, install).replace(go, b"RUN GODEBUG=http2client=0 go build -v ")
 
-    def stalled_build_layer(self, output, idle_seconds, tail=None):
+    def stalled_build_layer(self, output, idle_seconds, failures=None):
+        def report(raw):
+            line = raw.decode("utf8", errors="replace").rstrip("\r")
+            print(line, file=sys.stderr, flush=True)
+            # BuildKit interleaves unrelated layers. Remember only the error
+            # categories for this attempt, even when the final summary is long.
+            if failures is not None:
+                if (re.search(self.INVALID_TRANSFER, line, re.I) or "sha256sum: WARNING:" in line
+                        or "curl: (60)" in line):
+                    failures.add("invalid")
+                elif re.search(self.TRANSIENT_TRANSFER, line, re.I):
+                    failures.add("transient")
+            return line
+
         # Only complete lines update a transfer. Reading chunks keeps a partial line from blocking the timer.
         progress = re.compile(r"^(#\d+ sha256:[0-9a-f]{64})\s+([\d.]+[a-zA-Z]+) / ([\d.]+[a-zA-Z]+) (\d+(?:\.\d+)?)s\b")
         layers = {}
@@ -426,18 +456,12 @@ class Stack:
                 chunk = output.buffer.read1(65536)
                 if not chunk:
                     if partial_line:
-                        line = partial_line.decode("utf8", errors="replace")
-                        print(line, file=sys.stderr, flush=True)
-                        if tail is not None:
-                            tail.append(line[-1600:])
+                        report(partial_line)
                     return None
                 lines = (partial_line + chunk).split(b"\n")
                 partial_line = lines.pop()
                 for raw in lines:
-                    line = raw.decode("utf8", errors="replace").rstrip("\r")
-                    print(line, file=sys.stderr, flush=True)
-                    if tail is not None:
-                        tail.append(line[-1600:])
+                    line = report(raw)
                     now = time.monotonic()
                     # Give quiet compilation and layer exports more time than registry transfers.
                     output_deadline = now + self.BUILD_OUTPUT_TIMEOUT
@@ -478,12 +502,12 @@ class Stack:
     def build_panel_image(self, *, no_cache):
         args = (*self.compose_project(self.COMPOSE_CLI, self.PROJECT, "3x-ui"), "build", *(["--no-cache"] if no_cache else []), "3xui")
         for idle_seconds in (180, 600):
-            tail = deque(maxlen=40)
+            failures = set()
             with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace", start_new_session=True,
                                   env=dict(os.environ, BUILDKIT_PROGRESS="plain")) as process:
                 try:
-                    reason = self.stalled_build_layer(process.stdout, idle_seconds, tail)
+                    reason = self.stalled_build_layer(process.stdout, idle_seconds, failures)
                     if reason is None:
                         try:
                             code = process.wait(timeout=idle_seconds)
@@ -498,7 +522,7 @@ class Stack:
                 if reason is None:
                     if not code:
                         return
-                    if not self.transient_transfer("\n".join(tail)):
+                    if failures != {"transient"}:
                         raise RuntimeError(self.tr(
                             "Docker Compose не собрал 3x-ui (код {code})",
                             "Docker Compose could not build 3x-ui (exit code {code})",
@@ -509,6 +533,11 @@ class Stack:
                     ).format(code=code)
                 else:
                     self.stop_image_build(process)
+                    if "invalid" in failures:
+                        raise RuntimeError(self.tr(
+                            "Сборка Docker остановлена без повтора. Проверьте журнал. {reason}.",
+                            "Docker build stopped after a non-retryable error. {reason}.",
+                        ).format(reason=reason))
             if idle_seconds == 180:
                 self.wait_download_retry(reason)
         raise RuntimeError(self.tr(

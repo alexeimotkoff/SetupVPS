@@ -22,7 +22,8 @@ from .install import InstallRequest, KeyUnlockRequired
 from . import send_windows_notification
 from .forms import (
     AddApplicationsDialog, ClientDialog, FormDialog, InstallForm, LinksDialog, PortDialog, TrojanDialog, button,
-    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, inbound_title, label, line, panel_access_title, password_title,
+    PanelAccessDialog, PasswordDialog, endpoint_hint, fields, fit_window, inbound_title, label, line, panel_access_title,
+    password_title,
 )
 from . import health
 from .widgets import IconButton, InstallProgress, ProfileBusyOverlay, profile_heading
@@ -164,11 +165,16 @@ def table(headers):
     return widget
 
 
+def selected_row(widget):
+    # Accessibility tools can select a row without moving the keyboard focus.
+    rows = widget.selectionModel().selectedRows()
+    return rows[0].row() if len(rows) == 1 else -1
+
+
 def selected_record(widget):
-    row = widget.currentRow()
-    if row >= 0 and widget.item(row, 0) is not None:
-        return widget.item(row, 0).data(Qt.ItemDataRole.UserRole)
-    return None
+    row = selected_row(widget)
+    item = widget.item(row, 0) if row >= 0 else None
+    return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
 
 
 def client_identity(client):
@@ -240,6 +246,21 @@ def fill_table(widget, rows, identity):
 
 
 class ProfileList(QListWidget):
+    def __init__(self):
+        super().__init__()
+        self.itemSelectionChanged.connect(self.follow_selection)
+
+    def follow_selection(self):
+        # UI Automation can select a row without moving the current index.
+        # Use the normal currentItemChanged path, including health cancellation.
+        if not self.isEnabled():
+            with QSignalBlocker(self):
+                self.setCurrentRow(self.currentRow())
+            return
+        selected = self.selectedItems()
+        if len(selected) == 1 and selected[0] is not self.currentItem():
+            self.setCurrentItem(selected[0])
+
     def mousePressEvent(self, event):
         # Selecting a connected row would start a refresh before its context menu opens.
         if event.button() == Qt.MouseButton.RightButton:
@@ -304,10 +325,15 @@ class ProfilePage(QWidget):
             check = button(health.title(), "serverHealth", owner.show_health)
             self.header_buttons.append(check)
             actions = fields()
-            actions.setHorizontalSpacing(6)
+            # QFormLayout can omit its column gap when deciding to wrap a
+            # fixed-size button. Count the gap as part of the field instead.
+            actions.setHorizontalSpacing(0)
             actions.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            actions.addRow(export, check)
+            health_row = QHBoxLayout()
+            health_row.addSpacing(6)
+            health_row.addWidget(check)
+            actions.addRow(export, health_row)
             inspect = None
             if self.has_panel:
                 from .recovery import RecoveryDialog, title
@@ -630,7 +656,7 @@ class ProfilePage(QWidget):
                 page.show_snapshot(data, updated_at=self.updated_at)
                 for before, after in ((self.inbounds, page.inbounds), (self.clients, page.clients),
                                       (self.ports, page.ports)):
-                    after.setCurrentCell(before.currentRow(), before.currentColumn())
+                    after.setCurrentCell(selected_row(before), before.currentColumn())
             if self.refresh.property("refreshRequired"):
                 page.require_refresh()
         return page
@@ -676,14 +702,12 @@ class ProfilePage(QWidget):
     def update_actions(self):
         loaded = self.connected and self.snapshot is not None and not self.owner.busy
         self.trojan.setEnabled(loaded)
-        self.remove_inbound.setEnabled(loaded and self.inbounds.selectionModel().hasSelection()
-                                       and inbound_identity(selected_record(self.inbounds)) is not None)
+        self.remove_inbound.setEnabled(loaded and inbound_identity(selected_record(self.inbounds)) is not None)
         self.open_port.setEnabled(loaded)
         self.close_port.setEnabled(loaded and selected_record(self.ports) is not None)
         self.add.setEnabled(loaded and bool(self.available_inbounds()))
         client = selected_record(self.clients)
-        self.remove_client.setEnabled(loaded and self.clients.selectionModel().hasSelection()
-                                      and type((client or {}).get("id")) is int)
+        self.remove_client.setEnabled(loaded and type((client or {}).get("id")) is int)
         self.links.setEnabled(loaded and bool(client))
         self.attach.setEnabled(loaded and bool(client) and bool(self.available_inbounds(client)))
 
@@ -839,6 +863,11 @@ class MainWindow(QMainWindow):
         self.connection_timer.setInterval(1500)
         self.connection_timer.timeout.connect(self.check_connection)
         self.connection_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.isMaximized() and not self.isFullScreen():
+            fit_window(self)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1264,17 +1293,7 @@ class MainWindow(QMainWindow):
     def ask_unlock(self, state, title, work, success, failure, report_result=None):
         alias = state["alias"]
         installation = state.get("installation")
-        form = FormDialog(self, tr("Разблокировать SSH-ключ", "Unlock SSH key"))
-        form.body.addWidget(label(tr(
-            "Введите кодовую фразу ключа профиля {alias}.",
-            "Enter the SSH key passphrase for profile {alias}."
-        ).format(alias=alias)))
-        phrase = line(secret=True)
-        phrase.setAccessibleName(tr("Кодовая фраза SSH-ключа", "SSH key passphrase"))
-        form.body.addWidget(phrase)
-        form.add_buttons(tr("Разблокировать", "Unlock"))
-        form.submit.setEnabled(False)
-        phrase.textChanged.connect(lambda value: form.submit.setEnabled(bool(value)))
+        form, phrase = FormDialog.unlock(self, alias)
         self.notice(tr(
             "Для подключения требуется кодовая фраза SSH-ключа.",
             "An SSH key passphrase is required to connect."

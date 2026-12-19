@@ -51,6 +51,8 @@ class RecoveryPlanTests(unittest.TestCase):
                 services = host.ProvisionHost(panel, version)
                 generated = services.panel_dockerfile(recipe).decode()
                 self.assertIn("MTG_MULTI_VER=v" + tag, generated)
+                # DockerInit uses curl -sfL. Keep errors visible to the build retry classifier.
+                self.assertIn("s/^curl -s/curl -sS/", generated)
                 self.assertIn("sha256sum -c -", generated)
                 for arch in ("amd64", "arm64"):
                     with patch.object(services, "fetch_bytes", return_value=b"x") as fetch, \
@@ -63,3 +65,26 @@ class RecoveryPlanTests(unittest.TestCase):
                                          f"https://github.com/mhsanaei/mtg-multi/releases/download/v{tag}/"
                                          f"mtg-multi-{tag}-linux-{arch}.tar.gz")
                         self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=0-0")
+
+    def test_routing_files_are_probed_and_verified_from_one_complete_release(self):
+        recipe = (b'FROM node\nRUN npm ci\nRUN go build -o build/x-ui main.go\n'
+                  b'RUN ./DockerInit.sh "$TARGETARCH" "$TARGETVARIANT"\n')
+        project = "runetfreedom/russia-v2ray-rules-dat/releases"
+        for version in ("3.11.0", "3.12.0"):
+            services = host.ProvisionHost(panel, version)
+            with self.subTest(version=version), patch.object(services, "preflight_build_resources"), \
+                    patch.object(services, "preflight_external_sources"), patch.object(services, "fetch_bytes") as fetch:
+                app = panel.Application(services, {"state": {}}, "debian", "bookworm", "amd64")
+                app.preflight_sources()
+                requests = [call.args[0] for call in fetch.call_args_list]
+                self.assertEqual(len(requests), 2)
+                base = requests[0].full_url.rsplit("/", 1)[0]
+                self.assertRegex(base, rf"^https://github[.]com/{project}/download/[0-9]+$")
+                self.assertEqual([r.full_url for r in requests], [base + "/" + f for f in ("geoip.dat", "geosite.dat")])
+                self.assertTrue(all(r.get_header("Range") == "bytes=0-0" for r in requests))
+                generated = services.panel_dockerfile(recipe).decode()
+                self.assertIn(f"{project}/latest/download/|{base.removeprefix('https://github.com/')}/", generated)
+                checks = generated.split('./DockerInit.sh "$TARGETARCH" "$TARGETVARIANT"', 1)[1]
+                for name in ("geoip", "geosite"):
+                    self.assertRegex(checks, rf"[0-9a-f]{{64}}  build/bin/{name}_RU[.]dat")
+                self.assertIn("sha256sum -c -", checks)

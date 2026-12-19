@@ -526,6 +526,28 @@ class _Session:
                     cleanup.callback(_close_tunnel, proc, close_pipes=role != "update")
 
 
+def _check_profile_fields(state):
+    """Validate the nested values used by the card, its menu and resume dialogs."""
+    desktop = state.get("desktop", {})
+    ports = state.get("ports", {})
+    settings = state.get("app_settings", {})
+    if not all(isinstance(item, dict) for item in (desktop, ports, settings, state.get("app_status", {}))):
+        raise ValueError
+    if not all(isinstance(options, dict) for options in settings.values()):
+        raise ValueError
+    applications.planned_apps(state)
+    if state.get("verified") and not ports.get("ssh"):
+        raise ValueError
+    for port in (*ports.values(), desktop.get("initial_port", 22), desktop.get("vpn_port"),
+                 state.get("vpn_port"), settings.get(applications.PANEL_APP, {}).get("vpn_port")):
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError
+    if "server_recovery" in state:
+        recovery = state["server_recovery"]
+        if not isinstance(recovery, dict) or not all(isinstance(recovery.get(k), str) for k in ("digest", "archive")):
+            raise ValueError
+
+
 class DesktopBackend:
     def __init__(self, sshdir=None):
         self.sshdir = Path(sshdir) if sshdir is not None else Path.home() / ".ssh"
@@ -563,6 +585,7 @@ class DesktopBackend:
                 state = self.profile(path.stem)
                 if not isinstance(state.get("host"), str):
                     raise ValueError
+                _check_profile_fields(state)
                 host = profiles.normalize_ip(state["host"])
                 description = profiles.normalize_description(state.get("description", ""))
                 rows.append({"alias": path.stem, "host": host, "verified": state.get("verified") is True,

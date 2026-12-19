@@ -14,6 +14,43 @@ from tests.management import test_server_data as fixtures
 
 
 class Contract(unittest.TestCase):
+    def test_required_versions_use_the_inspected_container_when_the_optional_probe_times_out(self):
+        image, container = "sha256:" + "a" * 64, "b" * 64
+        stack = ports.Stack.__new__(ports.Stack)
+        stack.inspect = lambda service: {"id": container}
+
+        def delayed(*args, **kwargs):
+            if kwargs.get("timeout") == 3:
+                raise subprocess.TimeoutExpired("docker compose", 3)
+            self.fail("expected version reads on the inspected container")
+
+        stack.compose = delayed
+        self.assertIsNone(stack.panel_version())
+        for version in (upgrade.OLD, upgrade.NEW):
+            core = upgrade.release(version).XRAY_VERSION
+            with self.subTest(version=version), patch.object(
+                ports, "command", side_effect=[image, image, version, "Xray " + core]
+            ) as command:
+                upgrade.live_versions(stack, version, image)
+                self.assertEqual(command.call_args_list[2].args[0], ["docker", "exec", container, "/app/x-ui", "-v"])
+                self.assertEqual(command.call_args_list[3].args[0][:3], ["docker", "exec", container])
+
+    def test_mandatory_versions_reject_mismatch_and_incomplete_output(self):
+        image = "sha256:" + "a" * 64
+        stack = SimpleNamespace(inspect=lambda service: {"id": "b" * 64})
+        for seen, panel, core, reason in (
+            ("other", upgrade.NEW, "Xray " + provision.XRAY_VERSION, "image"),
+            (image, upgrade.OLD, "Xray " + provision.XRAY_VERSION, "version"),
+            (image, upgrade.NEW, "Xray " + provision_3xui.PREVIOUS_XRAY, "version"),
+            (image, upgrade.NEW, "Xray", "version"),
+        ):
+            stack.panel_version = lambda value=panel: value
+            stack.compose = lambda *args, value=core: value
+            with self.subTest(image=seen, panel=panel, core=core), patch.object(
+                ports, "command", side_effect=[seen, image, panel, core]
+            ), self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                upgrade.live_versions(stack, upgrade.NEW, image)
+
     def test_isolated_bundled_payload_loads_all_dependencies(self):
         source = client.script().split(b"sys.modules['upgrade'].serve(")[0]
         subprocess.run([sys.executable, "-IuB", "-c", "import sys; exec(sys.stdin.buffer.read())"],

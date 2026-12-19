@@ -106,6 +106,64 @@ class RotationTests(ProfileCase):
         restore.restore_profile(target, self.archive, self.password, preview.digest)
         self.assertEqual(profiles.read_state(target / "vps-setup/demo.state")["key"], self.selected["key"])
 
+    def test_restore_after_rotation_with_a_retained_key_on_the_same_pc(self):
+        # The previous login is also authorized separately. It must remain usable.
+        if os.name != "nt":
+            self.key.parent.chmod(0o700)
+        self.authorized += self.state["key"].encode() + b" another authorization\n"
+        old = self.key.read_bytes(), self.pub.read_bytes()
+        with self.fixture():
+            self.assertEqual(self.apply(), "kept")
+        self.selected = self.backend.profile("demo")
+        self.export(include=["key_passphrase"])
+        self.assertNotIn("key_slot", self.opened()["profile"])
+        current, _ = self.backend._identity(self.selected)
+
+        def preview():
+            return restore.preview(self.ssh, self.archive, self.password)
+
+        for cycle in range(2):
+            removed = self.backend.delete_profile(self.selected, lambda _: None)
+            self.assertFalse(current.exists())
+            checked = preview()
+            self.assertFalse(checked.conflict)
+            unexpected = self.key.parent / "unrelated"
+            unexpected.write_bytes(b"untouched")
+            self.assertTrue(preview().conflict)
+            with self.assertRaises(archive.BackupError):
+                restore.restore_profile(self.ssh, self.archive, self.password, checked.digest)
+            self.assertEqual(unexpected.read_bytes(), b"untouched")
+            unexpected.unlink()
+            archived = removed / "ssh" / (current.name + ".pub")
+            saved = archived.read_bytes()
+            archived.write_bytes(old[1])
+            self.assertTrue(preview().conflict)
+            archived.write_bytes(saved)
+            if cycle == 0:
+                # The completed rollback can already have moved when final publication fails.
+                publish = rotation.openssh.publish_new_key_file
+
+                def interrupt(staged, destination):
+                    if destination == self.statefile:
+                        raise PermissionError
+                    publish(staged, destination)
+
+                with patch.object(rotation.openssh, "publish_new_key_file", interrupt), \
+                        self.assertRaises(archive.BackupError):
+                    restore.restore_profile(self.ssh, self.archive, self.password, checked.digest)
+                self.assertFalse(self.statefile.exists())
+                self.assertFalse(current.exists())
+                self.pub.write_bytes(old[1].rstrip() + b" changed\n")
+                self.assertTrue(preview().conflict)
+                self.pub.write_bytes(old[1])
+                self.assertFalse(preview().conflict)
+            restore.restore_profile(self.ssh, self.archive, self.password, checked.digest)
+            self.assertEqual(self.backend.profile("demo"), self.selected)
+            self.assertEqual((self.key.read_bytes(), self.pub.read_bytes()), old)
+            self.assertIn(current.name.encode(), self.config.read_bytes())
+            self.assertIn(self.other, self.config.read_bytes())
+            self.export(include=["key_passphrase"])
+
     def test_wrong_phrase_and_failed_proof_or_save_keep_original(self):
         before = self.statefile.read_bytes()
         with self.fixture() as proof:
