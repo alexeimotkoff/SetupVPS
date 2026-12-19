@@ -151,6 +151,19 @@ class ServerArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 gen.components(request)
 
+    def test_failed_speedtest_rechecked_after_successful_cli_retry(self):
+        root = self.path.parent
+        request = dict(installation=ID, username="operator", roles={"ssh": 22001}, apps={"speedtest": "verified"})
+        for key in ("installation", "username"):
+            (root / key).write_text(request[key])
+        (root / "ports.json").write_bytes(records.encode(request["roles"]))
+        (root / "applications.json").write_text('{"apps":["speedtest"],"app_status":{"speedtest":"failed"}}')
+        with patch.object(gen, "DATA", root), patch.object(ports, "command", return_value="installed 1.2.0.84-1"):
+            self.assertEqual(gen.unpack(gen.export(request))[0]["versions"]["speedtest"], "1.2.0.84-1")
+            with patch.object(gen, "speedtest_version", side_effect=ValueError("version")), \
+                    self.assertRaisesRegex(ValueError, "version"):
+                gen.export(request)
+
     def test_ssh_and_speedtest_metadata_only(self):
         for apps, versions in (({}, {}), ({"speedtest": "verified"}, {"speedtest": "1.2.0"}),
                                ({"speedtest": "failed"}, {})):

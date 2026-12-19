@@ -56,6 +56,7 @@ class SecureInstallTests(unittest.TestCase):
                 "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 42 (apt-get)"
             )
             with contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    patch.object(provision, "DATA", Path(directory)), \
                     patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
                     patch.object(provision, "boot_id", return_value="fixture-boot"), \
                     patch.object(provision, "command", side_effect=[locked, 0, 0, 0]) as command, \
@@ -83,7 +84,8 @@ class SecureInstallTests(unittest.TestCase):
     def test_failed_upgrade_can_resume_from_the_same_installation(self):
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "updated"
-            with patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
+            with patch.object(provision, "DATA", Path(directory)), \
+                    patch.object(provision, "SYSTEM_UPDATE_RECORD", record), \
                     patch.object(provision, "boot_id", return_value="fixture-boot"), \
                     patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
                     patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \

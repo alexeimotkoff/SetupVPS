@@ -2691,6 +2691,16 @@ def protect_package_firewall():
         command("systemctl", "daemon-reload")
 
 
+def retry_speedtest(arch, *, locked=False):
+    # Configured CLI updates run outside the application installer and its journal.
+    path = DATA / "applications.json"
+    if Speedtest(arch).install(locked=locked) == "verified" and path.is_file():
+        record = json.loads(path.read_bytes())
+        if record["app_status"].get("speedtest") == "failed":
+            record["app_status"]["speedtest"] = "verified"
+            atomic(path, json.dumps(record))
+
+
 def prepare_system(installation, arch, *, speedtest=True):
     """Return the boot that must end, or None after a verified reboot."""
     current = boot_id()
@@ -2709,7 +2719,7 @@ def prepare_system(installation, arch, *, speedtest=True):
             ))
         before = str(uuid.UUID(record[1]))
         if speedtest:
-            Speedtest(arch).install()
+            retry_speedtest(arch)
         if before != current:
             event(system_ready=current)
             return None
@@ -2732,7 +2742,7 @@ def prepare_system(installation, arch, *, speedtest=True):
             *OS_UPGRADE,
         )
         if speedtest:
-            Speedtest(arch).install(locked=True)
+            retry_speedtest(arch, locked=True)
     atomic(SYSTEM_UPDATE_RECORD, f"{installation}\n{current}\n", 0o644)
     if ACTIVE_GUARD.get():
         (DATA / "pending-os-update").unlink(missing_ok=True)
@@ -4042,6 +4052,10 @@ def application_plan(req, platform, *, adding=False):
                 raise ValueError(tr("Некорректные порты установки.", "Invalid installation ports."))
         record = {"apps": list(saved), "app_status": dict.fromkeys(saved, "installed")}
     if adding:
+        # A completed CLI setup can drop an unsuccessful optional install locally.
+        if registry.SPEEDTEST_APP not in planned and record["app_status"].get(registry.SPEEDTEST_APP) == "failed":
+            del record["app_status"][registry.SPEEDTEST_APP]
+            saved = tuple(record["app_status"])
         expected = registry.parse_app_ids([*saved, *selected])
         if not set(expected) <= set(planned):
             raise ValueError(tr("План приложений не совпадает с сохранённым на VPS.",

@@ -190,6 +190,11 @@ def plan(data, local):
         raise ValueError
     if any(status not in ("pending", "installed", "verified", "failed") for status in saved.values()):
         raise ValueError
+    # A configured CLI run can confirm an existing binary without reinstalling it.
+    # Let collect probe the file even if the original optional installation failed.
+    if (record.get("base_verified") is True and local.get("speedtest") == "verified"
+            and saved.get("speedtest") in (None, "failed")):
+        saved["speedtest"] = "verified"
     for name, status in local.items():
         saved[name] = saved.get(name, "unknown") if status == "verified" else status
     return saved

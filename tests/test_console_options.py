@@ -354,6 +354,7 @@ class OptionalSpeedtestTests(unittest.TestCase):
             record = Path(tmp) / "updated"
             record.write_text(f"fixture\n{boot}\n")
             with patch.object(provision, "SYSTEM_UPDATE_RECORD", record), patch.object(provision, "boot_id", return_value=boot), \
+                    patch.object(provision, "DATA", Path(tmp)), \
                     patch.object(provision, "installed", return_value=False), patch.object(provision, "event"), \
                     patch.object(provision, "apt_daily_session", side_effect=contextlib.nullcontext), \
                     patch.object(provision, "protect_package_firewall", side_effect=contextlib.nullcontext), \
