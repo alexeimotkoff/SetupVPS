@@ -183,6 +183,23 @@ def usable_public_key(path, stderr=None, *, desktop=None):
     return identity
 
 
+def restrict_windows_access(path, *, directory=False):
+    """Keep new private keys readable by Windows OpenSSH under inherited directory grants."""
+    if os.name != "nt":
+        return
+    system = Path(os.environ["SystemRoot"]) / "System32"
+
+    def run(exe, *args):
+        return subprocess.run([str(system / exe), *args], capture_output=True, check=True, timeout=15,
+                              creationflags=NO_WINDOW).stdout
+
+    match = re.search(rb"S-1-[0-9-]+", run("whoami.exe", "/user", "/fo", "csv", "/nh"))
+    if not match:
+        raise ValueError(tr("Не удалось определить владельца SSH-ключа.", "Cannot identify the SSH key owner."))
+    grant = "*" + match[0].decode() + (":(OI)(CI)F" if directory else ":F")
+    run("icacls.exe", str(path), "/inheritance:r", "/grant:r", grant)
+
+
 def publish_new_key_file(source, target):
     # Windows rename and POSIX link both fail if another process already owns target.
     if os.name == "nt":

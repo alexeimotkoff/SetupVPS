@@ -212,6 +212,7 @@ def rotate_admin(port, path, username, stream, reply):
         try:
             change_admin_password(session, username, current, password)
         except PanelRejected:
+            verify_login(port, path, username, current)
             return "declined"
         verify_login(port, path, username, password)
     elif pending != password:

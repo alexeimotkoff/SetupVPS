@@ -72,6 +72,44 @@ class RotationTests(ProfileCase):
         self.assertEqual(plan.resume, retry)
         return rotation.rotate(self.backend, selected, self.phrase, review=plan)
 
+    def test_global_identity_cannot_supply_the_managed_login(self):
+        self.config.write_bytes(self.config.read_bytes().replace(
+            self.other, b"Host *\n    IdentityFile ~/.ssh/independent\n"))
+        config = rotation.openssh.ssh_config
+        prove = rotation.prove
+
+        def verify(backend, state, phrase, *, alias=False):
+            if alias:
+                prove(backend, state, phrase, alias=True)
+
+        def probe(ssh, *_args, **_kwargs):
+            isolated = Path(ssh[ssh.index("-F") + 1])
+            identities = config("demo", isolated)["identityfile"]
+            self.assertEqual(len(identities), 1)
+            self.assertNotIn("independent", identities[0])
+            return "ssh"
+
+        with self.fixture() as proof, patch.object(rotation, "_probe_access", side_effect=probe) as checked, \
+                patch.object(rotation.openssh, "ssh_config", side_effect=lambda name, path=None: config(
+                    name, path or self.config)):
+            proof.side_effect = verify
+            self.assertEqual(self.apply(), "retired")
+            checked.assert_called_once()
+        self.assertIn(b"~/.ssh/independent", self.config.read_bytes())
+
+    def test_hash_in_referenced_path_keeps_both_authorizations(self):
+        link = self.root / "other#instance"
+        link.mkdir()
+        path = f"~/{link.name}/../{self.key.relative_to(self.root).as_posix()}"
+        self.config.write_bytes(self.config.read_bytes().replace(
+            self.other, f"Host second\n    IdentityFile {path} # don't delete\n".encode()))
+        with patch.object(Path, "home", return_value=self.root):
+            with self.assertRaises(archive.BackupError):
+                self.export()
+            with self.fixture():
+                self.assertEqual(self.apply(), "kept")
+        self.assertTrue(self.key.exists())
+
     def test_replay_each_checkpoint_and_verify_portable_profile(self):
         journal = profiles.rotation_path(self.store, "demo")
         atomic = profiles.atomic
@@ -214,7 +252,10 @@ class RotationTests(ProfileCase):
         raw = host.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
                                  serialization.NoEncryption())
         host_key = paramiko.Ed25519Key.from_private_key(io.StringIO(raw.decode()))
-        self.write_pair(True)
+        # Use the actual encrypted file published by rotation, including its Windows ACL.
+        with self.fixture():
+            self.assertEqual(self.apply(), "retired")
+        self.state = profiles.read_state(self.statefile)
         self.state["host"] = "127.0.0.1"
 
         class Peer(paramiko.ServerInterface):

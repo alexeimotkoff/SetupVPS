@@ -127,6 +127,11 @@ class HealthUiTests(DesktopUiCase):
             self.assertIn(title, dialog.windowTitle())
             self.assertRegex(dialog.when.text(), r"\d\d:\d\d:\d\d")
             self.assertTrue(dialog.message.isVisible())
+            dialog.display(dict(data, firewall="stopped", ingress="running"))
+            self.assertEqual(dialog.fields["firewall"].property("role"), "error")
+            self.assertNotEqual(dialog.fields["ingress"].property("role"), "error")
+            dialog.display(data)
+            self.assertNotIn("ingress", dialog.fields)
             for width in (750, 440):
                 dialog.resize(width, 420)
                 self.app.processEvents()

@@ -75,10 +75,15 @@ def stage(backend, state, current, phrase, remember, rest):
     return record
 
 
-def publish(path, raw):
+def publish(path, raw, *, private=False):
     profiles.plain_path(path)
     if not path.exists():
-        profiles.atomic(path, raw, publish=openssh.publish_new_key_file)
+        profiles.atomic(path, raw, publish=openssh.publish_new_key_file,
+                        before_publish=openssh.restrict_windows_access if private else None)
+    elif private:
+        require(archive.read_file(path, 16384) == raw and path.stat().st_nlink == 1)
+        openssh.restrict_windows_access(path)
+        return
     require(archive.read_file(path, 16384) == raw and path.stat().st_nlink == 1)
 
 
@@ -119,14 +124,26 @@ def prove(backend, state, phrase, *, alias=False):
         installer.verify_alias_config(name, state, applications.installed_apps(state))
         key, pin = backend._identity(state)
         effective = openssh.ssh_config(name)
-        require(effective.get("identityfile") == ["~/.ssh/" + key.relative_to(backend.sshdir).as_posix()])
+        identities = effective.get("identityfile", [])
+        require("~/.ssh/" + key.relative_to(backend.sshdir).as_posix() in identities)
         require(effective.get("identitiesonly") in (["yes"], ["true"]))
         options = ("BatchMode=yes", "ControlPath=none", "ControlMaster=no", "ForwardAgent=no",
                    "StrictHostKeyChecking=yes", "GlobalKnownHostsFile=none", "UpdateHostKeys=no",
                    "UserKnownHostsFile=" + profiles.ssh_file_value(pin), "HostKeyAlgorithms=ssh-ed25519",
                    "PreferredAuthentications=publickey", "ExitOnForwardFailure=yes", "ConnectTimeout=15")
         ssh = ["ssh", "-T", *profiles.ssh_options(options), name]
-        reply = _probe_access(ssh, None, state, None, alias=True)
+        if len(identities) == 1:
+            reply = _probe_access(ssh, None, state, None, alias=True)
+        else:
+            # Host * may add other identities. Prove the actual managed block in isolation.
+            raw = archive.read_file(backend.sshdir / "config", 4 * 1024 * 1024)
+            _, section = profiles.split_managed_block(raw, name, state)
+            with tempfile.TemporaryDirectory(dir=backend.store) as folder:
+                config = Path(folder) / "config"
+                profiles.atomic(config, section)
+                require(openssh.ssh_config(name, config).get("identityfile") ==
+                        ["~/.ssh/" + key.relative_to(backend.sshdir).as_posix()])
+                reply = _probe_access([ssh[0], "-F", str(config), *ssh[1:]], None, state, None, alias=True)
     else:
         with backend.fresh_login(state, phrase) as (ssh, env):
             reply = _probe_access(ssh, env, state, None)
@@ -158,7 +175,7 @@ def apply(backend, state, current, phrase, record, journal, path, config, raw, s
     if "layout" not in state:
         pins = archive._pins(backend._identity(state)[1], state)
         publish(pin, "".join(f"{host} {value}\n" for host, value in pins.items()).encode())
-    publish(key, record["private"].encode())
+    publish(key, record["private"].encode(), private=True)
     publish(key.with_suffix(".pub"), (record["new"] + "\n").encode())
     if not active:
         progress(tr("Добавление второго ключа…", "Adding a second key…"))

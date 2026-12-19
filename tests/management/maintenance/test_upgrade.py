@@ -218,6 +218,32 @@ class Checkpoints(unittest.TestCase):
         self.run_step("undo", plan)
         self.original()
 
+    def test_undo_keeps_current_administrator_and_path(self):
+        self.run_step("apply", self.run_step())
+        write = self.f.change_login()
+        self.assertEqual(self.run_step("undo", self.run_step())["phase"], "restored")
+        write.assert_called_once()
+        self.original()
+
+    def test_stopped_new_panel_offers_only_a_validated_rollback(self):
+        self.run_step("apply", self.run_step())
+        f = self.f
+        write = f.change_login()
+        f.started = False
+        (f.root / "applications.json").write_bytes(records.encode({"settings_digests": {"3x-ui": "a" * 64}}))
+        with patch.object(upgrade, "live_versions", side_effect=lambda stack, *_: stack.inspect("3xui")):
+            report = self.run_step()
+            self.assertEqual(report["phase"], "interrupted")
+            with self.assertRaises(RuntimeError):
+                self.run_step("keep", report)
+            with self.assertRaisesRegex(ValueError, "account"):
+                self.run_step("undo", report)
+            write.assert_not_called()
+            f.request["access"] = "a" * 64
+            self.assertEqual(self.run_step("undo", report)["phase"], "restored")
+            write.assert_called_once()
+        self.original()
+
     def test_stale_review_keep_noop_lock_and_identity(self):
         plan = self.run_step()
         with self.assertRaisesRegex(ValueError, "changed"):

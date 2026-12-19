@@ -110,8 +110,10 @@ def results(state, data, narrow, fields):
         if key in data:
             resources.append((key, path))
     group((0, 1), tr("Ресурсы", "Resources"), resources)
-    group((1, 0), tr("Службы", "Services"), [
-        ("ssh", "SSH"), ("firewall", tr("Файрвол UFW", "UFW firewall")), ("fail2ban", "Fail2ban")])
+    services = [("ssh", "SSH"), ("firewall", tr("Файрвол UFW", "UFW firewall")), ("fail2ban", "Fail2ban")]
+    if "ingress" in data:
+        services.append(("ingress", "setup-vps-ingress"))
+    group((1, 0), tr("Службы", "Services"), services)
     group((2, 0), tr("Операции", "Operations"), [
         ("reboot", tr("Перезагрузка", "Reboot")), ("access", tr("Доступ SSH", "SSH access")),
         ("applications", tr("Установка", "Installation")), ("management", tr("Управление", "Management"))])
@@ -201,7 +203,8 @@ class HealthDialog(FormDialog):
             self.check(automatic=True)
 
     def display(self, data, *, rebuild=False):
-        if rebuild or self.data is None or any((k in data) != (k in self.data) for k in DISKS[1:]):
+        optional = (*DISKS[1:], "ingress")
+        if rebuild or self.data is None or any((k in data) != (k in self.data) for k in optional):
             self.fields.clear()
             self.scroll.setWidget(results(self.state, data, self.narrow, self.fields))
         else:

@@ -8,6 +8,7 @@ import shutil
 import stat
 import time
 import uuid
+from pathlib import Path
 
 if __package__:
     from .. import ingress, panel_api, vps_ports as ports
@@ -242,6 +243,23 @@ def docker_version():
     return version if re.fullmatch(r"[a-zA-Z0-9.+~:_-]{1,80}", version) else "unknown"
 
 
+def speedtest_version():
+    # A supported manual installation has no dpkg record.
+    try:
+        package = ports.command(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "speedtest"])
+    except RuntimeError:
+        package = ""
+    if package.startswith("installed "):
+        return package.split(" ", 1)[1]
+    binary = next((name for name in ("/usr/bin/speedtest", "/usr/local/bin/speedtest")
+                   if Path(name).is_file()), None)
+    check(binary, "version")
+    output = ports.command([binary, "--version"], timeout=5)
+    match = re.match(r"^Speedtest by Ookla ([0-9]+(?:[.][0-9]+)+)(?: |$)", output.split("\n", 1)[0])
+    check(match, "version")
+    return match[1]
+
+
 def components(request):
     check(not any((DATA / path).exists() for path in ("access-rollback/pending.json", "initial-publication",
               "trojan-routes-transaction.json", ports.JOURNAL, ACTIVE)) and
@@ -251,10 +269,17 @@ def components(request):
     plan = records.decode((DATA / "applications.json").read_bytes())
     apps = plan["app_status"]
     roles = records.decode((DATA / "ports.json").read_bytes())
-    check(set(plan["apps"]) == apps.keys() and apps == request["apps"] and roles == request["roles"], "changed")
+    check(set(plan["apps"]) == apps.keys() and roles == request["roles"], "changed")
+    # Older installers recorded Speedtest separately from the server application plan.
+    requested = request["apps"].get("speedtest")
+    if "speedtest" not in apps and requested in ("verified", "failed"):
+        apps["speedtest"] = requested
+    elif apps.get("speedtest") == "failed" and requested is None:
+        del apps["speedtest"]
+    check(apps == request["apps"], "changed")
     versions = {}
     if apps.get("speedtest") == "verified":
-        versions["speedtest"] = ports.command(["dpkg-query", "-W", "-f=${Version}", "speedtest"])
+        versions["speedtest"] = speedtest_version()
     if PANEL not in apps:
         if "docker" in apps:
             versions["docker"] = docker_version()

@@ -109,6 +109,34 @@ class ProfileCase(unittest.TestCase):
 
 @unittest.skipUnless(AVAILABLE, "Desktop encryption dependencies required")
 class ExportTests(ProfileCase):
+    def test_legacy_speedtest_plan_is_normalized_only_in_the_archive(self):
+        self.panel()
+        self.state["speedtest"] = True
+        for expected in ("verified", "failed"):
+            if expected == "failed":
+                self.state["speedtest_status"] = expected
+            self.save()
+            before = self.statefile.read_bytes()
+            self.export()
+            saved = self.opened()["profile"]
+            self.assertEqual(saved["apps"], ["3x-ui", "speedtest"])
+            self.assertEqual(saved["app_status"]["speedtest"], expected)
+            self.assertEqual(before, self.statefile.read_bytes())
+
+    @unittest.skipUnless(os.name == "nt", "Windows OpenSSH permissions")
+    def test_restored_key_is_readable_by_windows_openssh(self):
+        from setupvps import openssh
+        from setupvps.desktop import restore
+        self.save()
+        self.export()
+        target = self.root / "clean"
+        preview = restore.preview(target, self.archive, self.password)
+        restore.restore_profile(target, self.archive, self.password, preview.digest)
+        key = target / profiles.identity_relative("demo", self.state)
+        check = openssh.key_tool("ssh-keygen", "-y", "-P", "", "-f", str(key))
+        self.assertEqual(check.returncode, 0)
+        self.assertEqual(check.stdout.split()[:2], self.state["key"].encode().split())
+
     def test_application_plans_changes_and_pending_checkpoints_offline(self):
         with patch("socket.create_connection", side_effect=AssertionError), patch("subprocess.Popen", side_effect=AssertionError):
             for step in ("ssh", "speedtest", "both", "panel", "adding", "installing", "legacy", "changing"):

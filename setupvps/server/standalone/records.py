@@ -103,6 +103,49 @@ def validate(data):
     check(all(r["client_id"] in clients and r["inbound_id"] in inbounds for r in rows["client_inbounds"]))
 
 
+def current_login(container, username):
+    # Undo must still work when the new database has grown beyond the backup limit.
+    check(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username), "account")
+    password, path = decode(sql(container, "xui", f"""
+        SELECT json_build_array(
+            (SELECT password FROM public.users WHERE username = '{username}'),
+            (SELECT value FROM public.settings WHERE key = 'webBasePath'));
+    """, readonly=True))
+    check(isinstance(password, str) and password and isinstance(path, str) and path, "account")
+    return password, path
+
+
+def login_rows(data, username):
+    users = [row for row in data["rows"]["users"] if row["username"] == username]
+    paths = [row for row in data["rows"]["settings"] if row["key"] == "webBasePath"]
+    check(len(users) == len(paths) == 1, "account")
+    return users[0], paths[0]
+
+
+def write_login(container, database, username, password, path):
+    """Only update the inactive rollback database. Pass the stored value via COPY, never argv."""
+    check(re.fullmatch("svps_old_[a-f0-9]{32}", database))
+    payload = base64.b64encode(encode([username, password, path])).decode()
+    sql(container, database, f"""
+BEGIN;
+SET LOCAL lock_timeout='5s';
+CREATE TEMP TABLE transfer(payload text) ON COMMIT DROP;
+COPY transfer FROM STDIN;
+{payload}
+\\.
+DO $$
+DECLARE login json;
+BEGIN
+    SELECT convert_from(decode(payload, 'base64'), 'UTF8')::json INTO STRICT login FROM transfer;
+    UPDATE public.users SET password = login->>1 WHERE username = login->>0;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Missing administrator'; END IF;
+    UPDATE public.settings SET value = login->>2 WHERE key = 'webBasePath';
+    IF NOT FOUND THEN RAISE EXCEPTION 'Missing panel path'; END IF;
+END $$;
+COMMIT;
+""")
+
+
 def adapt(data, target, username):
     """Preserve the target's private endpoint, login and local panel identity."""
     check(data["schema"] == target["schema"], "schema")

@@ -169,6 +169,21 @@ class SshBootPolicyTests(unittest.TestCase):
             consent.assert_not_called()
         self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
 
+    def test_unhealthy_container_during_prompt_stops_reboot(self):
+        (self.root / "ports.json").write_text(json.dumps(self.ports))
+        guard = provision.WorkloadGuard({"state": {"apps": []}})
+        guard.baseline = {"service": dict(status="running", health="healthy")}
+        after = {"service": dict(status="running", health="unhealthy")}
+        token = provision.ACTIVE_GUARD.set(guard)
+        self.addCleanup(provision.ACTIVE_GUARD.reset, token)
+        with patch.object(provision, "validate_ssh_boot"), patch.object(provision, "boot_id", return_value="before"), \
+                patch.object(provision, "reboot_consent", return_value=True) as consent, \
+                patch.object(provision, "workload_snapshot", side_effect=[guard.baseline, after]):
+            with self.assertRaisesRegex(RuntimeError, "health"):
+                provision.reboot_system("before")
+        consent.assert_called_once()
+        self.assertNotIn(("systemctl", "--no-block", "reboot"), self.commands)
+
     def test_reboot_keeps_a_service_only_installation_with_an_unused_vendor_socket(self):
         (self.root / "ports.json").write_text(json.dumps(self.ports))
         self.properties["ssh.service"]["UnitFileState"] = "enabled"
@@ -312,6 +327,7 @@ class SshRebootTests(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(subprocess, "Popen", return_value=self.session))
+        stack.enter_context(patch("setupvps.reboot.sys.stdin", io.StringIO()))
         stack.enter_context(patch.object(profiles, "save_state"))
 
     def provision(self, events, code, expect_new_boot=None):

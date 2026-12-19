@@ -143,6 +143,16 @@ class PasswordTests(DesktopBackendFixture, unittest.TestCase):
             self.change("root", new, mode)
             self.assertEqual(profiles.read_state(self.file), dict(self.state, root=new))
 
+    def test_confirmed_decline_on_retry_allows_another_password(self):
+        for target in ("panel_password", "user_password", "root"):
+            profiles.save_state(self.file, self.state)
+            new = profiles.password()
+            for mode in ("lost", "declined"):
+                with self.assertRaises(ValueError):
+                    self.change(target, new, mode)
+            self.assertEqual(profiles.read_state(self.file), self.state)
+            self.change(target, profiles.password())
+
     def test_final_save_failure_leaves_encrypted_recovery_record(self):
         atomic = profiles.atomic
         before = self.file.read_bytes()
@@ -162,6 +172,20 @@ class PasswordTests(DesktopBackendFixture, unittest.TestCase):
 
 
 class RemotePasswordTests(unittest.TestCase):
+    def test_panel_decline_on_retry_requires_a_fresh_old_login(self):
+        for accepted in (True, False):
+            replies = [panel_api.PanelRejected(), object(), object() if accepted else panel_api.PanelRejected()]
+            with patch.object(panel_api, "verify_login", side_effect=replies) as login, \
+                    patch.object(panel_api, "change_admin_password", side_effect=panel_api.PanelRejected()):
+                stream = io.BytesIO(b'["old","replacement"]\n"replacement"\n')
+                args = (2053, "/desk/", "operator", stream, lambda _: None)
+                if accepted:
+                    self.assertEqual(panel_api.rotate_admin(*args), "declined")
+                else:
+                    with self.assertRaises(panel_api.PanelRejected):
+                        panel_api.rotate_admin(*args)
+                self.assertEqual([call.args[-1] for call in login.call_args_list], ["replacement", "old", "old"])
+
     def test_verified_panel_resume_does_not_repeat_the_write(self):
         for already_changed in (True, False):
             with patch.object(panel_api, "verify_login") as login, patch.object(panel_api, "change_admin_password") as write:
@@ -185,8 +209,9 @@ class RemotePasswordTests(unittest.TestCase):
             (data / "install.lock").touch()
             (data / "username").write_text("operator")
 
-            def rotate(target, value, resume=False):
-                stream = io.BytesIO((json.dumps([target, resume, []]) + "\n" + json.dumps(value) + "\n").encode())
+            def rotate(target, value, resume=False, *previous):
+                request = [target, resume, [], *previous]
+                stream = io.BytesIO((json.dumps(request) + "\n" + json.dumps(value) + "\n").encode())
                 return os_password.rotate(data, "operator", stream, lambda _: None)
 
             new = profiles.password()
@@ -205,6 +230,12 @@ class RemotePasswordTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][-1], "root")
             run.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
             self.assertEqual(rotate("root", new), "unconfirmed")
+            old = profiles.password()
+            for result, expected in ((0, "declined"), (1, "unconfirmed")):
+                run.side_effect = [SimpleNamespace(returncode=code) for code in (1, 1, result)]
+                self.assertEqual(rotate("user_password", new, True, old), expected)
+                self.assertEqual(run.call_args.kwargs["input"], (old + "\n").encode())
+                self.assertNotIn(old, str(run.call_args.args))
 
 
 class PasswordUiTests(DesktopUiCase):

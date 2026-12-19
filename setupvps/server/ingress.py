@@ -623,6 +623,10 @@ def verify(ssh, ports, *, containers=True):
         return
     if mode == "managed":
         ports, containers = set(), False
+    verify_ufw_policy(ssh, ports, containers=containers)
+
+
+def verify_ufw_policy(ssh, ports, *, containers):
     status = run("ufw", "status", "verbose")
     if (
         "Status: active" not in status
@@ -673,6 +677,9 @@ def apply(ssh, ports, install, *, containers=True):
     if mode != "legacy" and installed and live_rules() != SNAPSHOT.read_text():
         raise RuntimeError(tr("Правила SetupVPS изменены. Проверьте таблицу inet setup_vps.",
                               "SetupVPS rules changed. Check the inet setup_vps table."))
+    if mode == "managed" and installed and not containers:
+        # Check host protection before replacing the old SSH-only default-drop rules.
+        verify_ufw_policy(ssh, set(), containers=False)
     CONFIG.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     # The replacement is one kernel transaction. Keep the previous boot policy
     # until the new policy has been accepted by the running kernel.

@@ -206,17 +206,18 @@ def collect(local, root=Path("/")):
     yield "disk", probe(disk, root)
     yield "cpu", probe(cpu, root)
     yield "ssh", "running"  # This very channel authenticated as the expected user.
+    yield "firewall", probe(firewall)
     mode = data / "ingress-mode"
     if mode.exists() and mode.read_text().strip() == "shared":
-        yield "firewall", probe(lambda: "running" if command("systemctl", "is-active",
-                                                             "setup-vps-ingress.service") == "active" else "stopped")
-    else:
-        yield "firewall", probe(firewall)
+        yield "ingress", probe(lambda: "running" if command("systemctl", "is-active",
+                                                            "setup-vps-ingress.service") == "active" else "stopped")
     yield "fail2ban", probe(service, "fail2ban.service")
     yield "reboot", probe(reboot, root)
     yield "access", probe(lambda: "pending" if (data / "access-rollback/pending.json").exists() else "clear")
-    yield "management", probe(lambda: "pending" if (data / "vps-port-transaction.json").exists()
-                              or (data / "initial-publication").exists() or any(data.glob("setup-vps-delete-*.json"))
+    journals = ("vps-port-transaction.json", "initial-publication", "server-restore.json",
+                "trojan-routes-transaction.json")
+    yield "management", probe(lambda: "pending" if any((data / name).exists() for name in journals)
+                              or any(data.glob("setup-vps-delete-*.json"))
                               else "clear")
     apps = probe(plan, data, local)
     if isinstance(apps, dict):
@@ -260,7 +261,7 @@ STATES = {
     "isolation": ("private", "public"), "reboot": ("required", "unmarked"),
     "access": ("pending", "clear"), "applications": ("pending", "failed", "clear"),
     "management": ("pending", "clear"),
-    **dict.fromkeys(("firewall", "fail2ban", "docker", "postgres", "panel", "xray"),
+    **dict.fromkeys(("firewall", "ingress", "fail2ban", "docker", "postgres", "panel", "xray"),
                     ("running", "stopped", "failed", "pending")),
 }
 

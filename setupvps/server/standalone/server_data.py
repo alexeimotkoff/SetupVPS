@@ -204,6 +204,46 @@ class Restore:
         self.checkpoint("verified")
         rename(ACTIVE, PREVIOUS)
 
+    def expect_login(self, prior):
+        """Upgrade also verifies a digest of the original application rows after restart."""
+
+    def confirm_login(self):
+        try:
+            self.stack.inspect("3xui")
+        except RuntimeError:
+            # A stopped panel cannot answer HTTP. Match the last verified credentials on this VPS.
+            plan = records.decode((DATA / "applications.json").read_bytes())
+            saved = plan.get("settings_digests", {}).get("3x-ui")
+            check(saved and saved == self.request.get("access"), "account")
+        else:
+            gen.panel_api.verify_login(self.request["roles"]["panel"], self.request["path"],
+                                       self.request["username"], self.request["password"])
+
+    def manual_undo(self, path, prior=None):
+        # A user can rotate the password or move the panel while retaining a rollback point.
+        # Only a completed switch has a trusted new login. Never copy from a failed migration.
+        if self.record["phase"] == "verified":
+            check(self.oid_for(self.old) == self.oid and self.oid_for("xui") == self.record["replacement"], "changed")
+            username = self.request["username"]
+            password, route = records.current_login(self.container, username)
+            if prior is None:
+                prior = records.snapshot(self.container, self.old)
+            old_user, old_route = records.login_rows(prior, username)
+            check(route.strip("/") == self.request["path"].strip("/"), "account")
+            if (password, route) != (old_user["password"], old_route["value"]):
+                self.confirm_login()
+                old_user["password"], old_route["value"] = password, route
+                self.expect_login(prior)
+                if path == PREVIOUS:
+                    rename(PREVIOUS, ACTIVE)
+                    path = ACTIVE
+                self.checkpoint("verified")
+                records.write_login(self.container, self.old, username, password, route)
+                check(records.snapshot(self.container, self.old) == prior, "verify")
+        if path == PREVIOUS:
+            rename(PREVIOUS, ACTIVE)
+        self.undo()
+
     def undo(self):
         saved = {k: base64.b64decode(v, validate=True) for k, v in self.record["saved"].items()}
         if self.record["phase"] != "staging":
@@ -238,6 +278,13 @@ class Restore:
         if self.folder.exists():
             shutil.rmtree(self.folder)
             sync_directory(PROJECT)
+        if database == self.new and self.request["action"] == "undo" and self.request.get("fresh"):
+            # Keep proof across a lost SSH reply or failed workstation save, before removing ACTIVE.
+            check(self.oid_for("xui") == self.oid, "changed")
+            receipt = dict(installation=self.record["target"], original=self.record["original"],
+                           archive=self.record["archive"],
+                           token=gen.digest(records.encode([self.record["observed"], self.record["archive"]])))
+            atomic(DATA / "last-server-undo.json", records.encode(receipt))
         finish(path)
 
 
@@ -250,11 +297,20 @@ def resolve(request):
           not (ACTIVE.exists() and PREVIOUS.exists()), "changed")
     path = ACTIVE if ACTIVE.exists() else PREVIOUS
     if not path.exists() and action == "status":
+        receipt = DATA / "last-server-undo.json"
+        if request.get("fresh") and request.get("plan") and receipt.is_file() and not receipt.is_symlink():
+            saved = records.decode(receipt.read_bytes())
+            if (saved["installation"] == request["installation"] and saved["archive"] == request["fresh"]
+                    and saved["token"] == request["plan"]):
+                check(ports.Stack(PROJECT).database()["database"] == saved["original"], "changed")
+                return records.encode(dict(phase="rolled-back", archive=saved["archive"], token=saved["token"]))
         return records.encode({})
     check(path.is_file(), "absent")
     raw = path.read_bytes()
     checkpoint = records.decode(raw)
     check(checkpoint.get("kind") != "upgrade", "upgrade")
+    if request.get("fresh"):
+        check(checkpoint["archive"] == request["fresh"], "changed")
     stack = ports.Stack(PROJECT)
     restore = Restore(request, stack, checkpoint)
     phase = checkpoint["phase"]
@@ -287,9 +343,7 @@ def resolve(request):
         atomic(PREVIOUS, records.encode(checkpoint))
         restore.discard(restore.old, PREVIOUS)
         return b"kept"
-    if path == PREVIOUS:
-        rename(PREVIOUS, ACTIVE)
-    restore.undo()
+    restore.manual_undo(path)
     return b"rolled-back"
 
 
@@ -307,6 +361,7 @@ def execute(request, raw):
         if action == "plan":
             return token.encode()
         check(request["expected"] == token, "changed")
+        (DATA / "last-server-undo.json").unlink(missing_ok=True)
         saved = {"compose.yaml": current["compose.yaml"], **owners(current)}
         checkpoint = {"token": uuid.uuid4().hex, "target": request["installation"], "observed": observed,
                       "original": ident["database"], "archive": gen.digest(raw),

@@ -2787,6 +2787,9 @@ def reboot_system(before, confirm=True, *, hostkey=None):
         return
     if boot_id() != before:
         raise RuntimeError(tr("Загрузка уже изменилась.", "The boot ID has already changed."))
+    if guard:
+        # The PC has just checked the approved TCP endpoints. Recheck Docker after the prompt.
+        guard.check(local_only=True)
     command("systemctl", "--no-block", "reboot")
 
 
@@ -3975,6 +3978,15 @@ class Docker:
     def preflight_sources(self):
         pass
 
+    def prepare_firewall(self, assets):
+        # A previous SSH-only installation can still have the legacy drop policy and helper.
+        if shared_policy():
+            return
+        if (DATA / "ingress-mode").read_text().strip() != "managed":
+            raise ValueError(tr("Не подтверждён режим firewall.", "Firewall mode not confirmed."))
+        atomic(Path(INGRESS), assets["ingress.py"], 0o644)
+        command("/usr/bin/python3", "-IB", INGRESS, "--sync")
+
     def install(self, prepared):
         if not prepared and (not shutil.which("docker") or
                              command("systemctl", "is-active", "--quiet", "docker.service", quiet=True, check=False)):
@@ -4231,6 +4243,8 @@ def add_apps(req, platform):
             ports = reserve_ports(req, record, roles, None, adding=True)
             os.environ["DEBIAN_FRONTEND"] = "noninteractive"
             sys.path.insert(0, TOOL_DIRECTORY)
+            if "docker" in handlers and "panel" not in ports:
+                handlers["docker"].prepare_firewall(req["server_assets"])
             apply_applications(handlers, record, ports, adding=True)
             check_workloads()
             event(applied=True)

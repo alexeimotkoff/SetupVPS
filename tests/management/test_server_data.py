@@ -121,6 +121,36 @@ class ServerArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             records.decode(b'{"a":1,"a":2}')
 
+    def test_legacy_speedtest_and_manual_binary_do_not_block_server_backup(self):
+        root = self.path.parent
+        state = dict(installation=ID, username="operator", ports={"ssh": 22101}, apps=[], app_status={},
+                     speedtest=True, verified=True)
+        for name in ("installation", "username"):
+            (root / name).write_text(state[name])
+        (root / "ports.json").write_bytes(records.encode(state["ports"]))
+        binary = root / "speedtest"
+        binary.touch()
+        with patch.object(ports, "command", return_value="installed 1.2.0.84-1") as query:
+            self.assertEqual(gen.speedtest_version(), "1.2.0.84-1")
+            query.assert_called_once()
+        for saved in ({}, {"speedtest": "verified"}):
+            (root / "applications.json").write_bytes(records.encode(dict(apps=list(saved), app_status=saved)))
+            package = "config-files 1.1.0-1" if saved else RuntimeError()
+            with patch.object(gen, "DATA", root), patch.object(gen, "Path", side_effect=lambda name:
+                    binary if name == "/usr/local/bin/speedtest" else root / "missing"), \
+                    patch.object(ports, "command", side_effect=[package, "Speedtest by Ookla 1.2.0.84 (test)"]):
+                request = archive.server_request(state, "export")
+                meta = gen.unpack(gen.export(request))[0]
+                self.assertEqual(meta["versions"], {"speedtest": "1.2.0.84"})
+                self.assertEqual(meta["apps"], {"speedtest": "verified"})
+        (root / "applications.json").write_bytes(records.encode(dict(apps=[], app_status={})))
+        with patch.object(gen, "DATA", root), patch.object(ports, "command", side_effect=AssertionError):
+            request = archive.server_request(dict(state, speedtest_status="failed"), "export")
+            self.assertEqual(gen.unpack(gen.export(request))[0]["apps"], {"speedtest": "failed"})
+            request["apps"]["docker"] = "verified"
+            with self.assertRaisesRegex(ValueError, "changed"):
+                gen.components(request)
+
     def test_ssh_and_speedtest_metadata_only(self):
         for apps, versions in (({}, {}), ({"speedtest": "verified"}, {"speedtest": "1.2.0"}),
                                ({"speedtest": "failed"}, {})):
@@ -407,6 +437,7 @@ class RecoveryFailures(unittest.TestCase):
         self.enter(patch.object(records, "sql", side_effect=self.query))
         self.enter(patch.object(records, "populate", side_effect=lambda *a: self.interrupt("import")))
         self.snapshot = self.enter(patch.object(records, "snapshot", return_value=database()))
+        self.login = self.enter(patch.object(records, "current_login", return_value=("private-fixture", "/test/")))
         rename = remote.rename
 
         def replace(source, dest):
@@ -446,6 +477,8 @@ class RecoveryFailures(unittest.TestCase):
             self.fail("unexpected statement")
 
     def inspect(self, name):
+        if name == "3xui" and not self.started:
+            raise RuntimeError("stopped")
         return {"id": name}
 
     def database(self, expected=None):
@@ -577,6 +610,57 @@ class RecoveryFailures(unittest.TestCase):
         self.assertNotEqual(status["phase"], "verified")
         self.call("undo", status["token"])
         self.unchanged()
+
+    def change_login(self):
+        from copy import deepcopy
+        self.request.update(path="/moved/", password="current")
+        previous, current = database(), database()
+        user, route = records.login_rows(current, "operator")
+        user["password"], route["value"] = "changed", "/moved/"
+        self.login.return_value = ("changed", "/moved/")
+
+        def read(container, name="xui"):
+            return deepcopy(previous if self.catalog[name] == "1" else current)
+
+        def write(container, name, username, password, path):
+            self.assertEqual(self.catalog["xui"], "2")
+            self.assertEqual(self.catalog[name], "1")
+            user, route = records.login_rows(previous, username)
+            user["password"], route["value"] = password, path
+
+        def verify(stack, request):
+            user, route = records.login_rows(read("postgres"), request["username"])
+            self.assertEqual((user["password"], route["value"]), ("changed", "/moved/"))
+
+        self.snapshot.side_effect = read
+        self.enter(patch.object(gen, "verify_panel", side_effect=verify))
+        self.enter(patch.object(gen.panel_api, "verify_login"))
+        return self.enter(patch.object(records, "write_login", side_effect=write))
+
+    def test_undo_preserves_changed_panel_login_and_reopens_ports(self):
+        self.call("apply", self.call("plan").decode())
+        write = self.change_login()
+        with patch.object(gen.panel_api, "verify_login", side_effect=ValueError("account")), \
+                self.assertRaisesRegex(ValueError, "account"):
+            self.call("undo")
+        self.assertTrue(self.previous.exists() and self.started)
+        self.assertEqual((self.root / gen.PUBLICATIONS).read_bytes(), self.original[gen.PUBLICATIONS])
+        write.assert_not_called()
+        self.call("undo")
+        write.assert_called_once()
+        self.unchanged()
+
+    def test_lost_undo_reply_requires_matching_archive_plan_and_original_database(self):
+        plan = self.call("plan").decode()
+        self.call("apply", plan)
+        self.request.update(fresh=gen.digest(self.raw), plan=plan)
+        self.call("undo")
+        self.assertEqual(records.decode(self.call("status"))["phase"], "rolled-back")
+        self.catalog["xui"] = "3"
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.call("status")
+        self.request["plan"] = "0" * 64
+        self.assertEqual(records.decode(self.call("status")), {})
 
     def test_successful_generation_retained_until_undo_or_keep(self):
         for choice in ("undo", "keep"):

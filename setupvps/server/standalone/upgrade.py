@@ -353,6 +353,10 @@ class Upgrade(recovery.Restore):
                 path = self.folder / ("prior-" + name)
                 check(path.is_file() and not path.is_symlink() and path.stat().st_size == len(content)
                       and path.read_bytes() == content, "backup")
+        return data
+
+    def expect_login(self, prior):
+        self.record["protected"] = protected(prior)
 
     def undo(self):
         if self.record["phase"] in EARLY:
@@ -390,7 +394,14 @@ def pending(request, notify):
     if request["action"] == "check":
         if active:
             return dict(phase="interrupted", step=phase, token=token)
-        live_versions(work.stack, NEW, record["image"])
+        try:
+            live_versions(work.stack, NEW, record["image"])
+        except (OSError, RuntimeError):
+            if phase != "verified":
+                raise
+            # A stopped new panel cannot authorize cleanup. A verified old copy can still be restored.
+            work.check_retained()
+            return dict(phase="interrupted", step="unavailable", token=token)
         return dict(phase="retained" if phase == "verified" else "cleanup", panel=NEW,
                     xray=provision.XRAY_VERSION, token=token)
     check(request.get("expected") == token, "changed")
@@ -404,10 +415,7 @@ def pending(request, notify):
         work.discard(work.old, path)
         return dict(phase="kept")
     check(request["action"] == "undo" and phase != "accepted", "changed")
-    if not active:
-        work.check_retained()
-        recovery.rename(path, recovery.ACTIVE)
-    work.undo()
+    work.manual_undo(path, None if active else work.check_retained())
     return dict(phase="restored")
 
 

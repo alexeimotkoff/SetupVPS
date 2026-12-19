@@ -289,6 +289,8 @@ class OptionalSpeedtestTests(unittest.TestCase):
                     saved = profiles.read_state(profile)
                     self.assertIs(saved["speedtest"], expected)
                     self.assertEqual(saved["apps"], ["speedtest"] if expected else [])
+                    if not expected:
+                        self.assertNotIn("speedtest", saved.get("app_settings", {}))
 
     def test_disabled_preflight_still_checks_panel_and_xray(self):
         with patch.object(provision, "installed", side_effect=lambda pkg: pkg != "speedtest"), \

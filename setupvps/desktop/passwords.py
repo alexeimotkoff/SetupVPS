@@ -43,7 +43,10 @@ def prepare(state, target, password):
     keys = []
     if target == "root":
         keys = [desktop_access_key(s["root"], state["installation"]) for s in (state, updated)]
-    return updated, "standalone/os_password.py", [target, "password_change" in state, keys]
+    request = [target, "password_change" in state, keys]
+    if "password_change" in state:
+        request.append(state[target])
+    return updated, "standalone/os_password.py", request
 
 
 def send(proc, value):
@@ -78,7 +81,11 @@ def commit(proc, file, before, state, updated, target, password):
             require_unchanged(file, checkpoint)
             profiles.atomic(file, final)
             return
-        if status == b"declined" and not resuming:
+        if status == b"declined" and proc.wait() == 0:
+            if resuming:
+                # The remote helper has confirmed the original login still works.
+                original = {k: v for k, v in state.items() if k not in ("alias", "password_change")}
+                before = profiles.protected_state(file, original)
             require_unchanged(file, checkpoint)
             profiles.atomic(file, before)
         else:

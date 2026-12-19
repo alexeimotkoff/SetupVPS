@@ -83,6 +83,22 @@ class FreshTests(unittest.TestCase):
             self.assertEqual(self.calls.count("install"), 1)
             self.assertEqual(self.calls.count("apply"), 1)
 
+    def test_lost_undo_acknowledgement_is_reconciled_without_reimport(self):
+        request = self.prepare()
+        state = self.install({**request.profile, "server_recovery": dict(
+            phase="verify", archive=self.info["archive"], digest=self.info["digest"], target="b" * 64)})
+        request.profile.update(resume=True, expected_installation=state["installation"])
+        self.status = dict(phase="rolled-back", archive=self.info["archive"], token="c" * 64)
+        with patch.object(archive, "exchange", self.exchange):
+            with self.assertRaises(archive.BackupError):
+                request.run(self.backend, lambda _: None, lambda *_: True)
+            self.assertIn("server_recovery", self.backend.profile("new"))
+            self.status["token"] = "b" * 64
+            request.run(self.backend, lambda _: None, lambda *_: True)
+        self.assertTrue(request.recovery.rolled_back)
+        self.assertNotIn("server_recovery", self.backend.profile("new"))
+        self.assertEqual(self.calls, ["install", "status", "status"])
+
     def test_file_replaced_or_wrong_target_refuses_to_install(self):
         request = self.prepare()
         archive.save(self.path, self.key, payload())

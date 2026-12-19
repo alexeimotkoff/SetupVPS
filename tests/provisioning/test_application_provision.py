@@ -85,6 +85,27 @@ class ApplicationProvisionTests(unittest.TestCase):
         self.assertEqual(loaded, [ingress.nft_rules(ports["ssh"], set(), containers=False)])
         self.assertEqual(rules.read_text(), loaded[0])
         self.assertEqual(snapshot.read_text(), "active nft rules\n")
+        # A later standalone Docker addition replaces the old helper and drop policy.
+        roles.with_name("ingress-mode").write_text("managed")
+        self.p(provision, "DATA", new=roles.parent)
+        helper = self.root / "usr/local/libexec/setup-vps/ingress.py"
+        helper.write_text("legacy")
+        self.p(provision, "INGRESS", new=str(helper))
+        self.p(provision, "command", side_effect=lambda *args: ingress.main(args[-1]))
+        docker = provision.Docker(("debian", "bookworm", "amd64"))
+        with patch.object(provision, "shared_policy", return_value=True):
+            docker.prepare_firewall(assets)
+        self.assertEqual(helper.read_text(), "legacy")
+        defaults.write_text("IPV6=no\n")
+        with self.assertRaisesRegex(RuntimeError, "IPv6"):
+            docker.prepare_firewall(assets)
+        self.assertEqual(loaded, [ingress.nft_rules(ports["ssh"], set(), containers=False)])
+        defaults.write_text("IPV6=yes\n")
+        docker.prepare_firewall(assets)
+        self.assertEqual(helper.read_text(), assets["ingress.py"])
+        self.assertEqual(rules.read_text(), ingress.scoped_rules(ports["ssh"], set()))
+        self.assertEqual(loaded[-1], rules.read_text())
+        ingress.main("--verify")
 
     def test_base_firewall_verification_requires_no_publication_file(self):
         roles = self.root / "ports.json"

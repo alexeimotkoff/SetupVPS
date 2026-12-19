@@ -877,6 +877,7 @@ def install(args, log, *, guard=None):
             if SPEEDTEST_APP not in installed_apps(state):
                 state.pop("speedtest_status", None)
                 state.get("app_status", {}).pop(SPEEDTEST_APP, None)
+                state.get("app_settings", {}).pop(SPEEDTEST_APP, None)
                 if "apps" in state:
                     state["apps"] = [app for app in planned if app != SPEEDTEST_APP]
         elif speedtest or state.get("speedtest", SPEEDTEST_APP in planned):

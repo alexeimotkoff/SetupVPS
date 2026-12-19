@@ -47,7 +47,7 @@ def rotate(data, login, stream, reply):
 
     with (data / "install.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        target, resume, keys = json.loads(stream.readline())
+        target, resume, keys, *previous = json.loads(stream.readline())
         if (target not in ("root", "user_password") or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", login)
                 or pwd.getpwnam(login).pw_uid == 0 or (data / "username").read_text().strip() != login):
             return "conflict"
@@ -56,15 +56,21 @@ def rotate(data, login, stream, reply):
         key = management_key(path, keys) if target == "root" else None
         reply("ready")
         password = json.loads(stream.readline())
-        if not valid_password(password):
+
+        def declined():
+            if resume and (len(previous) != 1 or not accepts_password(account, previous[0])):
+                return "unconfirmed"
             return "declined"
+
+        if not valid_password(password):
+            return declined()
         if not (resume and accepts_password(account, password)):
             result = subprocess.run(
                 ["/usr/sbin/chpasswd"], input=(account + ":" + password + "\n").encode("ascii"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
             )
             if result.returncode:
-                return "declined"
+                return declined()
             if not accepts_password(account, password):
                 return "unconfirmed"
         if key:

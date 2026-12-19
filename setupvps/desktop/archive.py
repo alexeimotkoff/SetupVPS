@@ -373,6 +373,7 @@ def _snapshot(sshdir, selected, include, phrase):
         relative = profiles.identity_relative(alias, state, sshdir=sshdir)
         # A rotated key has a workstation-local filename. Portable v1 derives its own.
         state.pop("key_slot", None)
+        state = applications.normalize_speedtest(state)
         check_profile(alias, state)
         raw, protected = key_files(sshdir, relative, state, phrase)
         if protected and desktop.get("key_passphrase"):

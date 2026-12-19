@@ -522,9 +522,12 @@ def ssh_directives(path, text=None):
             )
             if not match:
                 continue
-            lexer = shlex.shlex(match[2], posix=True)
+            # Only an unquoted # at the start of a word introduces a comment.
+            value = re.sub(r"""("[^"]*"|'[^']*')|(?<!\S)#.*""", r"\1", match[2])
+            lexer = shlex.shlex(value, posix=True)
             lexer.whitespace_split = True
             lexer.escape = ""  # Keep backslashes in Windows Include paths.
+            lexer.commenters = ""
             words = list(lexer)
             keyword = match[1].lower()
             if keyword != "include":

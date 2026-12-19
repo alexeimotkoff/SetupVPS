@@ -104,6 +104,20 @@ def planned_apps(state):
     return apps
 
 
+def normalize_speedtest(state):
+    """Upgrade the separate v1.4.1 flag in a copy used for export or a server request."""
+    plan = planned_apps(state)
+    if SPEEDTEST_APP not in plan or SPEEDTEST_APP in state.get("apps", ()):
+        return state
+    status = dict(state.get("app_status", {}))
+    fallback = "verified" if state.get("verified") else "pending"
+    status.setdefault(SPEEDTEST_APP, state.get("speedtest_status", fallback))
+    result = dict(state, app_status=status)
+    if "apps" in state:
+        result["apps"] = list(plan)
+    return result
+
+
 def installed_apps(state):
     status = dict(state.get("app_status", {}))
     if "apps" not in state and state.get("verified"):

@@ -75,6 +75,25 @@ class HealthTests(unittest.TestCase):
                 patch.object(health.time, "sleep"):
             return {k: health.checked(k, v) for k, v in health.collect(dict.fromkeys(names, "verified"), self.root)}
 
+    def test_shared_ingress_is_not_ufw_and_pending_operations_are_visible(self):
+        (self.data / "ingress-mode").write_text("shared")
+        command = health.command
+        def status(*args):
+            if args == ("ufw", "status"):
+                return "Status: inactive"
+            if args == ("systemctl", "is-active", "setup-vps-ingress.service"):
+                return "active"
+            return command(*args)
+        with patch.object(health, "command", side_effect=status):
+            for journal in ("server-restore.json", "trojan-routes-transaction.json"):
+                (self.data / journal).touch()
+                result = self.read()
+                self.assertEqual(result["firewall"], "stopped")
+                self.assertEqual(result["ingress"], "running")
+                self.assertEqual(result["management"], "pending")
+                (self.data / journal).unlink()
+            self.assertEqual(self.read()["management"], "clear")
+
     def test_cpu_uses_two_samples_a_second_apart(self):
         stat = self.root / "proc/stat"
         stat.write_text("cpu  100 0 0 300 0 0 0 0 30 0\n")

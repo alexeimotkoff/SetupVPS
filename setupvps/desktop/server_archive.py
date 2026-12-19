@@ -129,20 +129,24 @@ def save(path, password, payload, cancel=None):
 
 
 def server_request(state, action, expected=None):
+    state = applications.normalize_speedtest(state)
     plan = {key: state.get("app_status", {}).get(key, "verified") for key in applications.planned_apps(state)}
     request = dict(installation=state["installation"], username=state["username"], action=action, expected=expected,
                    apps=plan, roles={k: v for k, v in state["ports"].items() if k != "local"},
                    length=0, digest=generation.digest(b""))
     if applications.PANEL_APP in plan:
         request.update(path=installer.saved_panel_path(state), password=installer.panel_password(state), db=state["db"])
+        if action == "undo":
+            request["access"] = provision_3xui.panel_digest(state, request["path"])
     return request
 
 
 def exchange(backend, state, action, payload=b"", expected=None, phrase="", cancel=None):
     request = server_request(state, action, expected)
     request.update(length=len(payload), digest=generation.digest(payload))
-    if state.get("server_recovery") and action in ("plan", "apply"):
+    if state.get("server_recovery") and action in ("plan", "apply", "status", "undo"):
         request["fresh"] = state["server_recovery"]["archive"]
+        request["plan"] = state["server_recovery"].get("target")
     source = server_script("sys.modules['server_data'].serve()", MODULES)
     try:
         with backend.server_task(state, source, "--server-data", 900, cancel, phrase) as proc:
@@ -172,6 +176,15 @@ def operate(backend, state, action, path, password, phrase, cancel, progress, pr
         raise failure("connected")
     if action == "status":
         report = records.decode(exchange(backend, state, action, phrase=phrase, cancel=cancel))
+        if not isinstance(report, dict):
+            raise failure("transfer")
+        if report.get("phase") == "rolled-back":
+            saved = state.get("server_recovery", {})
+            if (not saved.get("target") or report.get("token") != saved["target"]
+                    or report.get("archive") != saved["archive"]):
+                raise failure("changed")
+            checkpoint(backend, state)
+            return report
         if report and (report.get("actions") not in (["undo"], ["keep"], ["undo", "keep"])
                        or not all(re.fullmatch("[a-f0-9]{64}", report.get(key, "")) for key in ("token", "archive"))):
             raise failure("transfer")
@@ -241,7 +254,8 @@ def deployment(payload):
     version = versions["3x-ui"]
     if version not in generation.SCHEMAS or versions["xray"] != provision.ProvisionHost(provision_3xui, version).XRAY_VERSION:
         raise failure("version")
-    if versions.get("speedtest", provision.SPEEDTEST_PACKAGE_VERSION) != provision.SPEEDTEST_PACKAGE_VERSION:
+    package = provision.SPEEDTEST_PACKAGE_VERSION
+    if versions.get("speedtest", package) not in (package, package.split("-")[0]):
         raise failure("version")
     rows = db["rows"]
     if not generation.known_schema(version, db["schema"]) or not generation.fresh_settings(rows):
@@ -296,6 +310,7 @@ class Recovery:
     path: Path
     password: str = field(repr=False)
     info: dict
+    rolled_back: bool = field(default=False, init=False)
 
     def run(self, request, backend, progress, on_phase):
         profile = request.profile
@@ -349,6 +364,9 @@ class Recovery:
         on_phase("import", "import")
         saved = state["server_recovery"]
         observed = operation("status")
+        if observed.get("phase") == "rolled-back":
+            self.rolled_back = True
+            return backend.profile(alias, expected_installation=state["installation"])
         if not observed:
             if saved["phase"] == "verify":
                 raise failure("changed")

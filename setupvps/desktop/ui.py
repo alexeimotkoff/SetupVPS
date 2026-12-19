@@ -1406,6 +1406,10 @@ class MainWindow(QMainWindow):
             self.sidebar_profiles(alias, rows=rows, installing=alias)
 
         def completed(result):
+            if request.recovery and request.recovery.rolled_back:
+                self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
+                    "Откат подтверждён. Прежние данные возвращены.", "Rollback confirmed. Previous data restored.")))
+                return
             if result and result.get("os_reboot_from"):
                 self.reload_profiles(preferred=alias, after=lambda: self.notice(tr(
                     "Ожидает перезагрузки. Перезагрузите VPS и продолжите установку из профиля.",

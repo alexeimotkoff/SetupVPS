@@ -157,7 +157,7 @@ def verify_health(selected):
             started = time.monotonic()
             data, complete = backend.server_health(profile, threading.Event())
             report(f"Health sample over SSH took {time.monotonic() - started:.2f} s")
-            require(complete and data["ssh"] == data["firewall"] == "running"
+            require(complete and data["ssh"] == data.get("ingress", data["firewall"]) == "running"
                     and isinstance(data["cpu"], (int, float)) and isinstance(data["ram"], list)
                     and isinstance(data["disk"], list), "health over pinned SSH")
             require(("docker" in data) == (panel or "docker" in selected) and ("speedtest" in data) == ("speedtest" in selected),

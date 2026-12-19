@@ -310,11 +310,12 @@ class _Plan:
         _check_destination(sshdir, alias, state, current)
         known = "".join(f"{host} {key}\n" for host, key in data["pins"].items())
         self.files = {self.folder / "known_hosts": known.encode()}
+        self.private_key = None
         if data["private"] is None:
             relative = _shared(sshdir, alias, state, phrase)
         else:
             relative = profiles.identity_relative(alias, state)
-            key = sshdir / relative
+            self.private_key = key = sshdir / relative
             archive.check_dedicated(sshdir, key, state)
             for name in (key.name, key.name + ".pub"):
                 profiles.plain_path(sshdir / name)
@@ -399,15 +400,7 @@ def preview(sshdir, path, password, *, phrase="", cancel=None):
 def _private_directory(folder, retry):
     folder.mkdir(mode=0o700, exist_ok=retry)
     if os.name == "nt":
-        # Restrict inheritance before any key bytes enter the new directory.
-        system = Path(os.environ["SystemRoot"]) / "System32"
-
-        def run(exe, *args):
-            return subprocess.run([str(system / exe), *args], capture_output=True, check=True, timeout=15,
-                                  creationflags=openssh.NO_WINDOW).stdout
-        match = re.search(rb"S-1-[0-9-]+", run("whoami.exe", "/user", "/fo", "csv", "/nh"))
-        require(match)
-        run("icacls.exe", str(folder), "/inheritance:r", "/grant:r", "*" + match[0].decode() + ":(OI)(CI)F")
+        openssh.restrict_windows_access(folder, directory=True)
     else:
         require(folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077)
 
@@ -488,6 +481,9 @@ def _apply(plan, cancel, phrase):
             elif not _complete(path, contents, plan.record):
                 _resume(path, contents, plan.record)
             require(_complete(path, contents, plan.record))
+            if path == plan.private_key:
+                # OWNER RIGHTS on a Python-created directory can still be inherited by new files.
+                openssh.restrict_windows_access(path)
         if plan.updated != plan.original and _config_bytes(plan.config) == plan.original:
             check_cancel(cancel)
             if plan.existed:

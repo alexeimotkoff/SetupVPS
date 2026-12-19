@@ -695,6 +695,8 @@ class ServerDialog(FileDialog):
         if action == "apply":
             self.reset("status")
             return self.proceed()
+        if action == "status" and info.get("phase") == "rolled-back":
+            action = "undo"
         if action == "status":
             self.observed = info
             if not info:
