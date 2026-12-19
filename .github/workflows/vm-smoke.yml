@@ -45,6 +45,13 @@ jobs:
           ref: cc15acb0ea14522c8c4d2ae84b79b8024971ba08
           path: pre-fix
           persist-credentials: false
+      # The v1 exporter understands only the firewall generated before #52.
+      - uses: actions/checkout@v4
+        if: matrix.scenario == 'wizard'
+        with:
+          ref: 1e22beae85de2619c6be73fc80095e7a19997f3a
+          path: pre_docker
+          persist-credentials: false
       - name: Prepare disposable KVM runner
         run: |
           sudo apt-get update -qq

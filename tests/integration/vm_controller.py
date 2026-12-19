@@ -586,6 +586,12 @@ def smoke(distro, port, scenario):
         verify_health(selected)
         return server_drill.drill(vm, scenario, shared)
 
+    bootstrap = installer
+    if scenario == "original" and os.environ.get("SETUPVPS_TEST_BASELINE"):
+        # The old exporter must run against a real legacy deployment. It cannot
+        # validate the newer bridge-scoped policy. Keep the target on this PR.
+        from pre_docker.setupvps import installer as bootstrap
+        report("Creating the legacy wizard source with 1e22bea")
     public_key, check_key = openssh.public_key, openssh.check_key
     original = None
     interrupt = scenario in ("ssh", "preinstalled")
@@ -654,11 +660,11 @@ def smoke(distro, port, scenario):
         if desktop:
             return request.run(backend, lambda _: None, phase)
         with RunLog(HOME, "guest", on_phase=phase) as log:
-            return installer.install(args, log)
+            return bootstrap.install(args, log)
 
     # A new desktop must create its own key and record the provider pin.
     generate = public_key if scenario == "fresh" else prepare_key
-    with patch.object(openssh, "public_key", generate), patch.object(openssh, "check_key", check), \
+    with patch.object(bootstrap.openssh, "public_key", generate), patch.object(bootstrap.openssh, "check_key", check), \
             contextlib.ExitStack() as cleanup:
         vm = sys.modules[__name__]
         if scenario in ("preinstalled", "docker"):
@@ -710,6 +716,8 @@ def smoke(distro, port, scenario):
     require(proved, "post-firewall proof")
     state = profiles.read_state(STATE)
     verify(state, original, host_key, boot, selected)
+    if bootstrap is not installer:
+        require(console("test ! -e /var/lib/setup-vps/ingress-mode && echo OK") == "OK", "legacy firewall")
     verify_health(selected)
     if scenario in ("source", "target", "original", "fresh", "maintenance"):
         from .server_drill import drill

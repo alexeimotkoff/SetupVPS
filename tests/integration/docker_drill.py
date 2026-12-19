@@ -71,11 +71,14 @@ def script(vm, source, timeout=300):
     raise TimeoutError("Guest fixture deadline")
 
 
-def snapshot(vm):
+def snapshot(vm, *, later=False):
+    names = ["test-echo", "test-denied"]
+    if later:
+        names.append("test-later")
     query = "docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Status}} " \
             "{{.HostConfig.RestartPolicy.Name}} {{json .NetworkSettings.Ports}} {{json .NetworkSettings.Networks}}' "
-    result = vm.console(query + "test-echo test-denied").splitlines()
-    vm.require(len(result) == 2, "independent services")
+    result = vm.console(query + " ".join(names)).splitlines()
+    vm.require(len(result) == len(names), "independent services")
     # Container endpoint IDs may change at reboot. Network identity and bindings may not.
     data = []
     for line in result:
@@ -202,13 +205,17 @@ def finish(vm, state, monitor):
     actual = json.loads(vm.console("cat /var/lib/setup-vps/ports.json"))
     vm.require(actual == {k: v for k, v in ports.items() if k != "local"}, "effective ports persisted")
     vm.require(before == snapshot(vm), "no restart during addition or retry")
-    script(vm, "docker run -d --name test-later --restart unless-stopped --network test-net -p 41007:8000 "
-               "python:3.12-alpine python -m http.server 8000\n"
-               "python3 -IB /usr/local/libexec/setup-vps/ingress.py --sync")
+    # All three addresses must be distinct even if Docker starts this service
+    # before the two original static endpoints during the next boot.
+    script(vm, "docker run -d --name test-later --restart unless-stopped --network test-net "
+               "--ip 172.29.52.4 -p 41007:8000 python:3.12-alpine python -m http.server 8000")
+    extended = snapshot(vm, later=True)
+    vm.require(extended[:2] == before, "unchanged services after later publication")
+    script(vm, "python3 -IB /usr/local/libexec/setup-vps/ingress.py --sync")
     time.sleep(2)
     vm.require(monitor.http_status(41007), "new third-party publication after sync")
     script(vm, "python3 -IB - <<'PYCODE'\n" + ROLLBACK + "\nPYCODE")
-    vm.require(before == snapshot(vm) and monitor.http_status(41007), "controlled rollback")
+    vm.require(extended == snapshot(vm, later=True) and monitor.http_status(41007), "controlled rollback")
     vm.report("Controlled publication failure rolled back. Third-party services unchanged")
     backend = DesktopBackend()
     try:
@@ -220,19 +227,19 @@ def finish(vm, state, monitor):
     finally:
         backend.close()
     vm.verify_health(state["apps"])
-    vm.require(before == snapshot(vm), "unchanged workloads after traffic")
+    vm.require(extended == snapshot(vm, later=True), "unchanged workloads after traffic")
     # Reboot the fully configured guest independently of the OS update.
     boots = vm.console("cat /root/test-boots").splitlines()
     monitor.stage = "reboot-after-panel"
     server_drill.reboot(vm, state)
     monitor.end_reboot()
-    restored = snapshot(vm)
-    vm.require([row[:-1] for row in before] == [row[:-1] for row in restored], "services after later boot")
+    restored = snapshot(vm, later=True)
+    vm.require([row[:-1] for row in extended] == [row[:-1] for row in restored], "services after later boot")
     vm.require(vm.console("cat /root/test-boots").splitlines() == boots + [vm.console("cat " + vm.BOOT)],
                "exactly one boot after installation")
     vm.require(actual == json.loads(vm.console("cat /var/lib/setup-vps/ports.json")), "ports after later boot")
     server_drill.traffic(vm, endpoints)
     vm.report("Additional authorized boot preserved replacement and traffic")
     monitor.observe("after", 60)
-    vm.require(snapshot(vm) == restored and monitor.http_status(41007), "final service and data checks")
+    vm.require(snapshot(vm, later=True) == restored and monitor.http_status(41007), "final service and data checks")
     vm.report("Final reachability, sentinel, original bindings and zero unintended restarts verified")
