@@ -24,7 +24,7 @@ def desktop(vm):
         deadline = time.monotonic() + 2400
         while window.busy and time.monotonic() < deadline:
             QApplication.processEvents()
-            consent = window.page.findChild(QPushButton, "rebootNow")
+            consent = window.findChild(QPushButton, "rebootNow")
             if consent and consent.isVisible():
                 consent.click()
             time.sleep(0.03)

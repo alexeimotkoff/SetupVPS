@@ -98,6 +98,8 @@ class Application:
         if not host.shutil.which("docker") or not all(host.installed(p) for p in host.APP_PACKAGES):
             return False
         host.local_docker()
+        if host.command("systemctl", "is-active", "--quiet", "docker.service", check=False, quiet=True):
+            return False
         try:
             detected = host.find_compose(self.template)
             host.engine_version()
@@ -801,7 +803,29 @@ class Stack:
         self.check_workloads()
         if "3xui" in recreate:
             self.compose("up", "-d", "--no-deps", "--force-recreate", "3xui")
-        self.compose("up", "-d")
+        if first and hasattr(self, "reassign") and not migrating:
+            # Close the window between the administrator setup and publication.
+            # Retry a failed up only when Docker now proves a foreign binding.
+            configured_port = ports["panel"]
+            for attempt in range(3):
+                self.check_stack_ports(ports)
+                if configured_port != ports["panel"]:
+                    configured_port = ports["panel"]
+                    initialize_admin(self.compose, username, panel_password(state), configured_port, base_path)
+                    self.check_stack_ports(ports, attempts=0)
+                previous = ports.copy()
+                try:
+                    self.compose("up", "-d")
+                    break
+                except RuntimeError:
+                    if attempt == 2:
+                        raise
+                    self.check_workloads()
+                    self.check_stack_ports(ports)
+                    if previous == ports:
+                        raise
+        else:
+            self.compose("up", "-d")
         if first:
             self.compose("restart", "3xui", quiet=True)
         if self.compose("exec", "-T", "3xui", "/app/x-ui", "-v", capture=True) != self.VERSION:

@@ -10,6 +10,7 @@ from uuid import UUID
 from setupvps import installer, profiles
 from setupvps.desktop.backend import DesktopBackend
 from setupvps.log import RunLog
+from setupvps.server.provision import binding_snapshot
 from . import server_drill
 from .availability import Monitor, PORTS, PUBLIC, containers
 
@@ -78,7 +79,8 @@ def snapshot(vm):
     for line in result:
         cid, started, count, status, policy, ports, networks = line.split(" ", 6)
         vm.require(status == "running" and policy in ("always", "unless-stopped") and count == "0", "restart policy")
-        data.append((cid, count, policy, json.loads(ports), json.loads(networks)["test-net"]["NetworkID"], started))
+        data.append((cid, count, policy, binding_snapshot(json.loads(ports)),
+                     json.loads(networks)["test-net"]["NetworkID"], started))
     vm.require(vm.console("curl -fsS http://127.0.0.1:41004/") == vm.sentinel, "private local service and data")
     return data
 
@@ -121,8 +123,19 @@ def paused_update(vm, args, attempt, monitor, preinstalled):
     if preinstalled:
         monitor.stage = "reboot"
         vm.require(vm.console("systemctl reboot --no-block && echo OK") == "OK", "authorized external reboot")
-        time.sleep(6)
-        vm.guest_release()
+        # A reboot may still be shutting down when the console next answers.
+        # Do not stop timing until this guest has proved a different boot.
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                current = vm.console("cat " + vm.BOOT, timeout=5, booting=True)
+                if UUID(current) != UUID(original):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(2)
+        else:
+            raise TimeoutError("External boot transition")
         monitor.end_reboot()
         attempt()
     else:
@@ -153,7 +166,7 @@ def finish(vm, state, preinstalled, monitor):
     actual = json.loads(vm.console("cat /var/lib/setup-vps/ports.json"))
     vm.require(actual == {k: v for k, v in ports.items() if k != "local"}, "effective ports persisted")
     vm.require(before == snapshot(vm), "no restart during addition or retry")
-    script(vm, "docker run -d --name test-later --network test-net -p 41007:8000 "
+    script(vm, "docker run -d --name test-later --restart unless-stopped --network test-net -p 41007:8000 "
                "python:3.12-alpine python -m http.server 8000\n"
                "python3 -IB /usr/local/libexec/setup-vps/ingress.py --sync")
     vm.forward(41007)
@@ -167,11 +180,24 @@ def finish(vm, state, preinstalled, monitor):
         # Exercise the actual replacement with a test-only tunnel inbound and random payloads.
         server_drill.PORT = ports["inbound"]
         server_drill.seed(vm, state, backend)
-        server_drill.traffic(vm, server_drill.forward_traffic(vm))
+        endpoints = server_drill.forward_traffic(vm)
+        server_drill.traffic(vm, endpoints)
     finally:
         backend.close()
     vm.verify_health(state["apps"])
     vm.require(before == snapshot(vm), "unchanged workloads after traffic")
+    if not preinstalled:
+        # Docker-first adds the panel after the configured updater reboot.
+        # Independently authorize a later boot to check the replacement survives.
+        monitor.stage = "reboot"
+        server_drill.reboot(vm, state)
+        monitor.end_reboot()
+        restored = snapshot(vm)
+        vm.require([row[:-1] for row in before] == [row[:-1] for row in restored], "services after later boot")
+        before = restored
+        vm.require(actual == json.loads(vm.console("cat /var/lib/setup-vps/ports.json")), "ports after later boot")
+        server_drill.traffic(vm, endpoints)
+        vm.report("Additional authorized boot preserved replacement and traffic")
     monitor.observe("after", 60)
     vm.require(snapshot(vm) == before and monitor.http_status(41007), "final service and data checks")
     vm.report("Final reachability, sentinel, original bindings and zero unintended restarts verified")

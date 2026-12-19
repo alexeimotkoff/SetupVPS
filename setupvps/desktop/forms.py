@@ -102,8 +102,11 @@ class ApplicationChoices(QFrame):
                     "Adds the speedtest command on the VPS. Setup checks the version without running a speed test. "
                     "You can retry a failed installation later.",
                 ))
-            check.setChecked(app_id in selected or app_id in self.installed)
-            check.setEnabled(app_id not in self.installed and app_id not in locked)
+            recheck = app_id == applications.DOCKER_APP and app_id in self.installed
+            if recheck:
+                check.setText(tr("Проверить установленный Docker Engine и CLI", "Verify installed Docker Engine and CLI"))
+            check.setChecked(app_id in selected or (app_id in self.installed and not recheck))
+            check.setEnabled((app_id not in self.installed or recheck) and app_id not in locked)
             layout.addWidget(check)
             self.checks[app_id] = check
             self._editors[app_id] = {}
@@ -125,13 +128,24 @@ class ApplicationChoices(QFrame):
         layout.addWidget(label(tr(
             "Разрешить проверки TCP с этого ПК (порты через запятую, необязательно)",
             "Allow TCP checks from this PC (optional comma-separated ports)")))
-        self.endpoints = line("", "443, 8443")
-        self.endpoints.setObjectName("approvedTcpPorts")
-        layout.addWidget(self.endpoints)
+        self._endpoints = line("", "443, 8443")
+        self._endpoints.setObjectName("approvedTcpPorts")
+        layout.addWidget(self._endpoints)
         layout.addStretch()
 
+    def copy_checks(self, source):
+        self._endpoints.setText(source._endpoints.text())
+
+    def approved_ports(self):
+        try:
+            return installer.availability.endpoints(self._endpoints.text())
+        except ValueError:
+            self._endpoints.setFocus()
+            raise
+
     def selected(self):
-        return [key for key, check in self.checks.items() if check.isChecked() and key not in self.installed]
+        return [key for key, check in self.checks.items() if check.isChecked() and
+                (key not in self.installed or key == applications.DOCKER_APP)]
 
     def values(self, ids):
         result = {}
@@ -412,7 +426,7 @@ class InstallForm(QWidget):
         form.auth.setCurrentIndex(self.auth.currentIndex())
         form.initial_port.setValue(self.initial_port.value())
         if not self.recovery:
-            form.applications.endpoints.setText(self.applications.endpoints.text())
+            form.applications.copy_checks(self.applications)
             form.remember.setChecked(self.remember.isChecked())
         step = self.steps.currentIndex()
         form.set_step(step)
@@ -553,9 +567,9 @@ class InstallForm(QWidget):
         remember = not self.recovery and self.remember.isChecked()
         include_secret = not self.secured or remember
         try:
-            checks = () if self.recovery else installer.availability.endpoints(self.applications.endpoints.text())
+            checks = () if self.recovery else self.applications.approved_ports()
         except ValueError as error:
-            return self.invalid(self.applications.endpoints, str(error))
+            return self.invalid(self.applications, str(error))
         self.submitted.emit({
             **({"check_tcp": checks} if checks else {}),
             "host": self.host.text().strip(), "alias": self.alias.text().strip(),
@@ -800,7 +814,7 @@ class AddApplicationsDialog(FormDialog):
     def validate(self):
         self.requested = self.applications.selected()
         try:
-            self.check_tcp = installer.availability.endpoints(self.applications.endpoints.text())
+            self.check_tcp = self.applications.approved_ports()
             self.options = installer.application_settings(self.requested, self.applications.values(self.requested),
                                                           initial_port=self.ssh_port)
         except ValueError as error:

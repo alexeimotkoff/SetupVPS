@@ -952,6 +952,10 @@ def shared_policy():
     return mode.exists() and mode.read_text().strip() == "shared"
 
 
+def preserve_ufw():
+    return shared_policy() or ((DATA / "ingress-mode").exists() and Path("/etc/setup-vps/ingress.active").exists())
+
+
 def inspect_objects(kind, ids):
     objects = []
     for pos in range(0, len(ids), 50):
@@ -962,6 +966,12 @@ def inspect_objects(kind, ids):
             raise RuntimeError(tr("Неполный ответ Docker.", "Incomplete Docker inspection."))
         objects.extend(rows)
     return objects
+
+
+def binding_snapshot(ports):
+    # Docker can enumerate IPv4 and IPv6 bindings in a different order at boot.
+    return {key: sorted(values or [], key=lambda row: (row["HostIp"], row["HostPort"]))
+            for key, values in (ports or {}).items()}
 
 
 def workload_snapshot(panel):
@@ -990,7 +1000,8 @@ def workload_snapshot(panel):
         result[row["Id"]] = dict(status=state["Status"], health=(state.get("Health") or {}).get("Status"),
                                  restarts=row["RestartCount"], started=state["StartedAt"],
                                  policy=row["HostConfig"]["RestartPolicy"]["Name"],
-                                 ports=network.get("Ports"), configured=row["HostConfig"].get("PortBindings"),
+                                 ports=binding_snapshot(network.get("Ports")),
+                                 configured=binding_snapshot(row["HostConfig"].get("PortBindings")),
                                  networks=sorted(network.get("Networks") or {}))
     nets = command("docker", "network", "ls", "-q", "--no-trunc", capture=True, timeout=20).splitlines()
     bridge = False
@@ -1070,7 +1081,8 @@ class WorkloadGuard:
                 raise RuntimeError(tr("Таблица inet setup_vps уже занята.", "The inet setup_vps table already exists."))
             if not known and (policy or running or Path("/var/lib/docker").exists()):
                 atomic(mode, "shared")
-            elif self.panel or "docker" in self.request["state"].get("apps", []):
+            elif (not known or not (DATA / "panel-configured").exists()) and (
+                    self.panel or "docker" in self.request["state"].get("apps", [])):
                 atomic(mode, "managed")
         if self.baseline is not None:
             bad = sum(row["health"] == "unhealthy" or row["status"] != "running"
@@ -1091,11 +1103,23 @@ class WorkloadGuard:
             return
         saved = json.loads(snapshot.read_bytes())
         changed = saved["boot"] != boot_id()
-        compare_workloads(saved["containers"], self.baseline or {}, rebooted=changed)
+        # SSH often starts before Docker and its health checks. Wait only for
+        # recovery across a confirmed boot transition. Never retry a live loss.
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                compare_workloads(saved["containers"], self.baseline or {}, rebooted=changed)
+                break
+            except RuntimeError:
+                if not changed or time.monotonic() >= deadline:
+                    raise
+                time.sleep(2)
+                if command("systemctl", "is-active", "--quiet", "docker.service", check=False, quiet=True) == 0:
+                    self.baseline = workload_snapshot(self.panel)
         if changed:
             snapshot.unlink()
 
-    def check(self):
+    def check(self, *, local_only=False):
         if self.baseline is None and Path("/var/run/docker.sock").exists() and shutil.which("docker"):
             if command("systemctl", "is-active", "--quiet", "docker.service", check=False, quiet=True) == 0:
                 self.baseline = {}
@@ -1104,9 +1128,9 @@ class WorkloadGuard:
             compare_workloads(self.baseline, observed)
             for identifier, row in observed.items():
                 self.baseline.setdefault(identifier, row)
-        if self.remote:
+        if self.remote and not local_only:
             event(check_services=True)
-            if sys.stdin.buffer.readline(64) != b"SERVICES OK\n":
+            if not select.select([sys.stdin.buffer], [], [], 30)[0] or sys.stdin.buffer.readline(64) != b"SERVICES OK\n":
                 raise RuntimeError(tr("ПК не подтвердил доступность сервисов.",
                                       "The workstation did not confirm service reachability."))
 
@@ -1125,6 +1149,11 @@ def protect_workloads(request):
     token = ACTIVE_GUARD.set(guard)
     try:
         yield
+    except Exception:
+        # The SSH pipe can be the cause of the failure. Still verify the local
+        # result after rollback without waiting on the disconnected client.
+        guard.check(local_only=True)
+        raise
     finally:
         ACTIVE_GUARD.reset(token)
 
@@ -1195,7 +1224,8 @@ def assigned_ports(path, initial, vpn_port=None, *, apps=("3x-ui",), extend=Fals
                                 "The VPS already reserved VPN port {}. Retry with that port.").format(ports["inbound"]))
         if complete and (vpn_port is None or "inbound" in ports):
             return ports
-    if vpn_port is not None and ("inbound" not in roles or type(vpn_port) is not int or vpn_port == SUBSCRIPTION_PORT):
+    if vpn_port is not None and ("inbound" not in roles or type(vpn_port) is not int
+                                 or not 1 <= vpn_port <= 65535 or vpn_port == SUBSCRIPTION_PORT):
         raise ValueError(tr("Недопустимый порт VPN.", "Invalid VPN port."))
     reserved = docker_reserved_ports()
     if vpn_port in reserved and vpn_port != initial and vpn_port not in ports.values():
@@ -2682,7 +2712,23 @@ def prepare_system(installation, arch, *, speedtest=True):
 def reboot_consent(stream):
     # A saved checkpoint alone never grants permission. EOF, old clients and
     # ambiguous responses are safe even after SSH has cut over.
-    return stream.readline(64) == b"STATE SAVED\n" and stream.readline(64) == b"REBOOT NOW\n"
+    def expired(*_):
+        raise TimeoutError
+
+    # A buffered read can consume both lines in one system call. A second
+    # select() on the descriptor would miss consent already in that buffer.
+    timed = hasattr(signal, "SIGALRM") and stream is getattr(sys.stdin, "buffer", None)
+    if timed:
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.alarm(200)
+    try:
+        return stream.readline(64) == b"STATE SAVED\n" and stream.readline(64) == b"REBOOT NOW\n"
+    except (TimeoutError, OSError):
+        return False
+    finally:
+        if timed:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def reboot_system(before, confirm=True):
@@ -2710,6 +2756,8 @@ def reboot_system(before, confirm=True):
         atomic(DATA / "workloads-before-reboot.json", json.dumps({"boot": before, "containers": guard.baseline}))
     event(reboot=before)
     if not confirm or not reboot_consent(sys.stdin.buffer):
+        if guard:
+            guard.check(local_only=True)
         event(deferred=True)
         return
     if boot_id() != before:
@@ -3165,14 +3213,16 @@ def configure_fail2ban(ports):
     atomic(Path("/etc/fail2ban/jail.d/setup-vps.local"), body, 0o644)
     command("fail2ban-client", "-t", quiet=True)
     command("systemctl", "enable", "--now", "fail2ban")
-    if shared_policy():
-        command("fail2ban-client", "reload", "sshd")
-    else:
+    shared = shared_policy()
+    if not shared:
         command("systemctl", "restart", "fail2ban")
     # The Type=simple service becomes active before its socket and sshd jail are ready.
     deadline = time.monotonic() + 30
     while True:
         try:
+            if shared:
+                command("fail2ban-client", "reload", "sshd", quiet=True, timeout=10)
+                shared = False
             command("fail2ban-client", "status", "sshd", quiet=True,
                     timeout=max(1, deadline - time.monotonic()))
             return
@@ -3669,10 +3719,10 @@ def apply_ssh_policy(journal, record, port, username, *, resume):
 
 def change_access(token, action, options):
     with access_step(token) as (journal, record):
-        if action in ("allow-ssh", "firewall") and not shared_policy():
+        if action in ("allow-ssh", "firewall") and not preserve_ufw():
             command("/usr/bin/python3", "-IB", journal.with_name("ingress.py"), "--check-ufw")
         if action == "allow-ssh":
-            if not shared_policy():
+            if not preserve_ufw():
                 command("ufw", "prepend", "allow", f"{options['port']}/tcp")
         elif action in ("switch-ssh", "resume-ssh"):
             apply_ssh_policy(journal, record, options["port"], options["username"], resume=action == "resume-ssh")
@@ -3694,7 +3744,7 @@ def change_access(token, action, options):
                 install_server_assets(options["assets"], ports, defer_publication=True)
             order_firewall_boot()
             command("systemctl", "daemon-reload")
-            if not shared_policy():
+            if not preserve_ufw():
                 command("ufw", "prepend", "allow", f"{ports['ssh']}/tcp")
             command("/usr/bin/python3", "-IB", INGRESS, "--install")
         else:
@@ -3986,7 +4036,8 @@ def commit_ports(record, ports, *, adding, previous=None):
         record["port_update"] = {"old": previous, "new": ports}
     atomic(journal, json.dumps(record))
     atomic(DATA / "ports.json", json.dumps(ports))
-    confirm_ports(ports, apps=record["apps"] if adding else None, changes=record.get("port_changes", []) if record["app_status"].get("3x-ui") == "pending" else ())
+    changes = record.get("port_changes", []) if record["app_status"].get("3x-ui") == "pending" else ()
+    confirm_ports(ports, apps=record["apps"] if adding else None, changes=changes)
 
 
 def finish_port_update(record, state):
@@ -4008,6 +4059,8 @@ def finish_port_update(record, state):
         if pending.read_text() not in (before, after):
             raise ValueError(tr("Изменён порт VPN.", "The pending VPN port changed."))
         atomic(pending, after)
+        if old.get("panel") != new["panel"]:
+            command("/usr/bin/python3", "-IB", INGRESS, "--sync")
     record.pop("port_update")
     atomic(DATA / "applications.json", json.dumps(record))
 
@@ -4044,8 +4097,14 @@ def reserve_ports(req, record, roles, initial, *, adding=False, avoid=()):
 
 def repair_publication(handler, record, ports, adding, conflicts):
     req = handler.request
+    # A bind failure can leave our own *unstarted* Compose container behind.
+    # Require the same project, service and mounts as the workload guard.
+    identifier = command("docker", "ps", "-aq", "--no-trunc", "--filter", "name=^/3xui_app$", capture=True)
+    if identifier:
+        workload_snapshot(True)
     if (req.get("recovery") or handler.configured() or record["app_status"]["3x-ui"] != "pending"
-            or command("docker", "ps", "-aq", "--filter", "name=^/3xui_app$", capture=True)):
+            or len(record.get("port_changes", [])) >= 8
+            or (identifier and inspect_objects("container", [identifier])[0]["State"]["Status"] != "created")):
         raise ValueError(tr("Занят сохранённый порт. Проверьте конфигурацию Docker.",
                             "A saved port is in use. Check the existing Docker deployment."))
     previous = ports.copy()
@@ -4328,8 +4387,8 @@ def deploy(req):
             if not prepare_ssh(req, ports, provider_accounts):
                 return
             event(phase="firewall", progress=tr(
-                "Включение UFW и фильтра входящих соединений IPv4/IPv6",
-                "Enabling UFW and IPv4/IPv6 ingress filtering",
+                "Проверка правил доступа SetupVPS для IPv4 и IPv6",
+                "Checking SetupVPS access rules for IPv4 and IPv6",
             ))
             hostkey = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
             secure_ingress(req, ports, hostkey, install_assets=True)

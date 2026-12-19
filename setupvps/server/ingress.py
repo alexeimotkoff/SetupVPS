@@ -314,12 +314,13 @@ def save_firewall(folder):
     if manifest.exists():
         saved = json.loads(manifest.read_bytes())
         order = RECOVERY_ROOT / NFT_BOOT_ORDER
-        if str(order) not in saved["files"]:
+        if not saved.get("shared") and str(order) not in saved["files"]:
             # An older installer never changed this drop-in. Capture it before resuming.
             saved["files"][str(order)] = file_record(order)
             replace(manifest, json.dumps(saved))
         return
-    if policy_mode() == "shared":
+    mode = policy_mode()
+    if mode == "shared" or (mode == "managed" and SNAPSHOT.exists()):
         # No UFW hooks, provider chains or sysctls will be changed on this host.
         paths = {RECOVERY_ROOT / name for name in RECOVERY_FILES if "setup-vps" in name}
         paths.update(path for path in unit_links() if path.name == "setup-vps-ingress.service")
@@ -668,7 +669,8 @@ def apply(ssh, ports, install, *, containers=True):
         ufw_settings()
     contents = (nft_rules(ssh, ports, containers=containers) if mode == "legacy" else
                 scoped_rules(ssh, ports, panel=json.loads(PORTS.read_bytes()).get("panel")))
-    if mode != "legacy" and SNAPSHOT.exists() and live_rules() != SNAPSHOT.read_text():
+    installed = SNAPSHOT.exists()
+    if mode != "legacy" and installed and live_rules() != SNAPSHOT.read_text():
         raise RuntimeError(tr("Правила SetupVPS изменены. Проверьте таблицу inet setup_vps.",
                               "SetupVPS rules changed. Check the inet setup_vps table."))
     CONFIG.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -677,7 +679,7 @@ def apply(ssh, ports, install, *, containers=True):
     run("nft", "-f", "-", data=contents)
     replace(CONFIG, contents)
     replace(SNAPSHOT, live_rules())
-    if mode == "shared" or (mode == "managed" and not install):
+    if mode == "shared" or (mode == "managed" and (installed or not install)):
         if install:
             run("systemctl", "enable", "--now", "setup-vps-ingress.service")
         return verify(ssh, ports, containers=containers)

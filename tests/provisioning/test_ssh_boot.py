@@ -406,7 +406,7 @@ class SshRebootTests(unittest.TestCase):
         self.assertNotIn("speedtest_status", self.state)
         self.log.note.assert_any_call("Speedtest by Ookla 1.2")
 
-    def configured_update(self, events, code, probes):
+    def configured_update(self, events, code, probes, *, choice="now"):
         self.session.stdout = server_output("SETUPVPS-SU " + INSTALLATION + "\nSETUPVPS-ROOT-READY", events)
         if any("reboot" in event for event in events):
             probes.insert(1, (0, f"{INSTALLATION}\n{OLD_BOOT}\n{INSTALLATION}\n{OLD_BOOT}\n"))
@@ -414,7 +414,7 @@ class SshRebootTests(unittest.TestCase):
         replies = [subprocess.CompletedProcess("ssh", rc, out.encode()) for rc, out in probes]
         with patch.object(installer, "staged_system_update", return_value=contextlib.nullcontext("update")), \
                 patch.object(subprocess, "run", side_effect=replies), patch.object(installer.time, "sleep"):
-            installer.update_configured_system("192.0.2.1", "identity", None, self.state, Path("state"), self.log, reboot="now")
+            installer.update_configured_system("192.0.2.1", "identity", None, self.state, Path("state"), self.log, reboot=choice)
 
     def test_configured_update_retries_disconnected_probes_and_waits_for_a_new_boot(self):
         initial = f"{INSTALLATION}\n{OLD_BOOT}\n"
@@ -426,6 +426,23 @@ class SshRebootTests(unittest.TestCase):
                 self.configured_update([{"reboot": OLD_BOOT}], session_code, probes)
                 self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
                 self.assertNotIn("os_reboot_from", self.state)
+
+    def test_configured_defer_again_then_manual_reboot(self):
+        self.state.update(verified=True, speedtest=False)
+        marker = f"{INSTALLATION}\n{OLD_BOOT}\n"
+        for choice in ("defer", lambda _: None):
+            self.session.stdin.reset_mock()
+            self.configured_update([{"reboot": OLD_BOOT}, {"deferred": True}], 0,
+                                   [(0, marker + marker)], choice=choice)
+            self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
+            self.assertNotIn("os_update_boot", self.state)
+            self.session.stdin.write.assert_any_call(b"STATE SAVED\n")
+            self.session.stdin.write.assert_called_with(b"DEFER\n")
+        self.session.stdin.reset_mock()
+        self.configured_update([], 0, [(0, f"{INSTALLATION}\n{NEW_BOOT}\n" + marker)])
+        self.assertEqual(self.state["os_update_boot"], NEW_BOOT)
+        self.assertNotIn("os_reboot_from", self.state)
+        self.session.stdin.write.assert_not_called()
 
     def test_configured_update_rejects_a_disconnect_before_the_reboot_event(self):
         with self.assertRaisesRegex(ValueError, "кодом 4294967295"):

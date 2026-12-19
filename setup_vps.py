@@ -264,7 +264,7 @@ def main():
                 raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
             present = installed_apps(state)
             if args.add_apps == "":
-                available = tuple(app_id for app_id in APPLICATIONS if app_id not in present)
+                available = tuple(app_id for app_id in APPLICATIONS if app_id not in present or app_id == "docker")
                 args.add_apps = prompt_applications(available, installed=present)
                 if args.add_apps:
                     args.app_settings = prompt_app_settings(

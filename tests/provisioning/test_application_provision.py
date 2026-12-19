@@ -188,7 +188,7 @@ class ApplicationProvisionTests(unittest.TestCase):
 
                 def command(*args, **kwargs):
                     nonlocal enabled
-                    if args == ("docker", "buildx", "version"):
+                    if args in (("docker", "buildx", "version"), ("systemctl", "is-active", "--quiet", "docker.service")):
                         return 0
                     if args == ("systemctl", "is-enabled", "docker.service"):
                         return enabled

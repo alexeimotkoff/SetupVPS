@@ -491,6 +491,8 @@ def exercise_speedtest(scenario, state):
             require(panel_snapshot(state) == panel, "panel preserved on addition")
         else:
             panel = panel_snapshot(state, seed=True)
+    elif "docker" in state["apps"]:
+        require(console("test ! -d /root/3x-ui && docker info >/dev/null && echo OK") == "OK", "Docker without panel")
     else:
         require(console("test ! -d /root/3x-ui && ! command -v docker && echo OK") == "OK", "no panel or Docker")
     binary = verify_speedtest(state)
@@ -521,7 +523,7 @@ def exercise_speedtest(scenario, state):
     after = listeners()
     if after != before:
         low, high = map(int, console("cat /proc/sys/net/ipv4/ip_local_port_range").split())
-        require(panel and containerd_port_changed(before, after, low, high), "unchanged listeners after reboot")
+        require((panel or "docker" in state["apps"]) and containerd_port_changed(before, after, low, high), "unchanged listeners after reboot")
         report("Only the ephemeral loopback port owned by containerd changed")
     report("Post-install reboot passed with intact SSH, application state and listeners")
 
@@ -569,6 +571,7 @@ def smoke(distro, port, scenario):
         "panel": "3x-ui", "add-both": "none", "add-panel": "speedtest", "source": "3x-ui", "target": "3x-ui",
         "original": "3x-ui", "fresh": "3x-ui", "maintenance": "3x-ui",
         "docker": "docker", "preinstalled": "3x-ui,docker",
+        "docker-speedtest": "docker,speedtest", "all": "docker,speedtest,3x-ui",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
                            bootstrap_key=HOME / "provider", username="vpsuser", apps=selected, reboot="now")
@@ -622,7 +625,7 @@ def smoke(distro, port, scenario):
         if firewall:
             require(console("cat /var/lib/setup-vps/installation") == state["installation"], "installation ID")
             proved = True
-            report("Fresh SSH login through active UFW and nftables passed")
+            report("Fresh SSH login through the active firewall passed")
         return ok
 
     def phase(name, checkpoint):
@@ -709,7 +712,7 @@ def smoke(distro, port, scenario):
     if scenario in ("source", "target", "original", "fresh", "maintenance"):
         from .server_drill import drill
         return drill(sys.modules[__name__], scenario, Path(os.environ["SETUPVPS_DRILL"]))
-    if scenario in ("ssh", "speedtest"):
+    if scenario in ("ssh", "speedtest", "docker-speedtest"):
         from .server_drill import metadata_only
         metadata_only(sys.modules[__name__])
     if scenario == "panel":
@@ -751,12 +754,23 @@ if __name__ == "__main__":
                         code = re.search(r"exit code: (\d{1,3})\b", line)
                         if code:
                             report("Build step exit " + code[1])
+            for field in ("health", "status", "restarts", "ports", "configured", "networks", "started", "policy"):
+                if f"({field})." in diagnostic:
+                    report("Workload check " + field)
+            for label in ("fail2ban-client", "apt-get", "docker inspect", "docker compose", "docker buildx",
+                          "systemctl", "nft", "dpkg", "ufw", "python3", "ssh", "docker"):
+                failure = re.search(re.escape(label) + r"(?: [a-z-]+)? (?:exited with code|завершился с кодом) (\d+)",
+                                    diagnostic)
+                if failure:
+                    report(f"Guest command {label} exit {failure[1]}")
             for hint in ("APT", "certificate", "resolve", "timed out", "403 Forbidden", "host key",
                          "permission denied", "systemctl", "ufw", "sshd", "nft", "Secret Service",
                          "429", "toomanyrequests", "network is unreachable", "connection reset", "unexpected EOF",
                          "failed to fetch", "failed to solve", "no space left", "npm error", "proxy.golang.org",
                          "registry-1.docker.io", "auth.docker.io", "failed to authorize", "failed to resolve source metadata",
                          "failed to fetch anonymous token", "unexpected status", "unauthorized", "denied", "forbidden",
+                         "no installation candidate", "unmet dependencies", "could not get lock", "not installable",
+                         "blocked", "Protected service", "unable to correct", "unable to locate package",
                          "temporary error", "try again later", "unable to select packages", "temporary failure",
                          "alpinelinux.org", "registry.npmjs.org", "npm ERR!", "ECONNRESET", "EAI_AGAIN", "go: ",
                          "DockerInit.sh", "curl: (", "failed to resolve reference", "network error", "I/O timeout",

@@ -144,6 +144,8 @@ class Monitor:
             raise AssertionError("Invalid availability evidence")
 
     def end_reboot(self):
+        # Only samples taken on the new boot can establish recovery.
+        self.recovered.clear()
         deadline = time.monotonic() + 180
         while set(self.probes) != self.recovered or self.failure:
             if time.monotonic() >= deadline:

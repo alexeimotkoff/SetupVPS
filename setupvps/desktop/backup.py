@@ -588,8 +588,8 @@ class ServerDialog(FileDialog):
         self.submit.setText(tr("Проверить", "Check") if action in ("plan", "fresh") else action_title(action))
         notice = {
             "export": (scope() + tr(" Панель и VPN ненадолго остановятся.", " Panel and VPN will stop briefly.")
-                       if self.panel else tr("Только сведения об установке SSH и Speedtest. Данных панели нет.",
-                                             "SSH and Speedtest metadata only. No panel data.")) + tr(
+                       if self.panel else tr("Только сведения об установке. Данные контейнеров и томов Docker не входят в копию.",
+                                             "Installation metadata only. Docker container and volume data are excluded.")) + tr(
                 " Пароль от 12 до 1024 символов. Сохраните его отдельно.",
                 " Use 12 to 1024 characters for the password. Store it separately."),
             "verify": tr("Проверка .svbackup без подключения к VPS.", "Verify .svbackup without contacting a VPS."),

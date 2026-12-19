@@ -2005,8 +2005,8 @@ def add_applications(alias, requested, log, *, app_settings=None, unlock=None, e
         alias = statepath.stem
         state.update(profiles.read_state(statepath, protect_legacy=True, expected_installation=expected_installation,
                                          expected_host=expected_host))
-        if not state.get("verified"):
-            raise ValueError(tr("Сначала завершите настройку VPS.", "Complete initial VPS setup first."))
+        if not state.get("verified") or state.get("os_reboot_from"):
+            raise ValueError(tr("Сначала завершите настройку VPS.", "Complete VPS setup first."))
         if profiles.backup_directory(private, alias, state).exists():
             raise ValueError(tr("Для этого алиаса прерван локальный откат.",
                                 "Local rollback was interrupted for this alias."))

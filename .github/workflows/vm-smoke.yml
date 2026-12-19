@@ -25,6 +25,10 @@ jobs:
             scenario: add-both
           - guest: debian13
             scenario: add-panel
+          - guest: debian13
+            scenario: docker-speedtest
+          - guest: ubuntu
+            scenario: all
     steps:
       - uses: actions/checkout@v4
         with:
