@@ -66,7 +66,7 @@ def send_windows_notification(title, message, clicked):
 
 
 def main():
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QSettings, QTimer
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
@@ -114,7 +114,8 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         # Never inspect the operator's SSH profiles or unlock their keyring when testing a build.
         temp = Path(directory)
-        window = MainWindow(DesktopBackend(temp / "ssh"))
+        settings = QSettings(str(temp / "desktop.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(DesktopBackend(temp / "ssh"), settings=settings)
         window.show()
         if sys.platform == "win32":
             import windows_toasts  # Verify the frozen WinRT bindings without sending a notification.

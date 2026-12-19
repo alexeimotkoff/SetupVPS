@@ -759,9 +759,9 @@ class ProfilePage(QWidget):
 class MainWindow(QMainWindow):
     notification_clicked = Signal()
 
-    def __init__(self, backend=None):
+    def __init__(self, backend=None, *, settings=None):
         super().__init__()
-        self.settings = QSettings("SetupVPS", "Desktop")
+        self.settings = QSettings("SetupVPS", "Desktop") if settings is None else settings
         saved_language = self.settings.value("language", "system")
         self.language_preference = saved_language if saved_language in ("ru", "en") else "system"
         apply_language(self.language_preference)
