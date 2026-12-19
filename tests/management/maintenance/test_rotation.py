@@ -110,6 +110,34 @@ class RotationTests(ProfileCase):
                 self.assertEqual(self.apply(), "kept")
         self.assertTrue(self.key.exists())
 
+    def test_remove_keeps_an_instance_key_referenced_by_an_included_alias(self):
+        other = self.ssh / "extras"
+        other.write_text(f'Host other\n    IdentityFile "{self.key.as_posix()}"\n'
+                         f'    UserKnownHostsFile "{self.hosts.as_posix()}"\n', encoding="utf8")
+        original = self.key.read_bytes(), self.pub.read_bytes()
+        pins = self.hosts.read_bytes()
+        with patch.object(rotation.openssh, "forget_agent_key") as unload:
+            self.backend.delete_profile(self.selected, lambda _: None)
+        self.assertFalse(self.statefile.exists())
+        self.assertEqual(self.config.read_bytes(), self.other)
+        self.assertEqual((self.key.read_bytes(), self.pub.read_bytes()), original)
+        self.assertEqual(self.hosts.read_bytes(), pins)
+        unload.assert_not_called()
+
+    def test_remove_keeps_a_key_referenced_with_an_openssh_token(self):
+        pattern = self.key.with_name("ssh_%r")
+        (self.ssh / "extras").write_text(f'Host other\n    User demo\n    IdentityFile "{pattern.as_posix()}"\n')
+        original = self.key.read_bytes()
+        self.backend.delete_profile(self.selected, lambda _: None)
+        self.assertEqual(self.key.read_bytes(), original)
+
+    def test_unrelated_openssh_tokens_do_not_leave_instance_files_behind(self):
+        (self.ssh / "extras").write_text(f'Host other\n    User demo\n    IdentityFile "{self.ssh.as_posix()}/%r"\n'
+                                         f'    UserKnownHostsFile "{self.ssh.as_posix()}/%h"\n', encoding="utf8")
+        with patch.object(rotation.openssh, "forget_agent_key"):
+            self.backend.delete_profile(self.selected, lambda _: None)
+        self.assertFalse(self.key.parent.exists())
+
     def test_replay_each_checkpoint_and_verify_portable_profile(self):
         journal = profiles.rotation_path(self.store, "demo")
         atomic = profiles.atomic

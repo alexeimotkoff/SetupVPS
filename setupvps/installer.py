@@ -924,6 +924,11 @@ def install(args, log, *, guard=None):
             pinfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             for path in (identity, Path(str(identity) + ".pub"), pinfile):
                 profiles.plain_path(path)
+            # An unsuccessful CLI retry must not relabel an existing provider pin.
+            if (desktop is None and not state.get("cutover") and not state.get("verified")
+                    and (args.initial_port != 22 or "initial_port" in state.get("desktop", {}))
+                    and (not pinfile.exists() or not pinfile.stat().st_size)):
+                state.setdefault("desktop", {})["initial_port"] = args.initial_port
         if (recovering_path or state.get("key")) and not identity.is_file():
             raise ValueError(tr(
                 "Восстановите исходный SSH-ключ {}",

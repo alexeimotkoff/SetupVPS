@@ -150,6 +150,28 @@ class ApplicationsTests(unittest.TestCase):
         self.assertNotIn("vpn_port", state)
         self.assertNotIn("panel_password", state)
 
+    def test_cli_interrupted_on_nonstandard_provider_port_keeps_backup_pin(self):
+        private = Path.home() / ".ssh/vps-setup"
+        args = SimpleNamespace(host="203.0.113.10", alias="demo", username="operator",
+                               bootstrap_user="root", initial_port=2222, apps=[])
+        with RunLog(private, "demo", lambda _: None) as log, \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", return_value="ssh-ed25519 AAAA"), \
+                patch.object(installer, "provision", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            installer.install(args, log)
+        state = profiles.read_state(private / "demo.state")
+        self.assertEqual(state.get("desktop", {}).get("initial_port", 22), 2222)
+        key = private.parent / profiles.identity_relative("demo", state)
+        key.write_bytes(b"fixture")
+        key.with_name("known_hosts").write_text("[203.0.113.10]:2222 ssh-ed25519 AAAA\n")
+        args.initial_port = 2223
+        with RunLog(private, "demo", lambda _: None) as log, \
+                patch.object(openssh, "ssh_config", return_value={}), \
+                patch.object(openssh, "public_key", return_value=state["key"]), \
+                patch.object(installer, "provision", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            installer.install(args, log)
+        self.assertEqual(profiles.read_state(private / "demo.state")["desktop"]["initial_port"], 2222)
+
     def test_only_new_panel_plans_get_separate_credentials_before_ssh(self):
         private = Path.home() / ".ssh/vps-setup"
         for index, apps in enumerate((["speedtest"], ["3x-ui"], ["3x-ui", "speedtest"])):
