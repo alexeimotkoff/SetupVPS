@@ -26,7 +26,7 @@ For provider-key authentication, add `--bootstrap-key "C:\Keys\provider.key"`. W
 
 Before starting an installation, identify the target IP and alias to the operator and make sure their request covers provisioning it. Setup creates accounts, changes SSH and firewall rules, upgrades packages and reboots the VPS. Use an operator-visible private terminal for secrets and the final credential block. If the available terminal captures output in chat, give the operator the exact command to run in their own PowerShell. Passwords, key contents, passphrases, client links and QR codes belong in the operator's local session.
 
-When OpenSSH asks about first contact, have the operator compare the fingerprint with the provider's and enter `yes` on a match. The new SSH key passphrase is optional. If the provider filters inbound traffic, allow the ports labelled `SSH` and `Xray TCP` in the wizard's port summary at the provider. Let the wizard handle package locks, supported download retries and the reboot.
+The wizard saves the SSH host key on first contact and stops if the saved key changes. The new SSH key passphrase is optional. Initial setup and its retries handle package locks, download retries, reboot, reconnection and verification automatically. Let the wizard finish without asking the operator to monitor it or approve individual steps. If the provider filters inbound traffic, allow the ports labelled `SSH` and `Xray TCP` in the wizard's port summary at the provider.
 
 ## Verify or resume
 

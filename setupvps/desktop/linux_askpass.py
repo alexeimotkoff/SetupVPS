@@ -15,7 +15,7 @@ def _prompts(kind, target):
     if kind == "password":
         return {name + b"'s password:"}
     if kind == "read":
-        return {b"Enter passphrase:"}
+        return {b"Enter passphrase:", b'Enter passphrase for "' + name + b'":'}
     if kind == "key":
         # ssh uses %.100s for the key path. ssh-add uses the complete path.
         return {b"Enter passphrase for " + name + b":",

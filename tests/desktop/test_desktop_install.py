@@ -353,6 +353,21 @@ class DesktopInstallTests(unittest.TestCase):
             self.desktop.unlock_profile(state, self.home / "missing")
         self.assertFalse((self.home / "missing").exists())
 
+    def test_keygen_read_accepts_old_and_path_specific_prompts_only(self):
+        key = self.home / "managed key"
+        phrase = "local-fixture-phrase"
+        with self.desktop._askpass("read", key, phrase) as env:
+            for prompt, accepted in (("Enter passphrase: ", True),
+                                     (f'Enter passphrase for "{key}": ', True),
+                                     (f'Enter passphrase for "{key}.other": ', False),
+                                     ("operator@127.0.0.1's password: ", False),
+                                     ("Enter same passphrase again: ", False)):
+                with self.subTest(prompt=prompt):
+                    result = subprocess.run([env["SSH_ASKPASS"], prompt], env=env, stdin=subprocess.DEVNULL,
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, accepted)
+                    self.assertEqual(result.stdout, phrase.encode() + b"\n" if accepted else b"")
+
     def test_initial_console_key_uses_one_phrase_without_starting_an_agent(self):
         key = self.home / "managed"
         phrase = "фраза нового ключа"

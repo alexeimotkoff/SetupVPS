@@ -287,6 +287,15 @@ class InstallRetryTests(DesktopUiCase):
                 {"secured": True}, {"system_ready": self.boot}]
 
     def test_start_installation_reboots_and_verifies_without_another_click(self):
+        self.check_automatic_reboot(managed="")
+
+    def test_protected_key_without_agent_needs_no_input_after_start(self):
+        with patch("setupvps.openssh.agent_available", return_value=False), \
+                patch("setupvps.openssh.agent_identity", return_value=None), \
+                patch("getpass.getpass", side_effect=AssertionError("unexpected passphrase prompt")):
+            self.check_automatic_reboot(managed="managed-fixture")
+
+    def check_automatic_reboot(self, managed):
         self.peer()
         old = str(uuid4())
         self.replies = [self.lost_reply()[:2] + [{"handoff": True}],
@@ -298,7 +307,7 @@ class InstallRetryTests(DesktopUiCase):
             phase = begin(page)
 
             def report(name, checkpoint):
-                self.assertNotEqual(name, "ask_reboot")
+                self.assertNotIn(name, ("ask_reboot", "confirm"))
                 return phase(name, checkpoint)
 
             return report
@@ -306,7 +315,7 @@ class InstallRetryTests(DesktopUiCase):
         with patch("setupvps.openssh.wait_ssh_banner") as wait, \
                 patch("setupvps.reboot.prompt_reboot", side_effect=AssertionError("unexpected terminal prompt")), \
                 patch.object(InstallProgress, "begin", no_reboot_prompt):
-            self.start(managed="")
+            self.start(managed=managed)
         wait.assert_called_once_with("203.0.113.10", 24521, just_rebooted=True)
         self.assertEqual(self.connections[-1][1]["os_reboot_from"], old)
         result = profiles.read_state(self.profile)
