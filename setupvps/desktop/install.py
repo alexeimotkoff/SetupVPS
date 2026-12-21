@@ -4,6 +4,7 @@ import atexit
 import base64
 import contextlib
 import functools
+import getpass
 import hashlib
 import ipaddress
 import os
@@ -246,7 +247,27 @@ def generate_key(path, passphrase):
         ))
 
 
-def _unlock_key(path, fingerprint, passphrase, notify):
+class InstallKey:
+    """Use the supplied passphrase for initial setup without starting a system service."""
+
+    def __init__(self, stack, notify, phrase):
+        self.stack = stack
+        self.note = notify
+        self.phrase = phrase
+
+    def generate(self, staged):
+        if self.phrase is None:
+            self.phrase = getpass.getpass(tr(
+                "Кодовая фраза нового SSH-ключа (Enter — без фразы): ",
+                "New SSH key passphrase (Enter for none): ",
+            ))
+        generate_key(staged, self.phrase)
+
+    def unlock(self, path, fingerprint):
+        return _unlock_key(path, fingerprint, self.phrase, self.note, installation=self.stack)
+
+
+def _unlock_key(path, fingerprint, passphrase, notify, *, installation=None):
     identity = openssh.agent_identity(fingerprint)
     if identity:
         return identity
@@ -257,12 +278,26 @@ def _unlock_key(path, fingerprint, passphrase, notify):
                 "OpenSSH отклонил права доступа к ключу {path}. Оставьте доступ только владельцу (chmod 600).",
                 "OpenSSH rejected the permissions on {path}. Restrict the key to its owner (chmod 600).",
             ).format(path=path))
+    if installation is not None and passphrase is None:
+        passphrase = getpass.getpass(tr("Кодовая фраза SSH-ключа: ", "SSH key passphrase: "))
     if not passphrase:
         raise KeyUnlockRequired(tr(
             "Введите кодовую фразу SSH-ключа {filename}.",
             "Enter the passphrase for SSH key {filename}."
         ).format(filename=path.name))
-    if not openssh.ensure_agent(notify):
+    if installation is not None:
+        if not openssh.agent_available():
+            # Validate the phrase locally before changing SSH, then use it only for this key.
+            with _askpass("read", path, passphrase) as env:
+                result = subprocess.run(["ssh-keygen", "-y", "-f", str(path)], env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, creationflags=openssh.NO_WINDOW, timeout=30)
+            if result.returncode:
+                raise ValueError(tr("Не удалось открыть SSH-ключ. Проверьте кодовую фразу и права доступа.",
+                                    "Cannot unlock the SSH key. Check its passphrase and permissions."))
+            env = installation.enter_context(_askpass("key", path, passphrase))
+            installation.enter_context(openssh.use_install_key(env))
+            return b" ".join(result.stdout.split()[:2])
+    elif not openssh.ensure_agent(notify):
         if sys.platform == "linux":
             raise ValueError(tr(
                 "Запустите ssh-agent в своём сеансе и откройте SetupVPS с доступным SSH_AUTH_SOCK.",
@@ -448,7 +483,7 @@ def run_install(settings, progress, *, on_phase=None, guard=None):
                                expected_installation=settings.get("expected_installation"), desktop=desktop,
                                server_recovery=settings.get("server_recovery"), recovery_plan=settings.get("recovery_plan"),
                                check_tcp=settings.get("check_tcp"),
-                               reboot=lambda notice: on_phase and on_phase("ask_reboot", notice),
+                               configured_reboot=lambda notice: on_phase and on_phase("ask_reboot", notice),
                                confirm_recovery=lambda: on_phase("confirm", "preflight"))
         try:
             return installer.install(args, log, guard=guard)

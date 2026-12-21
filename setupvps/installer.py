@@ -255,7 +255,8 @@ def verify_tunnel(alias, ports, base_path, stderr=None, check_binding=False, *,
         cmd[1:1] = profiles.ssh_options(["StrictHostKeyChecking=yes", "ForwardAgent=no", "HostKeyAlgorithms=ssh-ed25519",
                                 "GlobalKnownHostsFile=none", "UpdateHostKeys=no",
                                 "UserKnownHostsFile=" + profiles.ssh_file_value(pinfile)])
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+    env = openssh.install_key_env(cmd)
+    with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                           creationflags=openssh.NO_WINDOW) as session, \
             openssh.ssh_deadline(session, timeout):
         if check_binding:
@@ -420,8 +421,9 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
         f'test "$(cat /etc/setup-vps-install-id)" = {shlex.quote(installation)} && '
     )
     batch = [ssh[0], "-T", *ssh[1:]]
+    env = openssh.install_key_env(batch)
     result = subprocess.run(
-        [*batch, guard + "exec " + upload], input=source, stdout=subprocess.PIPE, stderr=errors,
+        [*batch, guard + "exec " + upload], env=env, input=source, stdout=subprocess.PIPE, stderr=errors,
         timeout=60, check=False, creationflags=openssh.NO_WINDOW,
     )
     path = result.stdout.strip()
@@ -453,7 +455,7 @@ def staged_system_update(ssh, username, installation, errors, *, unattended=Fals
         # The PTY session may have failed before the login shell installed its cleanup trap.
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
-                [*batch, guard + cleanup], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                [*batch, guard + cleanup], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=errors, timeout=12, check=False, creationflags=openssh.NO_WINDOW,
             )
         raise
@@ -504,8 +506,9 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
             f"if test -f {record}; then cat {record}{version_cmd}; fi"
         )
         try:
+            command = [*ssh, status]
             r = subprocess.run(
-                [*ssh, status],
+                command, env=openssh.install_key_env(command),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=14,
@@ -539,12 +542,14 @@ def update_configured_system(host, identity, trust, state, statepath, log, *, un
                 "Введите пароль root в запросе su в этом терминале.",
                 "Enter the root password at the su prompt in this terminal.",
             ))
+        session = [ssh[0], "-T" if unattended else "-tt", *ssh[1:]]
+        env = openssh.install_key_env(session)
         with log.ssh_stderr() as errors, \
                 staged_system_update(ssh, username, installation, errors,
                                      unattended=unattended, speedtest=speedtest,
                                      apt_security_mirror=saved_apt_mirror(state)) as command, \
                 subprocess.Popen(
-                    [ssh[0], "-T" if unattended else "-tt", *ssh[1:], command],
+                    [*session, command], env=env,
                     stdout=subprocess.PIPE,
                     stderr=errors,
                     stdin=subprocess.PIPE if unattended else None,
@@ -643,8 +648,10 @@ def verify_legacy_panel(host, identity, trust, state, base_path, errors, *, stri
     )
     ssh = (openssh.pinned_connection(host, identity, profiles.installed_known_hosts(trust), state)
            if strict else openssh.resume_connection(host, identity, trust, state))
+    env = openssh.install_key_env(ssh)
     with subprocess.Popen(
-        [*ssh, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, creationflags=openssh.NO_WINDOW,
+        [*ssh, remote], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+        creationflags=openssh.NO_WINDOW,
     ) as session, openssh.ssh_deadline(session, 45):
         if not any(line.strip() == authenticated.encode("ascii") for line in session.stdout):
             raise ValueError(tr(
@@ -732,7 +739,7 @@ def install(args, log, *, guard=None):
     private = sshdir / "vps-setup"
     private.mkdir(mode=0o700, exist_ok=True)
     config = sshdir / "config"
-    with installation_profile(private, alias, guard) as (statepath, state):
+    with installation_profile(private, alias, guard) as (statepath, state), contextlib.ExitStack() as access:
         alias = args.alias = statepath.stem
         if desktop is not None:
             if args.resume and not statepath.is_file():
@@ -935,8 +942,12 @@ def install(args, log, *, guard=None):
                 "Restore the original SSH key {}",
             ).format(identity))
         guard = profiles.lock_file(private / "shared-key.lock") if shared else contextlib.nullcontext()
+        key_auth = desktop
+        if not state.get("verified"):
+            from .desktop.install import InstallKey
+            key_auth = InstallKey(access, log.note, desktop.key_passphrase if desktop is not None else None)
         with guard, log.ssh_stderr() as errors:
-            pub = openssh.public_key(identity, errors, desktop=desktop)
+            pub = openssh.public_key(identity, errors, desktop=key_auth)
         if state.get("key") not in (None, pub):
             raise ValueError(tr(
                 "Локальный ключ отличается от исходного ключа установки",
@@ -1060,9 +1071,12 @@ def install(args, log, *, guard=None):
                     )
         elif needs_system_update:
             unattended = {"unattended": True} if desktop is not None else {}
+            choice = getattr(args, "reboot", None)
+            if desktop is not None and state.get("verified"):
+                choice = args.configured_reboot
             with availability.ServiceChecks(host, getattr(args, "check_tcp", None), log):
                 update_configured_system(host, identity, trust, state, statepath, log,
-                                         reboot=getattr(args, "reboot", None), **unattended)
+                                         reboot=choice, **unattended)
             updated_existing = True
         if state.get("os_reboot_from"):
             log.note(tr("Ожидает перезагрузки. Перезагрузите VPS вручную и продолжите с тем же IP и алиасом.",
@@ -1386,7 +1400,7 @@ def provision(
     options = (
         "ForwardAgent=no",
         "ControlPath=none",
-        "StrictHostKeyChecking=accept-new" if desktop is not None else "StrictHostKeyChecking=ask",
+        "StrictHostKeyChecking=accept-new",
         "ServerAliveInterval=20",
         "ServerAliveCountMax=6",
     )
@@ -1485,6 +1499,8 @@ def provision(
     process = None
     try:
         with auth as env:
+            if resume:
+                env = openssh.install_key_env(remote)
             process = subprocess.Popen(remote, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                                        env=env, creationflags=openssh.NO_WINDOW if desktop is not None or resume else 0)
             sent_password = False
@@ -1786,8 +1802,9 @@ def verify_alias_login(alias, state, errors, *, require_updated_boot=False):
     status = "id -un && cat /etc/setup-vps-install-id /proc/sys/kernel/random/boot_id"
     if require_updated_boot:
         status += " /etc/setup-vps-os-update-v1"
+    command = ["ssh", "-T", *profiles.ssh_options(options), alias, status]
     result = subprocess.run(
-        ["ssh", "-T", *profiles.ssh_options(options), alias, status],
+        command, env=openssh.install_key_env(command),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
         timeout=30, check=False, creationflags=openssh.NO_WINDOW,
     )

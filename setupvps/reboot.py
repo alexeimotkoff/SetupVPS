@@ -91,7 +91,10 @@ def decide_reboot(process, host, state, statepath, before, choice, log):
     process.stdin.flush()
     notice = reboot_notice(host, state)
     log.note(notice)
-    if callable(choice):
+    # Resuming an unfinished installation is still initial setup, even after SSH cutover.
+    if choice is None and not state.get("verified"):
+        now = True
+    elif callable(choice):
         now = choice(notice) is True
     elif choice is None and sys.stdin is not None and sys.stdin.isatty():
         now = prompt_reboot()

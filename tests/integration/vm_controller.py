@@ -575,7 +575,7 @@ def smoke(distro, port, scenario):
         "docker-speedtest": "docker,speedtest", "all": "docker,speedtest,3x-ui",
     }[scenario]))
     args = SimpleNamespace(host=HOST, alias="guest", initial_port=port, bootstrap_user=distro,
-                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected, reboot="now")
+                           bootstrap_key=HOME / "provider", username="vpsuser", apps=selected)
     if scenario == "fresh" and os.environ.get("SETUPVPS_TEST_INSTALLED") == "1":
         from . import installed_wizard, server_drill
 
@@ -638,8 +638,7 @@ def smoke(distro, port, scenario):
 
     def phase(name, checkpoint):
         nonlocal active_phase
-        if name == "ask_reboot":
-            return True  # Explicit authorization for this disposable guest only.
+        require(name != "ask_reboot", "initial setup must reboot automatically")
         active_phase = name
         if name in {"profile", "preflight", "ssh", "firewall", "packages", "reboot", "alias", "speedtest",
                     "build", "database", "panel", "tunnel"}:

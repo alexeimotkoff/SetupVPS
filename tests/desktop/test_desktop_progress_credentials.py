@@ -75,7 +75,7 @@ for index in range(100_000):
                 recheck.checks["docker"].click()
                 self.assertEqual(recheck.selected(), ["docker"])
 
-    def test_reboot_approval_is_required_again_on_each_attempt(self):
+    def test_configured_vps_reboot_approval_is_required_again_on_each_attempt(self):
         for language in ("ru", "en"):
             with self.subTest(language=language), patch.dict(os.environ, SETUPVPS_LANGUAGE=language):
                 _, page = self.progress()

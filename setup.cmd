@@ -21,6 +21,7 @@ set "setup_status=1"
 goto wait_if_interactive
 :finish
 set "setup_status=%errorlevel%"
+if "%setup_status%"=="0" exit /b 0
 :wait_if_interactive
 if "%~1"=="" (
     timeout /t 0 >nul 2>&1 && pause

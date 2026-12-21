@@ -274,7 +274,7 @@ class InstallRetryTests(DesktopUiCase):
             if events is None:
                 os.write(kwargs["stderr"], b"root@203.0.113.10: Permission denied (password).\n")
                 output = b""
-            code = 0 if events and events[-1].get("applied") else 255
+            code = 0 if events and (events[-1].get("applied") or events[-1].get("handoff")) else 255
             return SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(output), wait=lambda timeout=None: code)
 
         for fixture in (patch.object(Path, "home", return_value=home),
@@ -285,6 +285,34 @@ class InstallRetryTests(DesktopUiCase):
     def lost_reply(self):
         return [{"ports": {"ssh": 24521}}, {"check_port": 24521, "final": True, "host_key": "ssh-ed25519 AAAA"},
                 {"secured": True}, {"system_ready": self.boot}]
+
+    def test_start_installation_reboots_and_verifies_without_another_click(self):
+        self.peer()
+        old = str(uuid4())
+        self.replies = [self.lost_reply()[:2] + [{"handoff": True}],
+                        [{"secured": True}, {"reboot": old}],
+                        [{"system_ready": self.boot}, {"applied": True}]]
+        begin = InstallProgress.begin
+
+        def no_reboot_prompt(page):
+            phase = begin(page)
+
+            def report(name, checkpoint):
+                self.assertNotEqual(name, "ask_reboot")
+                return phase(name, checkpoint)
+
+            return report
+
+        with patch("setupvps.openssh.wait_ssh_banner") as wait, \
+                patch("setupvps.reboot.prompt_reboot", side_effect=AssertionError("unexpected terminal prompt")), \
+                patch.object(InstallProgress, "begin", no_reboot_prompt):
+            self.start(managed="")
+        wait.assert_called_once_with("203.0.113.10", 24521, just_rebooted=True)
+        self.assertEqual(self.connections[-1][1]["os_reboot_from"], old)
+        result = profiles.read_state(self.profile)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["os_update_boot"], self.boot)
+        self.assertNotIn("os_reboot_from", result)
 
     def test_real_profile_retries_after_apt_and_lost_post_reboot_reply(self):
         self.peer()

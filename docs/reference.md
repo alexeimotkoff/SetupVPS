@@ -43,7 +43,7 @@ To use options, open PowerShell in the extracted folder. For a new installation 
 | `--alias my-vps` | Short server name on this PC. Required when starting setup with arguments. |
 | `--description "Backup server"` | Optional local profile description, up to 20 characters. Omitting it keeps an existing description. |
 | `--apps IDS` | Use `none` for SSH only, or combine `3x-ui`, `speedtest` and `docker` with commas. Repeated IDs have no effect. |
-| `--reboot now` / `--reboot defer` | Allow one required OS reboot or pause. Without a choice, an interactive session asks and a noninteractive session defers. |
+| `--reboot now` / `--reboot defer` | Initial setup defaults to `now`. Use `defer` to pause before rebooting. For OS updates on an already configured VPS, omitting the flag prompts in a terminal and defers in a noninteractive session. |
 | `--check-tcp PORT` | Allow the PC to test a specific service on this VPS during this run. Repeat for up to 16 TCP ports. |
 | `--add-apps [IDs]` | Add applications to the configured `--alias`. Supply comma-separated IDs or omit the value to choose interactively. |
 | `--username vpsuser` | New OS username, also used to sign in to 3x-ui when installed. Use up to 32 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter or underscore. Choose a name distinct from `root` and the provider account. The wizard asks for it if omitted on a new installation. |
@@ -101,7 +101,9 @@ Choose only services you control in **Allow TCP checks from this PC**, or pass `
 
 To add 3x-ui later, run `.\setup.cmd --alias my-vps --add-apps 3x-ui --vpn-port 443`. For a Docker conflict on a new TCP publication, the installer displays the requested and replacement ports and saves the effective value on both machines. Use it in the provider firewall. A regular listener on an explicit port requires another choice. Existing deployments and exact restores retain their ports.
 
-An OS update may require a reboot on a new VPS or an older configured one. **Reboot now** interrupts SSH and services. Check your containers’ restart policies first. **Defer reboot** schedules nothing. At **Reboot pending** you can close the app. Resume the same profile or rerun the original command with the same IP and alias. The installer checks the pinned SSH identity, installation and boot ID. If you have rebooted manually it continues with the remaining checks and applications. Otherwise it asks again. Connecting alone never approves a reboot. If the package step stopped before the update completed, retry that step even after a manual reboot.
+Initial setup and its retries automatically reboot the VPS after the OS update. SSH and services are unavailable during the reboot. Check your containers’ restart policies first. To pause before rebooting, pass `--reboot defer` in the console. Resume the same profile or rerun the command with the same IP and alias without that flag. Setup checks the pinned SSH identity, installation and boot ID. If the VPS has already rebooted, setup skips the reboot.
+
+For OS updates on an already configured VPS, the app offers **Reboot now** and **Defer reboot**. Connecting or adding applications never reboots the server. If the package step stopped before the update completed, retry that step even after a manual reboot.
 
 Speedtest needs no panel, Docker, extra ports, tunnels or services. A connected desktop checks `speedtest --version` and recognises an existing Ookla CLI, including manual installations. Offline it shows saved verification results. Setup never accepts a license or starts a speed measurement. If verification fails, SSH and the panel remain available. Retry with **Add applications** or `--add-apps speedtest`.
 
@@ -415,7 +417,7 @@ Type `exit` to return from the root shell to the regular user. A second `exit` c
 2. The wizard creates a separate Ed25519 key pair on the PC for each VPS. On the server it sets up `root` and the chosen unprivileged user with separate 36-character passwords. It installs the public key for the chosen user. Once access is verified, it disables shell access for the cloud image's default account.
 3. It saves SSH settings and the managed nftables table. Where SetupVPS manages UFW, it saves that configuration and allows the new SSH port. It verifies login from the PC on the new port, disables password and root SSH login, then checks key-based login. It accounts for the unit that will bind the port at the next boot, including an enabled but currently inactive `ssh.socket`. It checks the port again after package upgrades and before rebooting.
 4. On a fresh host SetupVPS enables UFW with default deny for incoming and routed traffic. On a shared host it preserves the operator’s policy. It loads its own nftables table before Docker. The PC must prove a new SSH login through the firewall before cancelling rollback. SetupVPS guards against a package-triggered reload of `nftables.service`.
-5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After the update it asks for permission to reboot. When approved, it waits up to eight minutes for SSH and checks the new boot ID. If selected, Speedtest is installed and its version checked after the required packages.
+5. It updates APT indexes and packages within the installed OS release. While a background update holds the APT lock, the terminal shows a separate waiting line with elapsed time. After the update it automatically reboots the new VPS, waits up to eight minutes for SSH and checks the new boot ID. If selected, Speedtest is installed and its version checked after the required packages.
 
 ### Panel, database and ports
 

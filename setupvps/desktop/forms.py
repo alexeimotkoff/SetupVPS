@@ -385,9 +385,9 @@ class InstallForm(QWidget):
         second.addWidget(self.remember)
         second.addWidget(label(tr(
             "При первом подключении мастер сохранит ключ сервера. Если сохранённый ключ изменится, "
-            "соединение остановится.",
+            "соединение остановится. После обновления ОС мастер автоматически перезагрузит новый VPS.",
             "Setup saves the server's host key on the first connection. If the saved key changes, the "
-            "connection will stop."
+            "connection will stop. Setup automatically reboots the new VPS after the OS update."
         ), "hint"))
         second.addWidget(label(tr("* Обязательное поле", "* Required field"), "muted"))
         second.addStretch()

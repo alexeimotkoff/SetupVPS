@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import contextvars
 import hashlib
 import io
 import os
@@ -19,6 +20,28 @@ from . import profiles
 from .server.setup_i18n import tr
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_INSTALL_KEY_ENV = contextvars.ContextVar("install_key_env", default=None)
+
+
+@contextlib.contextmanager
+def use_install_key(env):
+    """Limit askpass to managed SSH commands in this installation worker."""
+    token = _INSTALL_KEY_ENV.set(env)
+    try:
+        yield
+    finally:
+        _INSTALL_KEY_ENV.reset(token)
+
+
+def install_key_env(command):
+    env = _INSTALL_KEY_ENV.get()
+    if env is not None:
+        command[command.index("BatchMode=yes")] = "BatchMode=no"
+        command[1:1] = profiles.ssh_options((
+            "IdentityAgent=none", "AddKeysToAgent=no", "PreferredAuthentications=publickey",
+            "PasswordAuthentication=no", "KbdInteractiveAuthentication=no", "NumberOfPasswordPrompts=1",
+        ))
+    return env
 
 
 def key_tool(*args):
@@ -56,13 +79,17 @@ def forget_agent_key(public, log):
         ))
 
 
-def ensure_agent(notify=None):
+def agent_available():
     # ssh-add returns 1 for an available, empty agent and 2 when it cannot connect.
     try:
         status = key_tool("ssh-add", "-l").returncode
     except (OSError, subprocess.TimeoutExpired):
         return False
-    if status in (0, 1):
+    return status in (0, 1)
+
+
+def ensure_agent(notify=None):
+    if agent_available():
         return True
     if os.name != "nt":
         return False
@@ -344,6 +371,7 @@ def check_key(host, port, identity, installation=None, trust=None, stderr=None, 
     args.append("id -un && cat " + marker if installation else "id -un")
     p = subprocess.run(
         args,
+        env=install_key_env(args),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=stderr,

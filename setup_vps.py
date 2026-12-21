@@ -70,8 +70,8 @@ def main():
         "Username for the new OS account",
     ))
     p.add_argument("--reboot", choices=("now", "defer"), help=tr(
-        "Перезагрузить после обновления ОС или отложить. Без согласия перезагрузка откладывается.",
-        "Reboot after the OS update or defer. Without consent setup defers the reboot.",
+        "После обновления ОС перезагрузить VPS или отложить перезагрузку. При первой настройке по умолчанию now.",
+        "Reboot after the OS update or defer it. Initial setup defaults to now.",
     ))
     p.add_argument("--check-tcp", type=int, action="append", metavar="PORT", help=tr(
         "Разрешить проверки доступности указанного TCP-порта VPS с этого ПК.",

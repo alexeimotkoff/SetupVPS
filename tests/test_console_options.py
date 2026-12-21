@@ -158,9 +158,11 @@ class ConsoleLanguageTests(unittest.TestCase):
             self.assertLess(len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1, 32767)
             remote = shlex.split(command[-1])
             if resume:
+                self.assertIn("StrictHostKeyChecking=yes", command)
                 self.assertIn("su", remote)
                 remote = shlex.split(remote[-1])
             else:
+                self.assertIn("StrictHostKeyChecking=accept-new", command)
                 self.assertEqual(remote[0], "sudo")
             i = remote.index("SETUPVPS_LANGUAGE=en")
             self.assertEqual(remote[i - 1:i + 3], ["/usr/bin/env", "SETUPVPS_LANGUAGE=en", "sh", "-c"])

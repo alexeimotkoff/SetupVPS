@@ -353,6 +353,28 @@ class DesktopInstallTests(unittest.TestCase):
             self.desktop.unlock_profile(state, self.home / "missing")
         self.assertFalse((self.home / "missing").exists())
 
+    def test_initial_console_key_uses_one_phrase_without_starting_an_agent(self):
+        key = self.home / "managed"
+        phrase = "фраза нового ключа"
+        with patch.object(openssh, "agent_available", return_value=False), \
+                patch.object(openssh, "agent_identity", return_value=None), \
+                patch.object(openssh, "ensure_agent", side_effect=AssertionError("unexpected elevation")), \
+                patch("getpass.getpass", return_value=phrase) as prompt:
+            with contextlib.ExitStack() as stack:
+                public = openssh.public_key(key, desktop=self.desktop.InstallKey(stack, lambda _: None, None))
+                prompt.assert_called_once()
+                self.assertEqual(public, " ".join(Path(str(key) + ".pub").read_text().split()[:2]))
+                cmd = ["ssh", "-o", "BatchMode=yes", "demo"]
+                env = openssh.install_key_env(cmd)
+                self.assertIn("IdentityAgent=none", cmd)
+                self.assertIn("PasswordAuthentication=no", cmd)
+                self.assertNotIn(phrase, repr((cmd, env)))
+            self.assertFalse(env)
+            self.assertIsNone(openssh.install_key_env(["ssh"]))
+            with contextlib.ExitStack() as stack, self.assertRaisesRegex(ValueError, "SSH"):
+                openssh.public_key(key, desktop=self.desktop.InstallKey(stack, lambda _: None, "wrong"))
+            prompt.assert_called_once()
+
     def test_stale_saved_key_phrase_can_be_replaced_for_the_agent_session(self):
         key = self.home / "managed"
         correct = "фраза действующего ключа"
@@ -489,7 +511,8 @@ class DesktopInstallTests(unittest.TestCase):
                     self.assertTrue(any(arg.startswith('UserKnownHostsFile="' + self.home.as_posix())
                                         for arg in args), "Тест может записывать known_hosts только во временный профиль.")
                 return launch(args, *rest, **kwargs)
-            for mode, host_key in (("password", original_host), ("key", original_host), ("changed", replacement_host)):
+            for mode, host_key in (("password", original_host), ("key", original_host),
+                                   ("managed", original_host), ("changed", replacement_host)):
                 with self.subTest(mode=mode):
                     server = Server()
                     errors = []
@@ -513,6 +536,24 @@ class DesktopInstallTests(unittest.TestCase):
                     worker = threading.Thread(target=serve, daemon=True)
                     worker.start()
                     progress = []
+                    if mode == "managed":
+                        with contextlib.ExitStack() as stack, \
+                                patch.object(openssh, "agent_available", return_value=False), \
+                                patch.object(openssh, "agent_identity", return_value=None):
+                            openssh.public_key(key, desktop=self.desktop.InstallKey(stack, progress.append, phrase))
+                            state = profiles.read_state(self.state_path)
+                            pin = profiles.installed_known_hosts(profiles.trust_option(
+                                profiles.identity_relative("demo", state), state))
+                            command = openssh.resume_connection("127.0.0.1", key, profiles.ssh_file_value(pin),
+                                                                dict(username="cloud", ports={"ssh": settings["initial_port"]}))
+                            command[1:1] = ["-F", "none", "-o", "GlobalKnownHostsFile=none"]
+                            command.append("true")
+                            result = subprocess.run(command, env=openssh.install_key_env(command),
+                                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+                        worker.join(12)
+                        self.assertIn(b"local SSH authenticated", result.stdout, result.stderr)
+                        self.assertEqual(server.methods, {"key"})
+                        continue
                     auth = dict(auth="key", bootstrap_key=str(key), bootstrap_key_passphrase=phrase) if mode == "key" else {}
                     with self.assertRaises(ValueError) as raised, patch.object(subprocess, "Popen", side_effect=isolated_ssh):
                         self.desktop.run_install(dict(settings, resume=mode != "password", **auth), progress.append)

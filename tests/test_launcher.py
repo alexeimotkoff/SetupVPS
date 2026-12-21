@@ -56,6 +56,18 @@ class LauncherTests(unittest.TestCase):
                 process.kill()
         self.assertIn("Установите Python", (self.cwd / "setup-error.txt").read_text("utf-8"))
 
+    def test_successful_double_click_exits_without_a_keypress(self):
+        (self.cwd / "setup_vps.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+        self.env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + self.env["PATH"]
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        result = subprocess.run(
+            [os.environ["COMSPEC"], "/d", "/c", "setup.cmd"], cwd=self.cwd, env=self.env,
+            creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0)
+
     def test_missing_python_exits_with_instructions_for_cli_and_redirected_input(self):
         for arguments in ([], ["--list-aliases"]):
             with self.subTest(arguments=arguments), subprocess.Popen(

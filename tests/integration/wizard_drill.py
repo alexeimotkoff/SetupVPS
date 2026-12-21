@@ -102,8 +102,7 @@ def desktop(vm):
         while window.busy and time.monotonic() < deadline:
             QApplication.processEvents()
             consent = window.findChild(QPushButton, "rebootNow")
-            if consent and consent.isVisible():
-                consent.click()
+            vm.require(not consent or not consent.isVisible(), "unexpected reboot prompt")
             time.sleep(0.03)
         app.processEvents()
         vm.require(not window.busy, "desktop deadline")

@@ -14,6 +14,8 @@ def _prompts(kind, target):
     name = os.fsencode(target)
     if kind == "password":
         return {name + b"'s password:"}
+    if kind == "read":
+        return {b"Enter passphrase:"}
     if kind == "key":
         # ssh uses %.100s for the key path. ssh-add uses the complete path.
         return {b"Enter passphrase for " + name + b":",

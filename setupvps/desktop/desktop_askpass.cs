@@ -14,6 +14,8 @@ internal static class DesktopAskpass
         {
             case "password":
                 return prompt == target + "'s password:";
+            case "read":
+                return prompt == "Enter passphrase:";
             case "key":
                 // sshconnect2 formats the key filename in its prompt with %.100s.
                 byte[] filename = Encoding.UTF8.GetBytes(target);

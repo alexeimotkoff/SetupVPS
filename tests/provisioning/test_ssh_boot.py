@@ -425,8 +425,20 @@ class SshRebootTests(unittest.TestCase):
             Path("config"), "key", None, self.log, None, expect_new_boot=expect_new_boot, resume=True,
         )
 
-    def test_no_consent_or_dismissed_prompt_always_defers(self):
-        for choice in (None, "defer", lambda _: None):
+    def test_initial_setup_and_pending_retry_reboot_without_reading_the_terminal(self):
+        self.args.reboot = None
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive), patch("setupvps.reboot.sys.stdin") as terminal, \
+                    patch("setupvps.reboot.prompt_reboot", side_effect=AssertionError("unexpected prompt")):
+                terminal.isatty.return_value = interactive
+                self.session.stdin.reset_mock()
+                self.assertEqual(self.provision([{"reboot": OLD_BOOT}], 255), OLD_BOOT)
+                self.assertEqual(self.state["os_reboot_from"], OLD_BOOT)
+                self.session.stdin.write.assert_has_calls([call(b"STATE SAVED\n"), call(b"REBOOT NOW\n")])
+                terminal.isatty.assert_not_called()
+
+    def test_explicit_deferral_and_dismissed_callback_still_defer(self):
+        for choice in ("defer", lambda _: None):
             self.args.reboot = choice
             self.session.stdin.reset_mock()
             self.assertIsNone(self.provision([{"reboot": OLD_BOOT}, {"deferred": True}], 0))
@@ -546,7 +558,7 @@ class SshRebootTests(unittest.TestCase):
     def test_configured_defer_again_then_manual_reboot(self):
         self.state.update(verified=True, speedtest=False)
         marker = f"{INSTALLATION}\n{OLD_BOOT}\n"
-        for choice in ("defer", lambda _: None):
+        for choice in (None, "defer", lambda _: None):
             self.session.stdin.reset_mock()
             self.configured_update([{"reboot": OLD_BOOT}, {"deferred": True}], 0,
                                    [(0, marker + marker)], choice=choice)
